@@ -42,11 +42,9 @@ import org.apache.cassandra.index.json.text.RowFilter;
 import org.apache.cassandra.index.json.text.ScoredRows;
 import org.apache.cassandra.index.json.text.SearchArrays;
 import org.apache.cassandra.index.json.text.SearchLimit;
-import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.json.text.WordsAhead;
 import org.apache.cassandra.index.json.text.WorstScore;
 import org.apache.cassandra.index.sai.disk.json.KeyLookups;
-import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentFilter;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.service.reads.sorted.RowKey;
@@ -64,9 +62,6 @@ final class JsonScoredEntries extends BatchedEntries
     private static final byte[] NO_SCORE = SortedPlace.scoreKey(0);
 
     private final RankedText ranked;
-    /** As {@link #columnsOfPlace}. */
-    @Nullable
-    private final List<String> columnsOfPlace;
     private final RepeatableWork repeatable;
     private final SearchArrays arrays = new SearchArrays();
 
@@ -82,25 +77,9 @@ final class JsonScoredEntries extends BatchedEntries
     {
         super(cfs, group, expression, ranges, SortedPlace.comparator(false), after, limit, ConditionChoice.Read.RANKED, nowInSec, work);
         this.ranked = expression.rankedText();
-        this.columnsOfPlace = group.index.columnsOfTexts(expression.query().sort().search());
         this.repeatable = work;
         this.limit = limit;
         this.batch = firstBatch();
-    }
-
-    @Override
-    @Nullable
-    List<String> columnsOfPlace()
-    {
-        return columnsOfPlace;
-    }
-
-    @Override
-    @Nullable
-    SegmentCondition hasPlace()
-    {
-        TextQuery words = expression.query().sort().search().ofAnyWord();
-        return words == null ? null : SegmentCondition.text(words, work);
     }
 
     @Override

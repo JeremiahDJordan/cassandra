@@ -203,7 +203,7 @@ final class RowDocuments implements DocumentSource
             if (!isEmpty)
                 data.add(left);
         }
-        return data.isEmpty() && row.primaryKeyLivenessInfo().isEmpty() ? null : new Document(key, row, data, !row.deletion().isLive() || !ofPartition.isLive());
+        return data.isEmpty() && row.primaryKeyLivenessInfo().isEmpty() ? null : new Document(key, row, data, ofPartition);
     }
 
     @Override
@@ -335,25 +335,54 @@ final class RowDocuments implements DocumentSource
         /** Whether older values of the row are deleted. */
         private final boolean hasDeletion;
         private final long timestamp;
+        private final long oldestTimestamp;
         private long hash;
         private boolean hasHash;
 
-        private Document(DecoratedKey key, Row row, List<ColumnData> data, boolean hasDeletion)
+        private Document(DecoratedKey key, Row row, List<ColumnData> data, DeletionTime ofPartition)
         {
-            this.hasDeletion = hasDeletion;
+            DeletionTime ofRow = row.deletion().time();
+            this.hasDeletion = !ofRow.isLive() || !ofPartition.isLive();
             this.data = data;
             this.key = key;
             this.row = row;
-            long newest = row.primaryKeyLivenessInfo().timestamp();
+            LivenessInfo liveness = row.primaryKeyLivenessInfo();
+            long newest = liveness.timestamp();
+            long oldest = Math.min(timeOf(ofRow), timeOf(ofPartition));
+            if (!liveness.isEmpty())
+                oldest = Math.min(oldest, newest);
             for (ColumnData ofColumn : data)
+            {
                 newest = Math.max(newest, ofColumn.maxTimestamp());
+                oldest = Math.min(oldest, oldestTimestamp(ofColumn));
+            }
             this.timestamp = newest;
+            this.oldestTimestamp = oldest;
+        }
+
+        private long oldestTimestamp(ColumnData ofColumn)
+        {
+            long oldest = ofColumn instanceof ComplexColumnData ? timeOf(((ComplexColumnData) ofColumn).complexDeletion()) : Long.MAX_VALUE;
+            for (Cell<?> cell : cells(ofColumn))
+                oldest = Math.min(oldest, cell.timestamp());
+            return oldest;
+        }
+
+        private long timeOf(DeletionTime deletion)
+        {
+            return deletion.isLive() ? Long.MAX_VALUE : deletion.markedForDeleteAt();
         }
 
         @Override
         public long timestamp()
         {
             return timestamp;
+        }
+
+        @Override
+        public long oldestTimestamp()
+        {
+            return oldestTimestamp;
         }
 
         /**

@@ -32,6 +32,7 @@ import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.lucene.util.FixedBitSet;
 
 /**
  * The rows of one segment that match a filter, in the order of their tokens.
@@ -197,6 +198,71 @@ public final class RowSearch implements Closeable
         }
     }
 
+    /**
+     * @return a bit for each row of the segment that matches, with others if the condition isn't exact after that
+     */
+    public static FixedBitSet marks(SegmentReader segment, SegmentCondition condition, SearchLimit work) throws IOException
+    {
+        return marks(segment, condition, null, work);
+    }
+
+    private static void markWanted(List<SegmentMatches> matches, ListedRows wanted, FixedBitSet all, SearchLimit work) throws IOException
+    {
+        int[] rows = new int[MAX_BATCH];
+        int count = wanted.count();
+        int next = wanted.firstFrom(0);
+        while (next < all.length())
+        {
+            int size = 0;
+            for (; size < rows.length && next < all.length(); next = wanted.firstFrom(next + 1))
+                rows[size++] = next;
+            work.spend(size * SearchSteps.ROW_TESTED);
+            size = SegmentMatches.filter(matches, 0, rows, size, count);
+            for (int i = 0; i < size; i++)
+                all.set(rows[i]);
+        }
+    }
+
+    /**
+     * @param wanted the rows that the marks are for, {@code null} for all. Others can be marked or not
+     */
+    public static FixedBitSet marks(SegmentReader segment, SegmentCondition condition, @Nullable ListedRows wanted, SearchLimit work) throws IOException
+    {
+        FixedBitSet all = new FixedBitSet(Math.max(1, segment.rowCount()));
+        List<SegmentMatches> matches = Collections.emptyList();
+        try (SegmentCursor cursor = segment.cursor())
+        {
+            matches = SegmentMatches.of(segment, List.of(condition), cursor, null, true, work);
+            if (matches.get(0).isEmpty())
+                return all;
+            // each row of a range is tested as well when it is marked
+            if (wanted != null && matches.size() == 1 && matches.get(0).isRange() && wanted.count() <= segment.rowCount() / 2)
+            {
+                markWanted(matches, wanted, all, work);
+                return all;
+            }
+            SegmentMatches.askForMarks(matches);
+            MatchingRows matching = new MatchingRows(matches);
+            long[] marks = new long[0];
+            int end;
+            for (int from = matching.firstFrom(0); from < segment.rowCount(); from = matching.firstFrom(end))
+            {
+                end = (int) Math.min(segment.rowCount(), (long) from + rowsOfWindow);
+                int words = MatchingRows.words(from, end);
+                marks = MatchingRows.emptied(marks, words);
+                matching.mark(marks, from, end);
+                RowSet.addBits(marks, 0, all.getBits(), from, end - from);
+                work.spend(words);
+            }
+            return all;
+        }
+        finally
+        {
+            FileUtils.closeQuietly(matches);
+            segment.release(work);
+        }
+    }
+
     private static long countOfMarks(List<SegmentMatches> matches, int[] runs, int[] without, PostingList rowsWithoutValue, Rows doubtful, @Nullable long[] all, SearchLimit work)
     throws IOException
     {
@@ -263,7 +329,7 @@ public final class RowSearch implements Closeable
         List<SegmentMatches> others = new ArrayList<>();
         for (SegmentMatches match : matches)
         {
-            if (matches.size() > 1 && match.leavesOutFewRows())
+            if (matches.size() > 1 && (match.leavesOutFewRows() || matches.size() == 2 && match.leavesOutFewerRowsThan(matches.get(match == matches.get(0) ? 1 : 0))))
                 others.add(match);
             else if (counted != null)
                 return -1;

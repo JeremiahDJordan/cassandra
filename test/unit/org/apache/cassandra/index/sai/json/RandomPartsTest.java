@@ -140,11 +140,8 @@ public class RandomPartsTest extends JsonIndexTester
     @After
     public void restore()
     {
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
-        DividedRows.minLookUps = 1000;
         SharedRows.rowsOfAPart = 1 << 18;
-        DividedRows.stepsOfWalkPerLookUp = 8;
-        JsonIndexGroup.areListsKeptUp = true;
+        UpdatedRowsCache.maxBytes = 16 << 20;
         ConditionChoice.readsWithoutIndex = -1;
         RandomRowIndexTest.setBatches(false);
     }
@@ -202,21 +199,17 @@ public class RandomPartsTest extends JsonIndexTester
         purges = random.nextBoolean();
         purgedUpTo = 0;
         // the lists can miss an sstable as long as the background is busy
-        JsonIndexGroup.areListsKeptUp = random.nextBoolean();
         if (hasFewColumns)
         {
             List<String> all = new ArrayList<>(List.of(COLUMNS));
             Collections.shuffle(all, random);
             columnsUsed = new TreeSet<>(all.subList(0, maxColumns / 2 + random.nextInt(1 + maxColumns / 2)));
         }
-        // with a few at once it can be told from them that there are too many
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[random.nextInt(3)];
-        // otherwise so few rows never ask for lists
-        DividedRows.minLookUps = random.nextBoolean() ? 0 : 1000;
         SharedRows.rowsOfAPart = random.nextBoolean() ? 2 : 1 << 18;
         // whether what a flush adds is looked up, or found with a walk through all rows
-        DividedRows.stepsOfWalkPerLookUp = random.nextBoolean() ? 0 : 8;
         RandomRowIndexTest.setBatches(random.nextBoolean());
+        // what searches keep for others can go at any time
+        UpdatedRowsCache.maxBytes = random.nextInt(3) > 0 ? 16 << 20 : random.nextBoolean() ? 0 : random.nextInt(2000);
 
         String type = createType("CREATE TYPE %s (x int, y text, m frozen<map<text, int>>)");
         String columns = " (id int PRIMARY KEY, a int, e int, s text, c text, u " + type + ", g frozen<" + type + ">, f frozen<map<text, int>>, fl frozen<list<int>>, " +
@@ -294,7 +287,6 @@ public class RandomPartsTest extends JsonIndexTester
                 {
                     for (int i = 0; i < searches / 4; i++)
                         compareSearch(seed, whole, wholeIndex, parts, steps);
-                    waitForSkippedParts();
                     addStep(steps, "-- searches");
                 }
                 if (random.nextInt(purges ? 2 : 6) == 0)
@@ -317,6 +309,21 @@ public class RandomPartsTest extends JsonIndexTester
                 flushed.join();
             Injections.deleteAll();
         }
+    }
+
+    /**
+     * @return the steps of the rows that are counted one time too many or too few by themselves
+     */
+    private String countedWrongly(String parts, String filter, List<Integer> expected, Map<Integer, List<String>> steps) throws Throwable
+    {
+        StringBuilder wrong = new StringBuilder();
+        for (int id = 0; id < IDS; id++)
+        {
+            long count = executeSearch("SELECT count(*) FROM " + parts + " WHERE expr(" + index + ", ?)", "{\"filter\": {\"$and\": [{\"id\": {\"$gte\": " + id + ", \"$lte\": " + id + "}}, " + filter + "]}}").one().getLong("count");
+            if (count != (expected.contains(id) ? 1 : 0))
+                wrong.append('\n').append(id).append(" is counted ").append(count).append(" times: ").append(String.join("; ", steps.getOrDefault(id, List.of())));
+        }
+        return wrong.toString();
     }
 
     private void importWrites(Map<Integer, List<String>> steps, String whole, String others, ColumnFamilyStore othersTable) throws Throwable
@@ -346,17 +353,6 @@ public class RandomPartsTest extends JsonIndexTester
         othersTable.clearSnapshot(name);
         othersTable.truncateBlockingWithoutSnapshot();
         addStep(steps, "-- import");
-    }
-
-    private void waitForSkippedParts() throws InterruptedException
-    {
-        JsonIndexGroup group = (JsonIndexGroup) getCurrentColumnFamilyStore().indexManager.listIndexGroups().iterator().next();
-        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        for (PartsWithoutPlace parts : group.withoutPlace.used())
-        {
-            while (parts.lists() == null && !parts.isTooLong() && System.nanoTime() < end)
-                Thread.sleep(1);
-        }
     }
 
     /**
@@ -441,7 +437,9 @@ public class RandomPartsTest extends JsonIndexTester
         }
         if (filter != null && !isRanked && limit == MAX_LIMIT)
         {
-            assertThat(executeSearch("SELECT count(*) FROM " + parts + " WHERE " + where + "expr(" + index + ", ?)", expression).one().getLong("count")).as(search).isEqualTo(expected.size());
+            long count = executeSearch("SELECT count(*) FROM " + parts + " WHERE " + where + "expr(" + index + ", ?)", expression).one().getLong("count");
+            if (count != expected.size())
+                throw new AssertionError(search + "\ncounted " + count + ", not " + expected.size() + countedWrongly(parts, filter, expected, steps));
             if (where.isEmpty() && sort == null)
                 countInRanges(search, expression, expected.size());
         }

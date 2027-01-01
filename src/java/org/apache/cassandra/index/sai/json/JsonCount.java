@@ -478,15 +478,13 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         boolean canHaveExpired = canChangeInMemory || view.canHaveExpiredOnDisk(command.nowInSec());
         if (view.dividedRows() != null)
         {
-            DividedRows divided = new DividedRows(view, canHaveExpired ? orExpired(conditions, work) : conditions, Collections.emptyList(), null, 0, work);
+            DividedRows divided = new DividedRows(view, canHaveExpired ? orExpired(conditions, work) : conditions, Collections.emptyList(), null, canHaveExpired ? command.nowInSec() : DividedRows.NOTHING_EXPIRES, work);
             if (!divided.isEmpty())
             {
-                long nowInSec = canHaveExpired ? command.nowInSec() : DividedRows.NOTHING_EXPIRES;
-                long most = limit.remainingSteps() / SearchSteps.ROW_READ;
-                found = divided.count(conditions, columns(), nowInSec, most, (source, row) -> add(view, source, row, keys, work, limit));
+                found = divided.count(conditions, columns(), limit.remainingSteps() / SearchSteps.ROW_READ, (source, row) -> add(view, source, row, keys, work, limit));
                 if (found < 0)
                     return -1;
-                wanted.add(divided.notCandidates());
+                wanted.add(divided.isWhole());
             }
         }
         // what the index has of these can match or not

@@ -38,7 +38,6 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
@@ -52,7 +51,6 @@ import com.datastax.driver.core.Statement;
 import com.google.common.net.InetAddresses;
 
 import org.apache.cassandra.Util;
-import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.PageLimit;
@@ -60,7 +58,6 @@ import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.json.text.SharedWalk;
 import org.apache.cassandra.index.sai.disk.json.PatternMatches;
 import org.apache.cassandra.index.sai.disk.json.RowSearch;
-import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.junit.After;
@@ -111,9 +108,6 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.inject.ActionBuilder;
-import org.apache.cassandra.inject.Expression;
-import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
@@ -142,7 +136,6 @@ public class RowIndexTest extends JsonIndexTester
     @After
     public void releaseHolds()
     {
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
         RowSearch.rowsOfWindow = 1 << 20;
         Injections.Hold.releaseAll();
         Injections.deleteAll();
@@ -747,76 +740,6 @@ public class RowIndexTest extends JsonIndexTester
             assertRows(search(search), row(0));
             assertRows(search("{\"filter\": {\"b\": {\"$exists\": false}}}"), row(0));
         });
-    }
-
-    /**
-     * What a sort finds out about the rows in memory is used by the next ones, which can have begun before.
-     */
-    @Test
-    public void testStoppedSearchLeavesNothingBehind() throws Throwable
-    {
-        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
-        disableCompaction();
-        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
-        ColumnFamilyStore table = getCurrentColumnFamilyStore();
-        AbstractBounds<PartitionPosition> shard = table.localRangeSplits(AbstractShardedMemtable.getDefaultShardCount()).getBounds(0);
-        List<Integer> ids = new ArrayList<>();
-        for (int id = 0; ids.size() < 1700; id++)
-        {
-            if (shard.contains(table.decorateKey(ByteBufferUtil.bytes(id))))
-                ids.add(id);
-        }
-        for (int id : ids)
-            execute("INSERT INTO %s (id, a) VALUES (?, 1)", id);
-        flush();
-        for (int id : ids.subList(0, 500))
-            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
-
-        String sort = "SELECT id FROM %s WHERE expr(" + index + ", '{\"sort\": {\"a\": 1}}') LIMIT 5";
-        JsonIndexGroup group = (JsonIndexGroup) table.indexManager.listIndexGroups().iterator().next();
-        group.withoutPlace.get(new PartsWithoutPlace.Sort(List.of("a"), false)).want();
-        group.findSkippedParts();
-        Util.spinAssertEquals(true, () -> group.withoutPlace.get(new PartsWithoutPlace.Sort(List.of("a"), false)).lists() != null, 30);
-        Injections.Barrier barrier = Injections.newBarrier("hold_first_sort", 2, false)
-                                               .add(InvokePointBuilder.newInvokePoint().onClass(DividedRows.class.getName()).onMethod("skippedParts").atEntry())
-                                               .build();
-        Injections.inject(barrier);
-        try
-        {
-            CompletableFuture<UntypedResultSet> first = CompletableFuture.supplyAsync(() -> executeFormattedQuery(formatQuery(sort)));
-            Util.spinAssertEquals(1L, barrier::getCount, 15);
-            barrier.disable();
-            for (int id : ids.subList(500, ids.size()))
-                execute("UPDATE %s SET b = 1 WHERE id = ?", id);
-
-            lookUps.set(0);
-            Injection stop = Injections.newCustom("stop_at_second_batch")
-                                       .add(InvokePointBuilder.newInvokePoint().onClass(DividedRows.class.getName()).onMethod("matchingParts").atEntry())
-                                       .add(ActionBuilder.newActionBuilder()
-                                                         .conditions().when(Expression.expr(RowIndexTest.class.getName()).method("isSecondLookUp").args())
-                                                         .actions().doThrow(RuntimeException.class, Expression.quote("stopped")))
-                                       .build();
-            Injections.inject(stop);
-            assertThatThrownBy(() -> execute(sort)).isInstanceOf(ReadFailureException.class);
-            stop.disable();
-            assertThat(execute(sort)).hasSize(5);
-            barrier.countDown();
-            assertThat(first.get(1, TimeUnit.MINUTES)).hasSize(5);
-        }
-        finally
-        {
-            Injections.deleteAll();
-        }
-    }
-
-    private static final AtomicInteger lookUps = new AtomicInteger();
-
-    /**
-     * The rows in memory are looked up some at a time.
-     */
-    public static boolean isSecondLookUp()
-    {
-        return lookUps.incrementAndGet() == 2;
     }
 
     /**
@@ -2102,7 +2025,9 @@ public class RowIndexTest extends JsonIndexTester
             execute("UPDATE %s SET body = 'rare' WHERE id = ?", id);
         flush();
         assertThat(count("{\"c\": 1}")).isEqualTo(6000);
-        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 150_000)
+        // the first search finds out for the next ones which rows have several parts with something of the columns
+        search("{\"sort\": {\"$search\": {\"query\": \"rare\", \"path\": [\"title\", \"body\"]}}}");
+        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 300_000)
                                                           .set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, "16MiB"))
         {
             assertThat(search("{\"sort\": {\"$search\": {\"query\": \"rare\", \"path\": [\"title\", \"body\"]}}}").size()).isEqualTo(3);
@@ -2436,6 +2361,63 @@ public class RowIndexTest extends JsonIndexTester
         assertThat(countAt(later, "{\"id\": {\"$gte\": 0}}")).isOne();
         assertThat(countAt(later, "{\"a\": {\"$exists\": false}}")).isZero();
         assertThat(search("{\"filter\": {\"a\": {\"$exists\": false}}}").size()).isOne();
+    }
+
+    /**
+     * The old values are still at the top of the order.
+     */
+    @Test
+    public void testSortByValueThatIsUpdatedOften() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 1000; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, 1) USING TIMESTAMP 10", id, id);
+        flush();
+        for (int round = 1; round <= 3; round++)
+        {
+            for (int id = 500; id < 1000; id++)
+                execute("UPDATE %s USING TIMESTAMP ? SET a = ? WHERE id = ?", 10L + round, id % 2 == 0 ? null : 2000 - id - round, id);
+            // the same value again
+            execute("UPDATE %s USING TIMESTAMP ? SET a = 499 WHERE id = 499", 10L + round);
+            flush();
+        }
+        long read = rowsRead();
+        // 501 has 1496, 503 has 1494
+        assertRows(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", "{\"sort\": {\"a\": -1}}"), row(501), row(503), row(505));
+        assertRows(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 2", "{\"filter\": {\"a\": {\"$lte\": 499}}, \"sort\": {\"a\": -1}}"), row(499), row(498));
+        assertThat(rowsRead() - read).isLessThanOrEqualTo(20);
+        assertThat(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1000", "{\"sort\": {\"a\": -1}}").size()).isEqualTo(1000);
+        assertThat(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1000", "{\"sort\": {\"a\": 1}}").size()).isEqualTo(1000);
+
+        read = rowsRead();
+        assertThat(count("{\"a\": {\"$gte\": 500}}")).isEqualTo(250);
+        assertThat(count("{\"a\": {\"$exists\": false}}")).isEqualTo(250);
+        assertThat(rowsRead() - read).isZero();
+    }
+
+    /**
+     * Each of the two parts has an element that the other one deletes.
+     */
+    @Test
+    public void testCountOfSetsThatDeleteEachOther() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, s set<int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, a) VALUES (1, 1) USING TIMESTAMP 1");
+        execute("UPDATE %s USING TIMESTAMP 1000 SET s = {0, 2} WHERE id = 1");
+        execute("UPDATE %s USING TIMESTAMP 1001 SET s = s - {0} WHERE id = 1");
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 1001 SET s = {0} WHERE id = 1");
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT s FROM %s"), row((Object) null));
+            assertThat(count("{\"s\": {\"$exists\": false}}")).isEqualTo(1);
+            assertThat(count("{\"s\": {\"$exists\": true}}")).isZero();
+            assertThat(count("{\"s\": 0}")).isZero();
+            assertThat(count("{\"s\": 2}")).isZero();
+        });
     }
 
     /**
@@ -3216,7 +3198,6 @@ public class RowIndexTest extends JsonIndexTester
         flush();
         for (int id = 0; id < 300; id += 2)
             execute("UPDATE %s SET b = ? WHERE id = ?", random.nextInt(50), id);
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         List<String> expressions = new ArrayList<>();
         for (String filter : new String[]{ "", "\"filter\": {\"c\": 1}, " })
             for (String order : new String[]{ "1", "-1" })
@@ -3264,7 +3245,6 @@ public class RowIndexTest extends JsonIndexTester
         for (int id = 0; id < 6000; id++)
             execute("UPDATE %s SET created = ? WHERE id = ?", -id, id);
         assertThat(count("{\"c\": 1}")).isEqualTo(200);
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         beforeAndAfterFlush(() -> {
             long read = rowsRead();
             assertRows(searchFew("{\"filter\": {\"c\": 1}, \"sort\": {\"votes\": 1, \"created\": 1}}"), row(5800), row(5801), row(5802));
@@ -3290,7 +3270,6 @@ public class RowIndexTest extends JsonIndexTester
         for (int id = 0; id < 6000; id++)
             execute("UPDATE %s SET created = ? WHERE id = ?", -id, id);
         assertThat(count("{\"a\": 1, \"b\": 1}")).isEqualTo(3);
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         beforeAndAfterFlush(() -> {
             for (String sort : new String[]{ "{\"votes\": 1}", "{\"votes\": 1, \"created\": 1}" })
             {
@@ -3347,7 +3326,6 @@ public class RowIndexTest extends JsonIndexTester
         flush();
         for (int id = 0; id < 900; id++)
             execute("UPDATE %s SET b = ? WHERE id = ?", -id, id);
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         beforeAndAfterFlush(() -> {
             for (int matches = 1; matches <= 10; matches++)
             {
@@ -3377,7 +3355,6 @@ public class RowIndexTest extends JsonIndexTester
         for (int id = 0; id < 3000; id++)
             execute("UPDATE %s SET votes = ? WHERE id = ?", 3000 - id, id);
         // so many match that they aren't looked up at first
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         assertThat(count("{\"same\": 1}")).isEqualTo(3000);
         beforeAndAfterFlush(() -> {
             try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, "24MiB"))
@@ -3447,7 +3424,6 @@ public class RowIndexTest extends JsonIndexTester
             execute("UPDATE %s SET c = 1 WHERE id = ?", id);
         execute("UPDATE %s SET kind = 2 WHERE id = 5");
         execute("UPDATE %s SET kind = 0 WHERE id = 2999");
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         beforeAndAfterFlush(() -> {
             long read = rowsRead();
             String select = "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3";
@@ -3724,10 +3700,11 @@ public class RowIndexTest extends JsonIndexTester
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
         String start = "k".repeat(1 << 15);
         for (int i = 0; i < 100; i++)
-            execute("UPDATE %s SET a = 1 WHERE id = ?", start + i);
+            execute("UPDATE %s USING TIMESTAMP 10 SET a = 1 WHERE id = ?", start + i);
         flush();
+        // only a read knows which value a row has
         for (int i = 0; i < 100; i++)
-            execute("UPDATE %s SET a = 2 WHERE id = ?", start + i);
+            execute("UPDATE %s USING TIMESTAMP 10 SET a = 2 WHERE id = ?", start + i);
         assertCount(100, true, "{\"a\": 2}");
         try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, "4MiB"))
         {
@@ -3797,7 +3774,6 @@ public class RowIndexTest extends JsonIndexTester
         }
         for (int id = 0; id < 4000; id++)
             execute("UPDATE %s SET a = ?, u = 'red' WHERE id = ?", -id, id);
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         beforeAndAfterFlush(() -> {
             for (String sort : new String[]{ "{\"a\": 1, \"b\": 1}", "{\"$search\": {\"query\": \"red\", \"path\": [\"t\", \"u\"]}}" })
             {
@@ -3893,7 +3869,6 @@ public class RowIndexTest extends JsonIndexTester
                 compact();
             for (int id = 0; id < 4000; id++)
                 execute("UPDATE %s SET b = 1 WHERE id = ?", id);
-            DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
             beforeAndAfterFlush(() -> {
                 // compares the rows of the memtable, which counts as well
                 search("{\"sort\": {\"a\": -1}}");
@@ -3907,12 +3882,10 @@ public class RowIndexTest extends JsonIndexTester
                                row(3998), row(3997), row(3996));
                 }
                 // these are looked up
-                DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
                 long read = rowsRead();
                 assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", "{\"filter\": {\"d\": 0}, \"sort\": {\"a\": -1}}"), row(3992), row(3984), row(3976));
                 assertThat(rowsRead() - read).isLessThan(8);
                 // all that match come after the others, so they are looked up after some reads
-                DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
                 read = rowsRead();
                 assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", "{\"filter\": {\"e\": 0}, \"sort\": {\"a\": -1}}"), row(999), row(998), row(997));
                 assertThat(rowsRead() - read).isLessThan(500);
@@ -3980,7 +3953,6 @@ public class RowIndexTest extends JsonIndexTester
     {
         long seed = System.nanoTime();
         Random random = new Random(seed);
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         for (int round = 0; round < 5; round++)
         {
             createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
@@ -4036,7 +4008,6 @@ public class RowIndexTest extends JsonIndexTester
                 execute("UPDATE %s SET b = 1 WHERE id = ?", byToken.get(i));
         }
         flush();
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         long read = rowsRead();
         assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": 1}, \"sort\": {\"n\": -1}}') AND token(id) <= token(?) LIMIT 50", byToken.get(2499)).size()).isEqualTo(50);
         // these and the others up to the last of them, a quarter of the rows
@@ -4491,19 +4462,9 @@ public class RowIndexTest extends JsonIndexTester
                 execute("UPDATE %s SET " + column + " = 1 WHERE id = ?", id);
             flush();
         }
-        Injections.Counter lookups = Injections.newCounter("lookups")
-                                               .add(InvokePointBuilder.newInvokePoint().onClass(DividedRows.class.getName()).onMethod("haveValue").atEntry())
-                                               .build();
-        Injections.inject(lookups);
-        try
-        {
-            assertThat(search("{\"filter\": {\"a\": {\"$exists\": false}}}").size()).isEqualTo(10);
-            assertThat(lookups.get()).isLessThan(25);
-        }
-        finally
-        {
-            Injections.deleteAll();
-        }
+        long before = reads();
+        assertThat(search("{\"filter\": {\"a\": {\"$exists\": false}}}").size()).isEqualTo(10);
+        assertThat(reads() - before).isLessThanOrEqualTo(10);
     }
 
     /**
@@ -4528,22 +4489,11 @@ public class RowIndexTest extends JsonIndexTester
         execute("UPDATE %s SET title = 'blue' WHERE id = 17");
         execute("UPDATE %s SET nums = nums + [5] WHERE id = 18");
         execute("UPDATE %s SET nums = [-7] WHERE id = 20");
-        try
-        {
-            beforeAndAfterFlush(() -> {
-                for (DividedRows.LookUpsOfOrder lookUps : new DividedRows.LookUpsOfOrder[]{ DividedRows.LookUpsOfOrder.ALWAYS, DividedRows.LookUpsOfOrder.NEVER })
-                {
-                    DividedRows.lookUps = lookUps;
-                    assertReads(60, "{\"sort\": {\"$search\": {\"query\": \"red fox\", \"path\": [\"title\", \"body\"]}}}", (Integer[]) null);
-                    assertReads(60, "{\"filter\": {\"b\": {\"$gte\": 0}}, \"sort\": {\"nums.0\": 1}}", 20, 0, 1, 2);
-                    assertReads(60, "{\"sort\": {\"nums.0\": -1}}", rows - 1, rows - 2);
-                }
-            });
-        }
-        finally
-        {
-            DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
-        }
+        beforeAndAfterFlush(() -> {
+            assertReads(60, "{\"sort\": {\"$search\": {\"query\": \"red fox\", \"path\": [\"title\", \"body\"]}}}", (Integer[]) null);
+            assertReads(60, "{\"filter\": {\"b\": {\"$gte\": 0}}, \"sort\": {\"nums.0\": 1}}", 20, 0, 1, 2);
+            assertReads(60, "{\"sort\": {\"nums.0\": -1}}", rows - 1, rows - 2);
+        });
     }
 
     private void assertReads(int most, String expression, Integer... first) throws Throwable
@@ -4703,10 +4653,10 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
-     * The lists that a sort needs to leave out so many parts take more steps than a search may use.
+     * All parts in one SSTable lack a value that the other parts of their rows have. To look up each of them would take more steps than a search may use.
      */
     @Test
-    public void testSkippedPartsWithFewSteps() throws Throwable
+    public void testMissingValuesWithFewSteps() throws Throwable
     {
         createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
         disableCompaction();
@@ -4721,23 +4671,11 @@ public class RowIndexTest extends JsonIndexTester
         flush();
         String sort = "{\"sort\": {\"a\": 1}}";
         String missing = "{\"filter\": {\"a\": {\"$exists\": false}}}";
-        int before = DividedRows.minLookUps;
-        DividedRows.minLookUps = 100;
-        // the first search asks for the lists, and would find them if they were there before it ends
-        Injections.inject(Injections.newPause("late_lists_" + UUID.randomUUID(), 1000)
-                                    .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexGroup.class.getName()).onMethod("findSkippedPartsNow").atEntry()).build());
         try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 200_000))
         {
-            for (String search : new String[]{ sort, missing })
-            {
-                assertThat(isAnswered(search)).isFalse();
-                Util.spinAssertEquals(true, () -> isAnswered(search), 30);
-            }
-            Injections.deleteAll();
             assertRows(searchFew(sort), row(0), row(1), row(2));
             assertEmpty(searchFew(missing));
 
-            // the lists are there with the sstable of a flush and with that of a compaction, which has too many parts as well
             for (int id = 0; id < 1000; id++)
                 execute("INSERT INTO %s (id, b) VALUES (?, ?)", id, id == 7 ? -1 : 1);
             flush();
@@ -4755,7 +4693,7 @@ public class RowIndexTest extends JsonIndexTester
             assertRows(searchFew(sort), row(0), row(1), row(2));
             assertEmpty(searchFew(missing));
 
-            // a deletion that the lists don't know takes the row to the missing values, in a memtable and in an sstable
+            // a deletion takes the row to the missing values, in a memtable and in an sstable
             execute("DELETE a FROM %s WHERE id = 7");
             assertRows(searchFew(sort), row(7), row(0), row(1));
             assertRows(searchFew(missing), row(7));
@@ -4765,56 +4703,34 @@ public class RowIndexTest extends JsonIndexTester
             assertRows(searchFew(missing), row(7));
             assertRows(searchFew("{\"filter\": {\"a\": {\"$exists\": false}, \"b\": -1}}"), row(7));
         }
-        finally
-        {
-            DividedRows.minLookUps = before;
-        }
     }
 
     /**
-     * The value that a sort needs is in a part that the lists have for a value which is gone since.
+     * One part has the value, and another one deletes it.
      */
     @Test
     public void testMissingValueAfterFlushedDeletion() throws Throwable
     {
-        int minLookUps = DividedRows.minLookUps;
-        int stepsOfWalk = DividedRows.stepsOfWalkPerLookUp;
-        DividedRows.minLookUps = 0;
-        try
-        {
-            // what the flush has deleted is looked up, or found with a walk through all rows
-            for (int steps : new int[]{ 0, 1000 })
-            {
-                DividedRows.stepsOfWalkPerLookUp = steps;
-                createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int, m map<text, int>)");
-                disableCompaction();
-                index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
-                for (int id = 0; id < 3; id++)
-                    execute("INSERT INTO %s (id, b, m) VALUES (?, ?, {'x': 1})", id, id);
-                flush();
-                for (int id = 0; id < 3; id++)
-                    execute("UPDATE %s SET c = 1 WHERE id = ?", id);
-                flush();
-                String missing = "{\"filter\": {\"m.x\": {\"$exists\": false}}, \"sort\": {\"a\": 1, \"b\": 1}}";
-                assertRows(search(missing));
-                JsonIndexGroup group = (JsonIndexGroup) getCurrentColumnFamilyStore().indexManager.listIndexGroups().iterator().next();
-                Util.spinAssertEquals(true, () -> group.withoutPlace.get(PartsWithoutPlace.Sort.missing("m.x")).lists() != null, 30);
-                execute("DELETE m FROM %s WHERE id = 1");
-                assertRows(search(missing), row(1));
-                flush();
-                assertRows(search(missing), row(1));
-                execute("DELETE m['x'] FROM %s WHERE id = 2");
-                flush();
-                assertRows(search(missing), row(1), row(2));
-                compact();
-                assertRows(search(missing), row(1), row(2));
-            }
-        }
-        finally
-        {
-            DividedRows.minLookUps = minLookUps;
-            DividedRows.stepsOfWalkPerLookUp = stepsOfWalk;
-        }
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int, m map<text, int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 3; id++)
+            execute("INSERT INTO %s (id, b, m) VALUES (?, ?, {'x': 1})", id, id);
+        flush();
+        for (int id = 0; id < 3; id++)
+            execute("UPDATE %s SET c = 1 WHERE id = ?", id);
+        flush();
+        String missing = "{\"filter\": {\"m.x\": {\"$exists\": false}}, \"sort\": {\"a\": 1, \"b\": 1}}";
+        assertRows(search(missing));
+        execute("DELETE m FROM %s WHERE id = 1");
+        assertRows(search(missing), row(1));
+        flush();
+        assertRows(search(missing), row(1));
+        execute("DELETE m['x'] FROM %s WHERE id = 2");
+        flush();
+        assertRows(search(missing), row(1), row(2));
+        compact();
+        assertRows(search(missing), row(1), row(2));
     }
 
     /**
@@ -4823,83 +4739,54 @@ public class RowIndexTest extends JsonIndexTester
     @Test
     public void testPurgedDeletionOfListedValue() throws Throwable
     {
-        int minLookUps = DividedRows.minLookUps;
-        DividedRows.minLookUps = 0;
-        try
+        for (boolean isInMemory : new boolean[]{ false, true })
         {
-            for (boolean isInMemory : new boolean[]{ false, true })
+            String what = "in memory: " + isInMemory;
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int) WITH gc_grace_seconds = 0");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            ColumnFamilyStore table = getCurrentColumnFamilyStore();
+            execute("DELETE a FROM %s USING TIMESTAMP 5 WHERE id = 1");
+            flush();
+            table.snapshotWithoutMemtable("late");
+            Set<String> late = new HashSet<>();
+            for (File directory : table.getDirectories().getCFDirectories())
+                late.add(Directories.getSnapshotDirectory(directory, "late").absolutePath());
+            execute("TRUNCATE %s");
+
+            for (int id = 0; id < 3; id++)
+                execute("UPDATE %s USING TIMESTAMP 1 SET a = ? WHERE id = ?", id, id);
+            flush();
+            List<Descriptor> merged = new ArrayList<>();
+            for (SSTableReader sstable : table.getLiveSSTables())
+                merged.add(sstable.descriptor);
+            for (int id = 0; id < 3; id++)
+                execute("UPDATE %s USING TIMESTAMP 10 SET b = 1 WHERE id = ?", id);
+            if (!isInMemory)
+                flush();
+            String sort = "{\"sort\": {\"a\": 1}}";
+            String missing = "{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"b\": 1}}";
+            assertRows(search(sort), row(0), row(1), row(2));
+            assertRows(search(missing));
+            assertCount(0, true, "{\"a\": {\"$exists\": false}}");
+
+            Set<SSTableReader> before = table.getLiveSSTables();
+            assertThat(table.importNewSSTables(late, false, false, false, false, false, false, true)).isEmpty();
+            for (SSTableReader sstable : table.getLiveSSTables())
             {
-                for (boolean isSeen : new boolean[]{ false, true })
-                {
-                    String what = "in memory: " + isInMemory + ", seen: " + isSeen;
-                    createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int) WITH gc_grace_seconds = 0");
-                    disableCompaction();
-                    index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
-                    ColumnFamilyStore table = getCurrentColumnFamilyStore();
-                    JsonIndexGroup group = (JsonIndexGroup) table.indexManager.listIndexGroups().iterator().next();
-                    execute("DELETE a FROM %s USING TIMESTAMP 5 WHERE id = 1");
-                    flush();
-                    table.snapshotWithoutMemtable("late");
-                    Set<String> late = new HashSet<>();
-                    for (File directory : table.getDirectories().getCFDirectories())
-                        late.add(Directories.getSnapshotDirectory(directory, "late").absolutePath());
-                    execute("TRUNCATE %s");
-
-                    for (int id = 0; id < 3; id++)
-                        execute("UPDATE %s USING TIMESTAMP 1 SET a = ? WHERE id = ?", id, id);
-                    flush();
-                    List<Descriptor> merged = new ArrayList<>();
-                    for (SSTableReader sstable : table.getLiveSSTables())
-                        merged.add(sstable.descriptor);
-                    for (int id = 0; id < 3; id++)
-                        execute("UPDATE %s USING TIMESTAMP 10 SET b = 1 WHERE id = ?", id);
-                    if (!isInMemory)
-                        flush();
-                    String sort = "{\"sort\": {\"a\": 1}}";
-                    String missing = "{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"b\": 1}}";
-                    PartsWithoutPlace.Sort byA = new PartsWithoutPlace.Sort(List.of("a"), false);
-                    group.withoutPlace.get(byA).want();
-                    group.withoutPlace.get(PartsWithoutPlace.Sort.missing("a")).want();
-                    PartsWithoutPlace ofSort = group.withoutPlace.get(byA);
-                    PartsWithoutPlace ofFilter = group.withoutPlace.get(PartsWithoutPlace.Sort.missing("a"));
-                    group.findSkippedParts();
-                    Util.spinAssertEquals(true, () -> ofSort.lists() != null && ofFilter.lists() != null, 30);
-                    assertRows(search(sort), row(0), row(1), row(2));
-                    assertRows(search(missing));
-                    assertCount(0, true, "{\"a\": {\"$exists\": false}}");
-
-                    if (!isSeen)
-                        Injections.inject(Injections.newCustom("no_update_of_lists_" + UUID.randomUUID())
-                                                    .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexGroup.class.getName()).onMethod("findSkippedPartsNow").atEntry())
-                                                    .add(ActionBuilder.newActionBuilder().actions().doReturn(""))
-                                                    .build());
-                    Set<SSTableReader> before = table.getLiveSSTables();
-                    assertThat(table.importNewSSTables(late, false, false, false, false, false, false, true)).isEmpty();
-                    for (SSTableReader sstable : table.getLiveSSTables())
-                    {
-                        if (!before.contains(sstable))
-                            merged.add(sstable.descriptor);
-                    }
-                    assertThat(merged).hasSize(2);
-                    if (isSeen)
-                        Util.spinAssertEquals(isInMemory ? 2 : 3, () -> ofSort.lists() == null ? 0 : ofSort.lists().size(), 30);
-                    assertRows(search(sort), row(1), row(0), row(2));
-                    assertRows(search(missing), row(1));
-                    assertCount(1, true, "{\"a\": {\"$exists\": false}}");
-                    // the compaction has nothing of the row left
-                    FBUtilities.waitOnFuture(CompactionManager.instance.submitUserDefined(table, merged, FBUtilities.nowInSeconds() + 10));
-                    assertThat(table.getLiveSSTables()).as(what).hasSize(isInMemory ? 1 : 2);
-                    assertRows(search(sort), row(1), row(0), row(2));
-                    assertRows(search(missing), row(1));
-                    assertCount(1, true, "{\"a\": {\"$exists\": false}}");
-                    Injections.deleteAll();
-                }
+                if (!before.contains(sstable))
+                    merged.add(sstable.descriptor);
             }
-        }
-        finally
-        {
-            DividedRows.minLookUps = minLookUps;
-            Injections.deleteAll();
+            assertThat(merged).hasSize(2);
+            assertRows(search(sort), row(1), row(0), row(2));
+            assertRows(search(missing), row(1));
+            assertCount(1, true, "{\"a\": {\"$exists\": false}}");
+            // the compaction has nothing of the row left
+            FBUtilities.waitOnFuture(CompactionManager.instance.submitUserDefined(table, merged, FBUtilities.nowInSeconds() + 10));
+            assertThat(table.getLiveSSTables()).as(what).hasSize(isInMemory ? 1 : 2);
+            assertRows(search(sort), row(1), row(0), row(2));
+            assertRows(search(missing), row(1));
+            assertCount(1, true, "{\"a\": {\"$exists\": false}}");
         }
     }
 
@@ -4909,50 +4796,37 @@ public class RowIndexTest extends JsonIndexTester
     @Test
     public void testNoReadsOfRowsWithValueAndPartInMemory() throws Throwable
     {
-        int minLookUps = DividedRows.minLookUps;
-        DividedRows.minLookUps = 0;
-        try
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 100; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, 1, ?)", id, id);
+        flush();
+        for (int id = 0; id < 50; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        String filter = "{\"filter\": {\"a\": {\"$exists\": false}}}";
+        String sorted = "{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"b\": 1}}";
+        for (String search : new String[]{ filter, sorted })
         {
-            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
-            disableCompaction();
-            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
-            for (int id = 0; id < 100; id++)
-                execute("INSERT INTO %s (id, a, b) VALUES (?, 1, ?)", id, id);
-            flush();
-            for (int id = 0; id < 50; id++)
-                execute("UPDATE %s SET b = 1 WHERE id = ?", id);
-            JsonIndexGroup group = (JsonIndexGroup) getCurrentColumnFamilyStore().indexManager.listIndexGroups().iterator().next();
-            String filter = "{\"filter\": {\"a\": {\"$exists\": false}}}";
-            String sorted = "{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"b\": 1}}";
-            group.withoutPlace.get(PartsWithoutPlace.Sort.missing("a")).want();
-            group.findSkippedParts();
-            Util.spinAssertEquals(true, () -> group.withoutPlace.get(PartsWithoutPlace.Sort.missing("a")).lists() != null, 30);
-            for (String search : new String[]{ filter, sorted })
-            {
-                long before = reads();
-                assertRows(search(search));
-                assertThat(reads() - before).as(search).isZero();
-            }
-            // later rows in the same memtable, and one whose value is gone
-            for (int id = 50; id < 60; id++)
-                execute("UPDATE %s SET b = 1 WHERE id = ?", id);
-            execute("DELETE a FROM %s WHERE id = 3");
-            for (String search : new String[]{ filter, sorted })
-            {
-                long before = reads();
-                assertRows(search(search), row(3));
-                assertThat(reads() - before).as(search).isLessThanOrEqualTo(3);
-            }
-            flush();
-            compact();
-            execute("UPDATE %s SET b = 2 WHERE id = 3");
-            for (String search : new String[]{ filter, sorted })
-                assertRows(search(search), row(3));
+            long before = reads();
+            assertRows(search(search));
+            assertThat(reads() - before).as(search).isZero();
         }
-        finally
+        // later rows in the same memtable, and one whose value is gone
+        for (int id = 50; id < 60; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        execute("DELETE a FROM %s WHERE id = 3");
+        for (String search : new String[]{ filter, sorted })
         {
-            DividedRows.minLookUps = minLookUps;
+            long before = reads();
+            assertRows(search(search), row(3));
+            assertThat(reads() - before).as(search).isLessThanOrEqualTo(3);
         }
+        flush();
+        compact();
+        execute("UPDATE %s SET b = 2 WHERE id = 3");
+        for (String search : new String[]{ filter, sorted })
+            assertRows(search(search), row(3));
     }
 
     private long reads()
@@ -5023,19 +4897,9 @@ public class RowIndexTest extends JsonIndexTester
         for (int id = 0; id < rows; id++)
             execute("UPDATE %s SET b = 1 WHERE id = ?", id);
         flush();
-        Injections.Counter lookups = Injections.newCounter("rankedLookups")
-                                               .add(InvokePointBuilder.newInvokePoint().onClass(DividedRows.class.getName()).onMethod("haveValue").atEntry())
-                                               .build();
-        Injections.inject(lookups);
-        try
-        {
-            assertThat(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"title\": \"red\"}}') LIMIT 50").size()).isEqualTo(50);
-            assertThat(lookups.get()).isLessThan(50);
-        }
-        finally
-        {
-            Injections.deleteAll();
-        }
+        long before = reads();
+        assertThat(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"title\": \"red\"}}') LIMIT 50").size()).isEqualTo(50);
+        assertThat(reads() - before).isLessThanOrEqualTo(50);
     }
     /**
      * The segments of an index would still have the old values of a column that comes back.
@@ -5238,7 +5102,7 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
-     * An sstable keeps its deleted rows for the next sorts unless there are too many.
+     * One of the deleted rows was written again without the value.
      */
     @Test
     public void testSortBesideManyDeletedRows() throws Throwable
@@ -5254,29 +5118,8 @@ public class RowIndexTest extends JsonIndexTester
         flush();
         execute("UPDATE %s USING TIMESTAMP 30 SET b = 1 WHERE id = 2");
         flush();
-        Injections.Counter lookups = Injections.newCounter("lookups").add(InvokePointBuilder.newInvokePoint().onClass(SegmentReader.class.getName()).onMethod("rowsWithoutDocument").atEntry()).build();
-        Injections.inject(lookups);
-        int before = SSTableSegment.maxKnownDeletions;
-        try
-        {
-            for (int max : new int[]{ 4, 3 })
-            {
-                SSTableSegment.maxKnownDeletions = max;
-                ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
-                lookups.reset();
-                for (int i = 0; i < 3; i++)
-                {
-                    assertRows(search("{\"sort\": {\"a\": 1}}"), row(2), row(5));
-                    assertRows(search("{\"sort\": {\"a\": -1}}"), row(5), row(2));
-                }
-                assertThat(lookups.get()).isEqualTo(1);
-            }
-        }
-        finally
-        {
-            SSTableSegment.maxKnownDeletions = before;
-            Injections.deleteAll();
-        }
+        assertRows(search("{\"sort\": {\"a\": 1}}"), row(2), row(5));
+        assertRows(search("{\"sort\": {\"a\": -1}}"), row(5), row(2));
     }
 
     /**

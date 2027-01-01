@@ -14,69 +14,66 @@
  * limitations under the License.
  */
 
+
 package org.apache.cassandra.index.sai.json;
 
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.zip.CRC32;
-import javax.annotation.Nullable;
+
+import com.carrotsearch.hppc.IntArrayList;
+import com.carrotsearch.hppc.LongArrayList;
 
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.cassandra.index.sai.disk.io.IndexInputReader;
+import org.apache.cassandra.index.sai.disk.json.OtherVersionException;
 import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
-import org.apache.lucene.codecs.lucene90.IndexedDISI;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.store.OutputStreamIndexOutput;
-import org.apache.lucene.util.BitSetIterator;
-import org.apache.lucene.util.FixedBitSet;
 
 /**
- * A list of the rows that a segment shares with others, in a file that is written once. Nothing of the list is on the heap while it is read, however long it is.
+ * Lists of the rows that a segment shares with another one, in a file that is written once. A list tells of each row whether all of it is older than what the other one has.
+ * Nothing of a list is on the heap while it is read, however long it is.
+ * <p>
+ * A list is in blocks of 256 rows, each with the gaps between them in as many bits as the largest one needs. The start of a block is found by its first row or by the
+ * place of a row in the list.
  */
 final class SharedRowsFile implements Closeable
 {
-    private static final int MAGIC = 0x53524f57;
-    /** Without the rank tables of Lucene, as only the rows are asked for and not their positions. */
-    private static final byte NO_RANKS = -1;
-    /** The list is written in sections for so many rows of the segment each, of which the writer has one in memory. */
-    private static final int BITS_OF_A_SECTION = 20;
-    private static final int ROWS_OF_A_SECTION = 1 << BITS_OF_A_SECTION;
-
-    private static final class Section
-    {
-        private final int number;
-        private final long start;
-        private final long length;
-        private final int jumps;
-        private final int count;
-
-        private Section(int number, long start, long length, int jumps, int count)
-        {
-            this.number = number;
-            this.start = start;
-            this.length = length;
-            this.jumps = jumps;
-            this.count = count;
-        }
-    }
+    /** The last byte is the version. */
+    private static final int MAGIC = 0x53524f59;
+    static final int ROWS_OF_A_BLOCK = 1 << 8;
+    private static final int WORDS_OF_A_BLOCK = ROWS_OF_A_BLOCK / Long.SIZE;
+    private static final int BYTES_OF_AN_ENTRY = Integer.BYTES + Long.BYTES;
+    /** Which rows of a block are older. Only for some there are bits. */
+    private static final byte NONE = 0;
+    private static final byte ALL = 1;
+    private static final byte SOME = 2;
 
     static final class Writer implements Closeable
     {
         /** It isn't synced to disk, as a file that isn't whole after a crash has a wrong checksum. */
         private final IndexOutput output;
-        private final List<Section> sections = new ArrayList<>();
-        @Nullable
-        private FixedBitSet rows;
-        private int number = -1;
+        private final int[] rows = new int[ROWS_OF_A_BLOCK];
+        private final long[] older = new long[WORDS_OF_A_BLOCK];
+        private final long[] packed = new long[ROWS_OF_A_BLOCK / 2 + 1];
+        private int size;
+        private int count;
+        private final IntArrayList firstRows = new IntArrayList();
+        private final LongArrayList starts = new LongArrayList();
+        private final List<List<String>> names = new ArrayList<>();
+        private final IntArrayList counts = new IntArrayList();
+        private final LongArrayList startsOfBlocks = new LongArrayList();
 
         Writer(File file) throws IOException
         {
@@ -85,52 +82,87 @@ final class SharedRowsFile implements Closeable
 
         /**
          * @param row greater than the last one
+         * @param isOlder whether all that this segment has of the row was written before all that the other one has
          */
-        void add(int row) throws IOException
+        void add(int row, boolean isOlder) throws IOException
         {
-            if (row >>> BITS_OF_A_SECTION != number)
-            {
-                endSection();
-                number = row >>> BITS_OF_A_SECTION;
-            }
-            rows.set(row & ROWS_OF_A_SECTION - 1);
+            if (size == ROWS_OF_A_BLOCK)
+                endBlock();
+            if (isOlder)
+                older[size >> 6] |= 1L << size;
+            rows[size++] = row;
+            count++;
         }
 
-        private void endSection() throws IOException
+        private void endBlock() throws IOException
         {
-            if (rows == null)
+            firstRows.add(rows[0]);
+            starts.add(output.getFilePointer());
+            int gaps = 0;
+            for (int i = 1; i < size; i++)
+                gaps |= rows[i] - rows[i - 1] - 1;
+            int bits = Integer.SIZE - Integer.numberOfLeadingZeros(gaps);
+            int words = words(bits, size);
+            Arrays.fill(packed, 0, words + 1, 0);
+            long place = 0;
+            for (int i = 1; i < size && bits > 0; i++, place += bits)
             {
-                rows = new FixedBitSet(ROWS_OF_A_SECTION);
-                return;
+                long gap = rows[i] - rows[i - 1] - 1;
+                int word = (int) (place >> 6);
+                packed[word] |= gap << place;
+                if ((place & Long.SIZE - 1) + bits > Long.SIZE)
+                    packed[word + 1] |= gap >>> -place;
             }
-            int count = rows.cardinality();
-            long start = output.getFilePointer();
-            int jumps = Short.toUnsignedInt(IndexedDISI.writeBitSet(new BitSetIterator(rows, count), output, NO_RANKS));
-            sections.add(new Section(number, start, output.getFilePointer() - start, jumps, count));
-            rows.clear(0, ROWS_OF_A_SECTION);
+            int ofOlder = 0;
+            for (long word : older)
+                ofOlder += Long.bitCount(word);
+            byte kind = ofOlder == 0 ? NONE : ofOlder == size ? ALL : SOME;
+            output.writeByte((byte) bits);
+            output.writeByte(kind);
+            for (int word = 0; word < words; word++)
+                output.writeLong(packed[word]);
+            for (int word = 0; word < WORDS_OF_A_BLOCK && kind == SOME; word++)
+                output.writeLong(older[word]);
+            Arrays.fill(older, 0);
+            size = 0;
+        }
+
+        /**
+         * The next rows are of another list.
+         *
+         * @param of what the list is for
+         */
+        void endList(List<String> of) throws IOException
+        {
+            if (size > 0)
+                endBlock();
+            names.add(of);
+            counts.add(count);
+            startsOfBlocks.add(output.getFilePointer());
+            for (int block = 0; block < starts.size(); block++)
+            {
+                output.writeInt(firstRows.get(block));
+                output.writeLong(starts.get(block));
+            }
+            firstRows.clear();
+            starts.clear();
+            count = 0;
         }
 
         /**
          * To be called at the end. A file without it isn't used.
-         *
-         * @param names what the list is for
          */
-        void finish(List<String> names) throws IOException
+        void finish() throws IOException
         {
-            if (rows != null)
-                endSection();
             long start = output.getFilePointer();
             output.writeInt(names.size());
-            for (String name : names)
-                output.writeString(name);
-            output.writeInt(sections.size());
-            for (Section section : sections)
+            for (int list = 0; list < names.size(); list++)
             {
-                output.writeInt(section.number);
-                output.writeLong(section.start);
-                output.writeLong(section.length);
-                output.writeInt(section.jumps);
-                output.writeInt(section.count);
+                output.writeInt(names.get(list).size());
+                for (String name : names.get(list))
+                    output.writeString(name);
+                output.writeInt(counts.get(list));
+                output.writeLong(startsOfBlocks.get(list));
             }
             output.writeLong(start);
             output.writeInt(MAGIC);
@@ -144,45 +176,206 @@ final class SharedRowsFile implements Closeable
         }
     }
 
-    /**
-     * A walk through the list, for one thread.
-     */
-    final class Rows implements SharedRows.RowList
+    private static int words(int bits, int rows)
     {
-        private final IndexInputReader input;
-        private int position;
-        /** {@code null} before the first row of a section is asked for. */
-        @Nullable
-        private IndexedDISI section;
+        return (bits * (rows - 1) + Long.SIZE - 1) / Long.SIZE;
+    }
 
-        private Rows(IndexInputReader input)
+    /**
+     * One of the lists.
+     */
+    final class RowsOfSegment
+    {
+        private final List<String> names = new ArrayList<>();
+        private final int count;
+        private final long startOfBlocks;
+
+        private RowsOfSegment(IndexInput input) throws IOException
         {
+            for (int i = input.readInt(); i > 0; i--)
+                names.add(input.readString());
+            count = input.readInt();
+            startOfBlocks = input.readLong();
+        }
+
+        List<String> names()
+        {
+            return names;
+        }
+
+        int count()
+        {
+            return count;
+        }
+
+        Rows open()
+        {
+            return new Rows(this, IndexFileUtils.instance().openInput(file));
+        }
+    }
+
+    /**
+     * A walk through a list, for one thread.
+     */
+    static final class Rows implements SharedRows.RowList
+    {
+        private final int count;
+        private final long startOfBlocks;
+        private final IndexInputReader input;
+        /** Of the current block. */
+        final int[] rows = new int[ROWS_OF_A_BLOCK];
+        private final long[] older = new long[WORDS_OF_A_BLOCK];
+        private final long[] packed = new long[ROWS_OF_A_BLOCK / 2 + 1];
+        int size;
+        int position;
+        private int block = -1;
+        /** The first row of the block after this one. */
+        private int firstOfNext;
+        /** A row after which the list has no other one before the block. */
+        private int lastBefore;
+
+        private Rows(RowsOfSegment list, IndexInputReader input)
+        {
+            this.count = list.count;
+            this.startOfBlocks = list.startOfBlocks;
             this.input = input;
         }
 
         @Override
         public int firstFrom(int row) throws IOException
         {
-            while (position < sections.size() && sections.get(position).number < row >>> BITS_OF_A_SECTION)
-                nextSection();
-            while (position < sections.size())
-            {
-                Section current = sections.get(position);
-                if (section == null)
-                    section = new IndexedDISI(input, current.start, current.length, current.jumps, NO_RANKS, current.count);
-                int wanted = current.number == row >>> BITS_OF_A_SECTION ? row & ROWS_OF_A_SECTION - 1 : 0;
-                int found = section.docID() >= wanted ? section.docID() : section.advance(wanted);
-                if (found != DocIdSetIterator.NO_MORE_DOCS)
-                    return (current.number << BITS_OF_A_SECTION) + found;
-                nextSection();
-            }
-            return DocIdSetIterator.NO_MORE_DOCS;
+            if (count == 0)
+                return DocIdSetIterator.NO_MORE_DOCS;
+            if (block < 0 || row >= firstOfNext || row <= lastBefore)
+                read(blockOf(row));
+            else if (position > 0 && rows[position - 1] >= row)
+                position = 0;
+            while (position < size && rows[position] < row)
+                position++;
+            if (position < size)
+                return rows[position];
+            return read(block + 1) ? rows[0] : DocIdSetIterator.NO_MORE_DOCS;
         }
 
-        private void nextSection()
+        /**
+         * @return the last block that doesn't begin after the row, or the first one
+         */
+        private int blockOf(int row) throws IOException
         {
-            position++;
-            section = null;
+            int low = block < 0 || row <= lastBefore ? 0 : block;
+            int step = 1;
+            while (low + step < blocks() && firstRow(low + step) <= row)
+            {
+                low += step;
+                step *= 2;
+            }
+            int high = Math.min(blocks(), low + step) - 1;
+            while (low < high)
+            {
+                int middle = (low + high + 1) >>> 1;
+                if (firstRow(middle) <= row)
+                    low = middle;
+                else
+                    high = middle - 1;
+            }
+            return low;
+        }
+
+        private int firstRow(int ofBlock) throws IOException
+        {
+            input.seek(startOfBlocks + (long) ofBlock * BYTES_OF_AN_ENTRY);
+            return input.readInt();
+        }
+
+        int count()
+        {
+            return count;
+        }
+
+        private int blocks()
+        {
+            return (count + ROWS_OF_A_BLOCK - 1) / ROWS_OF_A_BLOCK;
+        }
+
+        /**
+         * @return the place of the current row in the list
+         */
+        int place()
+        {
+            return block * ROWS_OF_A_BLOCK + position;
+        }
+
+        /**
+         * Goes to a row by its place in the list, which can be before the current one.
+         *
+         * @return false if the list has fewer rows
+         */
+        boolean goTo(int place) throws IOException
+        {
+            if (place >= count)
+                return false;
+            if (place / ROWS_OF_A_BLOCK != block && !read(place / ROWS_OF_A_BLOCK))
+                return false;
+            position = place % ROWS_OF_A_BLOCK;
+            return true;
+        }
+
+        private boolean read(int next) throws IOException
+        {
+            if (next >= blocks())
+            {
+                position = size;
+                return false;
+            }
+            boolean isNext = block >= 0 && next == block + 1;
+            int last = isNext ? rows[size - 1] : -1;
+            input.seek(startOfBlocks + (long) next * BYTES_OF_AN_ENTRY);
+            rows[0] = input.readInt();
+            lastBefore = isNext ? last : next == 0 ? -1 : rows[0] - 1;
+            long start = input.readLong();
+            firstOfNext = next + 1 < blocks() ? input.readInt() : DocIdSetIterator.NO_MORE_DOCS;
+            block = next;
+            position = 0;
+            size = Math.min(ROWS_OF_A_BLOCK, count - next * ROWS_OF_A_BLOCK);
+            input.seek(start);
+            int bits = input.readByte();
+            byte kind = input.readByte();
+            int words = words(bits, size);
+            for (int word = 0; word < words; word++)
+                packed[word] = input.readLong();
+            packed[words] = 0;
+            unpack(bits);
+            for (int word = 0; word < WORDS_OF_A_BLOCK; word++)
+                older[word] = kind == SOME ? input.readLong() : kind == ALL ? -1 : 0;
+            return true;
+        }
+
+        private void unpack(int bits)
+        {
+            int row = rows[0];
+            if (bits == 0)
+            {
+                for (int i = 1; i < size; i++)
+                    rows[i] = ++row;
+                return;
+            }
+            long mask = -1L >>> -bits;
+            int place = 0;
+            for (int i = 1; i < size; i++, place += bits)
+            {
+                int word = place >> 6;
+                long gap = packed[word] >>> place;
+                if ((place & Long.SIZE - 1) + bits > Long.SIZE)
+                    gap |= packed[word + 1] << -place;
+                row += (int) (gap & mask) + 1;
+                rows[i] = row;
+            }
+        }
+
+        @Override
+        public boolean isOlder()
+        {
+            return (older[position >> 6] & 1L << position) != 0;
         }
 
         @Override
@@ -193,8 +386,7 @@ final class SharedRowsFile implements Closeable
     }
 
     private final FileHandle file;
-    private final List<String> names = new ArrayList<>();
-    private final List<Section> sections = new ArrayList<>();
+    private final List<RowsOfSegment> lists = new ArrayList<>();
 
     /**
      * @param isChecked whether to read all of it for its checksum. A list with a row too few would hide rows from searches
@@ -212,13 +404,14 @@ final class SharedRowsFile implements Closeable
                 throw new IOException(from + " is too short");
             input.seek(end);
             long start = input.readLong();
-            if (input.readInt() != MAGIC || start < 0 || start > end)
+            int magic = input.readInt();
+            if (magic != MAGIC && magic >>> Byte.SIZE == MAGIC >>> Byte.SIZE)
+                throw new OtherVersionException(from + " has another version");
+            if (magic != MAGIC || start < 0 || start > end)
                 throw new IOException(from + " has no end");
             input.seek(start);
             for (int i = input.readInt(); i > 0; i--)
-                names.add(input.readString());
-            for (int i = input.readInt(); i > 0; i--)
-                sections.add(new Section(input.readInt(), input.readLong(), input.readLong(), input.readInt(), input.readInt()));
+                lists.add(new RowsOfSegment(input));
         }
         catch (IOException | RuntimeException | FSError e)
         {
@@ -247,22 +440,9 @@ final class SharedRowsFile implements Closeable
         }
     }
 
-    List<String> names()
+    List<RowsOfSegment> lists()
     {
-        return names;
-    }
-
-    int count()
-    {
-        int count = 0;
-        for (Section section : sections)
-            count += section.count;
-        return count;
-    }
-
-    Rows open()
-    {
-        return new Rows(IndexFileUtils.instance().openInput(file));
+        return lists;
     }
 
     @Override

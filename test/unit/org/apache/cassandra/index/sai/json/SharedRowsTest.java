@@ -629,18 +629,12 @@ public class SharedRowsTest extends JsonIndexTester
                 execute("INSERT INTO %s (id, " + column + ") VALUES (?, ?)", id, id);
             flush();
         }
-        int before = DividedRows.minLookUps;
-        DividedRows.minLookUps = 100;
         // not enough to look up which rows have their place in the other SSTable
         try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 200_000))
         {
             Util.spinAssertEquals(true, () -> isAnswered("AND token(id) <= 0"), 15);
             setTokens(0);
             Util.spinAssertEquals(true, () -> isAnswered(""), 15);
-        }
-        finally
-        {
-            DividedRows.minLookUps = before;
         }
     }
 
@@ -840,11 +834,6 @@ public class SharedRowsTest extends JsonIndexTester
         write("b", 0, 1000, 2);
         assertThat(find(BOTH)).isEqualTo(500);
         ColumnFamilyStore table = getCurrentColumnFamilyStore();
-        JsonIndexGroup group = (JsonIndexGroup) table.indexManager.listIndexGroups().iterator().next();
-        PartsWithoutPlace.Sort byA = new PartsWithoutPlace.Sort(List.of("a"), false);
-        group.withoutPlace.get(byA).want();
-        group.findSkippedParts();
-        Util.spinAssertEquals(true, () -> group.withoutPlace.get(byA).lists() != null, 30);
         damageAndStopBuilds();
 
         slowDownBuildsOfMoreRowsThan(500);
@@ -934,6 +923,26 @@ public class SharedRowsTest extends JsonIndexTester
         assertThat(ofDroppedTable.exists()).isFalse();
         assertThat(ofDroppedIndex.exists()).isFalse();
         assertThat(lists()).hasSize(before - 1);
+    }
+
+    /**
+     * Each SSTable has rows in all others, so there are many more pairs than SSTables.
+     */
+    @Test
+    public void testFilesOfManySSTables() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        for (int i = 0; i < 20; i++)
+            write(i % 2 == 0 ? "a" : "b", 0, 50, 1);
+        assertThat(find(BOTH)).isEqualTo(50);
+        assertThat(lists().length).isBetween(1, 20);
+        ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
+        assertThat(find(BOTH)).isEqualTo(50);
+        assertThat(lists().length).isBetween(1, 20);
+        compact();
+        assertThat(find(BOTH)).isEqualTo(50);
+        Util.spinAssertEquals(0, () -> lists().length, 30);
     }
 
     private File[] lists()

@@ -36,6 +36,14 @@ public interface RowDocument
      */
     long timestamp();
 
+    /**
+     * @return the least write time of anything in it, a deletion included
+     */
+    default long oldestTimestamp()
+    {
+        return timestamp();
+    }
+
     boolean isDeletion();
 
     /**

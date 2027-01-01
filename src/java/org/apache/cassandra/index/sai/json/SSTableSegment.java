@@ -32,7 +32,6 @@ import java.util.function.BooleanSupplier;
 
 import javax.annotation.Nullable;
 
-import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -47,23 +46,30 @@ import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.json.text.TextSegment;
 import org.apache.cassandra.index.json.text.TextSource;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
+import org.apache.cassandra.index.sai.disk.json.ConditionEstimate;
 import org.apache.cassandra.index.sai.disk.json.KeySource;
 import org.apache.cassandra.index.sai.disk.json.KeyedRows;
 import org.apache.cassandra.index.sai.disk.json.RowKeysReader;
 import org.apache.cassandra.index.sai.disk.json.RowNumbers;
+import org.apache.cassandra.index.sai.disk.json.RowSearch;
+import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentFiles;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.BitSetIterator;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.SparseFixedBitSet;
+
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 /**
  * The open segment of an sstable, with a count of its users, and what is known of the rows whose documents were replaced.
  */
-final class SSTableSegment implements SharedRows.Source<SSTableSegment>
+final class SSTableSegment implements SharedRows.Source<SSTableSegment>, UpdatedRowsCache.Kept
 {
     private static final Logger logger = LoggerFactory.getLogger(SSTableSegment.class);
 
@@ -80,14 +86,13 @@ final class SSTableSegment implements SharedRows.Source<SSTableSegment>
     static final int ROWS_BETWEEN_CHECKS = 1 << 12;
     static final SparseFixedBitSet NO_ROWS = new SparseFixedBitSet(1);
     private static final int MAX_KNOWN_PARTITIONS = 1024;
-    @VisibleForTesting
-    static volatile int maxKnownDeletions = 1 << 16;
-    private static final int[] TOO_MANY = new int[0];
 
     final Descriptor descriptor;
     final SegmentFiles files;
     final SegmentReader segment;
     final RowKeysReader keys;
+    /** For the columns that searches have asked about, see {@link #rowsWithValue}. */
+    private final Map<String, Double> rowsWithValue = new ConcurrentHashMap<>();
     /** As {@link SegmentReader#notWhole}. */
     final int[] notWhole;
     /** Of these rows. */
@@ -117,6 +122,10 @@ final class SSTableSegment implements SharedRows.Source<SSTableSegment>
     private final AtomicInteger comparisons = new AtomicInteger();
     /** What several others replace, all in one, for the last ones that a search has asked for. */
     private volatile CombinedRows combined;
+    /** See {@link #deletions}. */
+    @Nullable
+    private volatile BitSet deletions;
+    private volatile long deletionsUsedAt;
     final Map<Memtable, DeadRows> replacedByMemtable = new ConcurrentHashMap<>();
     /** The first row and the one after the last of partitions that were deleted later, both 0 for one that has few or none. */
     private final Map<DecoratedKey, int[]> deletedPartitions = new ConcurrentHashMap<>();
@@ -124,23 +133,20 @@ final class SSTableSegment implements SharedRows.Source<SSTableSegment>
     private final Map<Descriptor, Pair> pairs = new ConcurrentHashMap<>();
     private final Map<Descriptor, VersionPairs> versions = new ConcurrentHashMap<>();
 
-    /** The rows without a document or {@link #TOO_MANY}, {@code null} until they are asked for. */
-    @Nullable
-    private volatile int[] deletions;
-
     /**
-     * @return the rows without a document, ascending, {@code null} if there are too many to keep them
+     * @param column as a path
+     * @return how many rows have a value there, about, or -1 if one has a deletion there
      */
-    @Nullable
-    int[] deletions() throws IOException
+    double rowsWithValue(String column, SearchLimit work) throws IOException
     {
-        int[] known = deletions;
-        if (known == null)
-        {
-            known = segment.rowsWithoutDocument(maxKnownDeletions);
-            deletions = known = known == null ? TOO_MANY : known;
-        }
-        return known == TOO_MANY ? null : known;
+        Double known = rowsWithValue.get(column);
+        if (known != null)
+            return known;
+        work.spend(SearchSteps.lookedUp(2));
+        boolean hasDeletion = ConditionEstimate.of(segment, SegmentCondition.hasDeletionOnlyIn(column)).share > 0;
+        double rows = hasDeletion ? -1 : ConditionEstimate.of(segment, SegmentCondition.exists(column)).share * segment.documents();
+        rowsWithValue.put(column, rows);
+        return rows;
     }
 
     @Nullable
@@ -339,9 +345,17 @@ final class SSTableSegment implements SharedRows.Source<SSTableSegment>
                 int rowInMany = found.find(rows);
                 if (rowInMany < 0)
                     continue;
-                sink.add(row, rowInMany);
+                sink.add(row, rowInMany, isOlder(rows, row, found, rowInMany), isOlder(found, rowInMany, rows, row));
             }
         }
+    }
+
+    /**
+     * @return whether all that one segment has of a row was written before all that the other one has, is deleted by it, or is the same
+     */
+    private static boolean isOlder(RowKeysReader.Cursor rows, int row, RowKeysReader.Cursor others, int rowInOther) throws IOException
+    {
+        return KeyedRows.isCovered(rows.timestamp(row), rows.oldestTimestamp(row), rows.hash(row), others.timestamp(rowInOther), others.oldestTimestamp(rowInOther), others.hash(rowInOther));
     }
 
     /**
@@ -372,6 +386,47 @@ final class SSTableSegment implements SharedRows.Source<SSTableSegment>
     boolean hasReplacedRows()
     {
         return !replacedBySSTable.isEmpty() || !replacedByMemtable.isEmpty() || saved.hasRowsOf(this);
+    }
+
+    /**
+     * @param reader of this segment
+     * @return the rows without a document
+     */
+    BitSet deletions(SegmentReader reader, SearchLimit work) throws IOException
+    {
+        BitSet known = deletions;
+        deletionsUsedAt = nanoTime();
+        if (known != null)
+            return known;
+        FixedBitSet found = new FixedBitSet(Math.max(1, reader.rowCount()));
+        found.set(0, reader.rowCount());
+        found.andNot(RowSearch.marks(reader, SegmentCondition.isDocument(), work));
+        known = ReplacedRows.compact(found);
+        if (UpdatedRowsCache.makesRoomFor(known.ramBytesUsed()))
+        {
+            deletions = known;
+            UpdatedRowsCache.register(this);
+        }
+        return known;
+    }
+
+    @Override
+    public long bytesKept()
+    {
+        BitSet known = deletions;
+        return known == null ? 0 : known.ramBytesUsed();
+    }
+
+    @Override
+    public void forgetKept()
+    {
+        deletions = null;
+    }
+
+    @Override
+    public long lastUsedAt()
+    {
+        return deletionsUsedAt;
     }
 
     /**
@@ -686,6 +741,7 @@ final class SSTableSegment implements SharedRows.Source<SSTableSegment>
         if (references.decrementAndGet() > 0)
             return;
         FileUtils.closeQuietly(segment, keys);
+        forgetKept();
         Runnable action = onClosed.getAndSet(null);
         if (action != null)
             action.run();

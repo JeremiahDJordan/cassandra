@@ -363,54 +363,6 @@ final class SSTableSegments
         }
     }
 
-    /**
-     * @return the segments with a prepared one, and without those of the sstables whose place it takes. {@code null} if it isn't there any more
-     */
-    @Nullable
-    synchronized Snapshot takeSnapshotWith(Descriptor added, Set<Descriptor> originals)
-    {
-        SSTableSegment segment = prepared.get(added);
-        if (segment == null)
-            return null;
-        List<SSTableSegment> all = new ArrayList<>(segments.size() + 1);
-        all.add(segment);
-        for (SSTableSegment other : segments.values())
-        {
-            if (!originals.contains(other.descriptor))
-                all.add(other);
-        }
-        Snapshot taken = new Snapshot(all, areMerged());
-        for (SSTableSegment one : all)
-        {
-            boolean referenced = one.tryReference();
-            assert referenced : one.descriptor;
-        }
-        return taken;
-    }
-
-    /**
-     * @return the keys of the segments of these sstables, each with those of the others that it overlaps. {@code null} if one has no segment
-     */
-    @Nullable
-    synchronized Map<String, Set<String>> keys(Set<Descriptor> sstables)
-    {
-        Map<String, Set<String>> keys = new HashMap<>();
-        for (Descriptor sstable : sstables)
-        {
-            SSTableSegment segment = segments.get(sstable);
-            if (segment == null)
-                return null;
-            Set<String> overlapping = new HashSet<>();
-            for (SSTableSegment other : open())
-            {
-                if (other != segment && other.overlaps(segment))
-                    overlapping.add(other.key());
-            }
-            keys.put(segment.key(), overlapping);
-        }
-        return keys;
-    }
-
     synchronized Collection<SSTableSegment> open()
     {
         List<SSTableSegment> open = new ArrayList<>(segments.values());

@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
@@ -742,6 +743,82 @@ public final class TextQuery
                 return null;
         }
         return new TextQuery(paths, weights, fields, words, false, 1, maxExpansions, isCrossFields, shareOfOtherPaths, null);
+    }
+
+    /**
+     * @return each word with its other forms
+     */
+    private List<List<Word>> wordsWithForms()
+    {
+        List<List<Word>> all = new ArrayList<>();
+        for (Word word : words)
+        {
+            if (!word.isAlternative())
+                all.add(new ArrayList<>());
+            all.get(all.size() - 1).add(word);
+        }
+        return all;
+    }
+
+    /**
+     * Takes the query apart, for texts that aren't in one place.
+     *
+     * @param partOfPath by the number of a path in this query, which part of the texts it belongs to
+     * @return for each word that a document needs a query for each part that it can be in, {@code null} if the document needs more than one of the words and not all of them,
+     * or if their places or paths matter
+     */
+    @Nullable
+    public List<List<TextQuery>> byWordAndPart(List<?> partOfPath)
+    {
+        if (!isOfWordsAlone() || !isAll && minWords > 1)
+            return null;
+        List<List<TextQuery>> all = new ArrayList<>();
+        for (List<Word> word : wordsWithForms())
+        {
+            List<TextQuery> ofWord = new ArrayList<>();
+            for (Object part : new LinkedHashSet<>(partOfPath))
+            {
+                TextQuery inPart = anyOf(word, partOfPath, part);
+                if (inPart != null)
+                    ofWord.add(inPart);
+            }
+            all.add(ofWord);
+        }
+        return all;
+    }
+
+    /**
+     * @return a query for one of the forms at the paths of the part, {@code null} if none of them is looked for there
+     */
+    @Nullable
+    private TextQuery anyOf(List<Word> forms, List<?> partOfPath, Object part)
+    {
+        int[] kept = new int[paths.length];
+        int size = 0;
+        for (int i = 0; i < paths.length; i++)
+        {
+            if (partOfPath.get(i).equals(part))
+                kept[size++] = i;
+        }
+        List<Word> inPart = new ArrayList<>();
+        for (Word form : forms)
+        {
+            long places = 0;
+            for (int i = 0; i < size; i++)
+                places |= form.isAt(kept[i]) ? 1L << i : 0;
+            if (places != 0)
+                inPart.add(form.at(places));
+        }
+        if (inPart.isEmpty())
+            return null;
+        int[] pathsOfPart = new int[size];
+        float[] weightsOfPart = new float[size];
+        for (int i = 0; i < size; i++)
+        {
+            pathsOfPart[i] = paths[kept[i]];
+            weightsOfPart[i] = weights[kept[i]];
+        }
+        return new TextQuery(pathsOfPart, weightsOfPart, inPart, false, maxExpansions);
     }
 
     /**

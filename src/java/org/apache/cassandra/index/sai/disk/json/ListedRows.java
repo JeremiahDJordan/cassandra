@@ -24,7 +24,7 @@ import org.apache.cassandra.index.sai.disk.PostingList;
 /**
  * Some rows of a segment, for one thread. They are asked for in any order, but an ascending one costs the least.
  */
-public interface ListedRows extends Closeable
+public interface ListedRows extends RowTest, Closeable
 {
     /**
      * @return how many there are at most
@@ -35,6 +35,27 @@ public interface ListedRows extends Closeable
      * @return the first of them from this row on, or {@link PostingList#END_OF_STREAM}
      */
     int firstFrom(int row) throws IOException;
+
+    @Override
+    default boolean contains(int row) throws IOException
+    {
+        return firstFrom(row) == row;
+    }
+
+    /**
+     * Marks those from one row to before another.
+     *
+     * @param marks a bit for each row from the first one on
+     */
+    default void mark(long[] marks, int from, int end) throws IOException
+    {
+        for (int row = firstFrom(from); row < end; row = firstFrom(row))
+        {
+            int next = Math.min(end, endOfRun(row));
+            MatchingRows.markAll(marks, row - from, next - from);
+            row = next;
+        }
+    }
 
     /**
      * @param row one of them
@@ -169,25 +190,5 @@ public interface ListedRows extends Closeable
     @Override
     default void close()
     {
-    }
-
-    /**
-     * @param bounds for each run of rows the first one and the one after the last, ascending and with rows between them
-     */
-    static ListedRows ofRuns(int[] bounds, int rowCount)
-    {
-        RowRuns runs = RowRuns.of(bounds, rowCount);
-        return runs == null ? RowRuns.ofAll(rowCount) : runs;
-    }
-
-    /**
-     * @param bounds as for {@link #ofRuns(int[], int)}, not copied
-     * @param with other rows, ascending
-     * @param without rows that aren't among these, ascending
-     */
-    static ListedRows ofRuns(int[] bounds, int rowCount, int[] with, int[] without)
-    {
-        ListedRows runs = ofRuns(bounds, rowCount);
-        return with.length == 0 && without.length == 0 ? runs : new ChangedRuns(runs, with, without);
     }
 }

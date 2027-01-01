@@ -529,6 +529,7 @@ Sorting first by a primary key column requires named partitions with `=` or `IN`
 Missing paths, `null`, objects, and arrays sort last in either direction unless `NULLS FIRST` is written.
 Of the elements of an array, only the first one can be in an order, as in `ORDER BY doc.tags[0]`. A later position and `[*]` are refused. In a whole-row index this also goes for a later field of a tuple and a later element of a list, frozen or not.
 Strings sort by their first 256 UTF-8 bytes.
+A sort reads all rows whose strings begin with the same 128 bytes together, and is refused if these take more memory than one search may hold. With the default settings that can be from about 33,000 such rows on with a heap of 8 GB, and from about 131,000 with 31 GB.
 Different non-null scalar types sort in a fixed order: numbers, strings, UUIDs, object ids, booleans, dates.
 
 A sorted query reads at the requested consistency level and refuses `SERIAL` and `LOCAL_SERIAL` on named partitions.
@@ -1240,6 +1241,14 @@ With `0` nothing is kept.
 A search whose filter would take too much memory or too many steps is refused, but it can succeed once other searches have left the rows of its conditions in the cache.
 `nodetool setcachecapacity` changes the size at runtime, and `nodetool info` and the metrics of the cache `JsonIndexFilterCache` show how it is used.
 
+=== Memory for updated rows
+
+After updates a row has parts in several SSTables. Searches on an index of whole rows keep a few bits for each of these rows, which tell whether a value is replaced by another part.
+`json_index_updated_rows_cache_size` in `cassandra.yaml` is the heap that these can take for all tables of the node, by default 1/64 of it.
+If it is full, what wasn't used for the longest time goes. What has no room is made again by each search. That takes longer the more updated rows there are.
+With `0` nothing is kept.
+The metric `UpdatedRowsCacheBytes` of the type `JsonSearch` has the size.
+
 === System properties
 
 [cols="3,2,4",options="header"]
@@ -1316,8 +1325,8 @@ The table counts all rows that a search reads in its scanned rows and tombstones
 | Metric group | Metric names | Notes
 
 | `IndexMetrics` (per index)
-| `DiskUsedBytes`, `SSTableCellCount`, `MemtableOnHeapIndexBytes`, `MemtableOffHeapIndexBytes`, `SSTablesWithoutIndex`, `SSTableRowsInParts`, `SkippedPartsBytes`
-| `SSTablesWithoutIndex` can rise briefly after flushes or compactions. `SSTableRowsInParts` and `SkippedPartsBytes` apply only to whole-row indexes.
+| `DiskUsedBytes`, `SSTableCellCount`, `MemtableOnHeapIndexBytes`, `MemtableOffHeapIndexBytes`, `SSTablesWithoutIndex`, `SSTableRowsInParts`
+| `SSTablesWithoutIndex` can rise briefly after flushes or compactions. `SSTableRowsInParts` applies only to whole-row indexes.
 
 | Query metrics (per index)
 | `QueryLatency`, `RowsFetched`, `RowsReturned`, `SearchSteps`, `SSTableIndexesHit`, `TotalRowsFetched`, `TotalRowsReturned`, `TotalQueriesCompleted`, `TotalQueryTimeouts`, `CountedFromLists`, `CountedByReading`
@@ -1325,7 +1334,7 @@ The table counts all rows that a search reads in its scanned rows and tombstones
   `RowsFetched`, `RowsReturned`, `SearchSteps`, and `SSTableIndexesHit` are histograms, which are only kept while the system property `cassandra.sai.metrics.histograms.enabled` is `true`, the default. The timer `QueryLatency` is kept while this property or `cassandra.sai.metrics.histograms.all_queries.enabled` is `true`, also the default.
 
 | `JsonSearch` (node-wide)
-| `EndedByLimit`, `EndedLate`, `TurnedAway`, `NotCompared`, `UnusedRows`, `BestWordsOfPrefix`, `BestWordsOfFuzzy`
+| `EndedByLimit`, `EndedLate`, `TurnedAway`, `NotCompared`, `UnusedRows`, `BestWordsOfPrefix`, `BestWordsOfFuzzy`, `UpdatedRowsCacheBytes`
 | Tracks search limits, slot rejections, divided-row refusals, prefetched rows, and capped prefix or fuzzy expansions.
 |===
 

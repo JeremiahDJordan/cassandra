@@ -20,10 +20,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.BitSet;
-import java.util.Collections;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -33,7 +30,6 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
-import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionPosition;
@@ -44,7 +40,6 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.model.Encodings;
-import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.disk.json.MemorySearch;
@@ -79,15 +74,11 @@ final class JsonSortedEntries extends BatchedEntries
 
     private final List<SortedSearch.Input> inputs = new ArrayList<>();
     private final List<JsonIndexView.Segment> segments = new ArrayList<>();
-    @Nullable
-    private DividedRows.SkippedParts skipped;
-    private boolean areListsWanted;
     /** Leaves out the entries of parts that have expired as a whole, {@code null} if there are none. One that deletes a value of the order still has the place of its row. */
     @Nullable
     private final SegmentCondition notGone;
     /** How many rows were read in vain because they are gone. After a batch of them the search leaves the others out, as to look for all of them can take longer than a page. */
     private int goneRows;
-    private long entriesWithoutValue;
 
     @Nullable
     private SortedSearch.Start start;
@@ -96,14 +87,11 @@ final class JsonSortedEntries extends BatchedEntries
     private final SortedSearch.Start firstStart;
     private int batch;
 
-    /** Whether one part of each row has the first value, by which the row is found. */
-    private final boolean isFoundByFirst;
     /** The divided rows by their first value alone, if several parts of them can have something of the other columns. */
     @Nullable
     private JsonSortedEntries byFirst;
-    /** The columns of which several parts of a row have something, if only such rows are wanted, for {@link #byFirst}. */
-    @Nullable
-    private final List<String> inSeveral;
+    /** Whether this finds only rows that are read for their place, for {@link #byFirst}. */
+    private final boolean isByFirst;
     /** For {@link #byFirst} the first value that it has come to, and the one behind which it needn't look now. */
     @Nullable
     private byte[] lastFirstValue;
@@ -130,16 +118,13 @@ final class JsonSortedEntries extends BatchedEntries
         long reads = conditions.reads(wanted);
         // another search takes longer than to find a few rows more, and every other estimate is too low
         this.batch = (int) Math.min(maxBatch, Math.max(firstBatch, reads + (reads - wanted) / 2));
-        this.inSeveral = null;
-        this.isFoundByFirst = filter.divided() != null && columnsOfPlace() != null && indexGroup.index.pathOfPlace(sort) != null;
+        this.isByFirst = false;
         try
         {
             view.askForEdges(work);
             findInputs();
-            if (isFoundByFirst && !isOver && filter.divided().canBeInSeveral(columnsOfPlace()))
+            if (!isOver && filter.divided() != null && filter.divided().canHaveRowsReadByFirst())
                 byFirst = new JsonSortedEntries(this);
-            if (beginsWithMissing())
-                skipParts();
         }
         catch (IOException e)
         {
@@ -164,9 +149,8 @@ final class JsonSortedEntries extends BatchedEntries
         this.path = sort.path();
         this.fields = sort.isCompound() ? sort : null;
         this.isDescending = others.isDescending;
-        this.inSeveral = others.columnsOfPlace();
         this.notGone = others.notGone;
-        this.isFoundByFirst = false;
+        this.isByFirst = true;
         byte[] first = others.after == null ? null : others.firstValue(others.after);
         if (first == null)
             this.start = null;
@@ -178,21 +162,12 @@ final class JsonSortedEntries extends BatchedEntries
         this.firstStart = start;
         this.batch = firstBatch;
         findInputs();
-        if (first == null ? beginsWithMissing() : typedValue(first) == null)
-            skipParts();
-    }
-
-    @Override
-    @Nullable
-    List<String> columnsReadAtStart()
-    {
-        return isFoundByFirst ? null : columnsOfPlace();
     }
 
     @Override
     boolean isPlacedByRead(Found entry)
     {
-        return super.isPlacedByRead(entry) || byFirst != null && (group.contains(entry.place.key) || filter.divided().isGiven(entry.place.key));
+        return super.isPlacedByRead(entry) || byFirst != null && group.contains(entry.place.key);
     }
 
     /**
@@ -218,15 +193,12 @@ final class JsonSortedEntries extends BatchedEntries
         for (; first != null && Arrays.equals(byFirst.valueOf(first), value); first = byFirst.found.peek())
         {
             byFirst.pass();
-            if (!filter.divided().isGiven(first.place.key) && reached.putIfAbsent(first.place.key, first) == null)
+            if (reached.putIfAbsent(first.place.key, first) == null)
             {
                 bytes += BYTES_OF_A_READ_ENTRY + JsonCount.BYTES_OF_A_KEY + first.place.key.partitionKey.getKey().remaining();
                 // before the first of them is read
                 work.hold(this, group, bytes);
             }
-            // to find out which of them match costs less than to read so many
-            if (areTooManyInVain(reached.size()))
-                lookUpAll();
             byFirst.findNextUpTo(value);
         }
         for (Found entry : reached.values())
@@ -284,17 +256,6 @@ final class JsonSortedEntries extends BatchedEntries
         return isDescending ? -order : order;
     }
 
-    /**
-     * @return whether the search begins among the documents that lack the first value. Another one can end before it comes to them, so it doesn't load the lists for that
-     */
-    private boolean beginsWithMissing()
-    {
-        if (start != null)
-            return typedValue(fields == null ? after.sortKey : firstValue(after)) == null;
-        SortOrder.Field first = expression.query().sort().fields().get(0);
-        return first.missing == null ? !isDescending : first.missing == SortOrder.Missing.FIRST;
-    }
-
     private byte[] firstValue(SortedPlace place)
     {
         return (expression.keyColumns() == null ? fields.split(place.sortKey) : expression.keyColumns().values(place))[0];
@@ -309,33 +270,12 @@ final class JsonSortedEntries extends BatchedEntries
             JsonIndexView.Segment segment = view.segments().get(i);
             if (segment.rowCount() == 0)
                 continue;
-            int[] runs = skipped == null ? segment.rowsIn(cfs, work) : skipped.searched[i];
+            int[] runs = segment.rowsIn(cfs, work);
             if (runs.length == 0)
                 continue;
             segments.add(segment);
             inputs.add(new SortedSearch.Input(segment.reader, segment, segment.tokenBefore(0), runs));
         }
-    }
-
-    /**
-     * Leaves out the parts that needn't be searched, if there are lists of them.
-     */
-    private void skipParts() throws IOException
-    {
-        if (filter.divided() == null)
-            return;
-        List<String> columns = columnsReadAtStart();
-        List<String> paths = columns != null ? columns : pathsOfPlace();
-        if (paths.isEmpty())
-            return;
-        if (entriesWithoutValue > DividedRows.minLookUps && !areListsWanted)
-        {
-            areListsWanted = true;
-            filter.divided().wantSkippedParts(paths, columns != null);
-        }
-        skipped = filter.divided().skippedParts(paths, columns != null);
-        if (skipped != null)
-            findInputs();
     }
 
     private SortedSearch.Start start(SortedPlace after)
@@ -368,28 +308,6 @@ final class JsonSortedEntries extends BatchedEntries
         if (Arrays.equals(sortKey, MISSING) || sortKey[0] == Encodings.SORT_MISSING_LAST)
             return null;
         return SegmentKeys.cut(sortKey);
-    }
-
-    @Override
-    @Nullable
-    List<String> columnsOfPlace()
-    {
-        List<String> columns = new ArrayList<>();
-        boolean isDivisible = false;
-        int values = 0;
-        for (SortOrder.Field field : expression.query().sort().fields())
-        {
-            List<String> segments = EscapedPaths.split(field.path);
-            String column = EscapedPaths.join(segments.subList(0, 1));
-            // each part has the key
-            if (cfs.metadata().getColumn(ColumnIdentifier.getInterned(segments.get(0), true)).isPrimaryKeyColumn())
-                continue;
-            values++;
-            if (!columns.contains(column))
-                columns.add(column);
-            isDivisible |= documents.isDivisible(segments);
-        }
-        return isDivisible || values > 1 ? columns : null;
     }
 
     @Override
@@ -480,39 +398,14 @@ final class JsonSortedEntries extends BatchedEntries
     @Override
     void search() throws IOException
     {
-        searchNext();
-        if (inSeveral != null)
-            leaveOthersOut();
-    }
-
-    /**
-     * Leaves only the rows of which several parts have something of the columns. The others have their place already.
-     */
-    private void leaveOthersOut() throws IOException
-    {
-        List<Found> all = new ArrayList<>(found);
-        List<RowKey> keys = new ArrayList<>(all.size());
-        for (Found entry : all)
-            keys.add(entry.place.key);
-        BitSet several = filter.divided().areInSeveral(keys, inSeveral);
-        found.clear();
-        for (int i = several.nextSetBit(0); i >= 0; i = several.nextSetBit(i + 1))
-            found.add(all.get(i));
-    }
-
-    private void searchNext() throws IOException
-    {
-        if (skipped == null && entriesWithoutValue > 0)
-            skipParts();
         List<Hit> hits = hits(batch);
         boolean isLast = hits.size() < batch;
-        if (inSeveral != null)
+        if (isByFirst)
             reach(hits);
         if (fields != null)
         {
-            Set<Hit> withoutPlace = withoutPlace(hits, isLast);
             for (Hit hit : hits)
-                if (JsonIndexView.isIn(ranges, hit.key.partitionKey) && !withoutPlace.contains(hit))
+                if (JsonIndexView.isIn(ranges, hit.key.partitionKey))
                     found.add(hit.found(expression.compact(hit.value)));
             if (isLast)
                 isOver = true;
@@ -535,10 +428,9 @@ final class JsonSortedEntries extends BatchedEntries
             return;
         }
 
-        Set<Hit> withoutPlace = withoutPlace(hits.subList(0, size), isLast);
         for (Hit hit : hits.subList(0, size))
         {
-            if (JsonIndexView.isIn(ranges, hit.key.partitionKey) && !withoutPlace.contains(hit))
+            if (JsonIndexView.isIn(ranges, hit.key.partitionKey))
                 found.add(hit.found(hit.value == null ? MISSING : hit.value));
         }
         if (size < hits.size())
@@ -551,82 +443,19 @@ final class JsonSortedEntries extends BatchedEntries
     }
 
     /**
-     * @param isLast whether no more hits come after these
-     * @return the hits without a value in rows that have one from another part, so that a read would only show that they aren't there
-     */
-    private Set<Hit> withoutPlace(List<Hit> hits, boolean isLast) throws IOException
-    {
-        if (filter.divided() == null)
-            return Collections.emptySet();
-        List<Hit> missing = new ArrayList<>();
-        // the next search begins behind the last row, and another part of it at the same place doesn't come then
-        RowKey lastKey = isLast || hits.isEmpty() ? null : hits.get(hits.size() - 1).key;
-        for (Hit hit : hits)
-        {
-            if (isMissing(hit) && !hit.key.equals(lastKey))
-                missing.add(hit);
-        }
-        if (missing.isEmpty())
-            return Collections.emptySet();
-        entriesWithoutValue += missing.size();
-        List<RowKey> keys = new ArrayList<>(missing.size());
-        List<JsonIndexView.Source> sources = new ArrayList<>(missing.size());
-        for (Hit hit : missing)
-        {
-            keys.add(hit.key);
-            sources.add(hit.source);
-        }
-        List<String> columns = columnsReadAtStart();
-        BitSet left = filter.divided().havePlaceElsewhere(keys, sources, columns != null ? columns : pathsOfPlace(), columns != null);
-        Set<Hit> withoutPlace = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (int i = left.nextSetBit(0); i >= 0; i = left.nextSetBit(i + 1))
-            withoutPlace.add(missing.get(i));
-        return withoutPlace;
-    }
-
-    /**
-     * @return the paths of the sort without columns of the key
-     */
-    private List<String> pathsOfPlace()
-    {
-        if (isFoundByFirst)
-            return List.of(path);
-        List<String> paths = new ArrayList<>();
-        for (SortOrder.Field field : expression.query().sort().fields())
-        {
-            if (!cfs.metadata().getColumn(ColumnIdentifier.getInterned(EscapedPaths.split(field.path).get(0), true)).isPrimaryKeyColumn())
-                paths.add(field.path);
-        }
-        return paths;
-    }
-
-    /**
-     * @return whether the part of the row lacks one of the values that give its place
-     */
-    private boolean isMissing(Hit hit)
-    {
-        if (fields == null || hit.value == null)
-            return hit.value == null;
-        byte[][] values = fields.split(hit.value);
-        // a row that lacks another one here is among those that are read
-        for (int i = 0; i < (isFoundByFirst ? 1 : values.length); i++)
-        {
-            if (fields.fields().get(i).keyColumn == null && typedValue(values[i]) == null)
-                return true;
-        }
-        return false;
-    }
-
-    /**
      * Finds all rows with the same start of a long string.
      */
     private void searchStrings(List<Hit> hits, boolean isLast) throws IOException
     {
         byte[] value = hits.get(0).value;
         int limit = batch;
-        while (!isLast && Arrays.equals(hits.get(hits.size() - 1).value, value))
+        work.release(this, found);
+        // a search for more rows can have others before these, which the one before has left out as they don't match
+        while (!isLast && compareValues(hits.get(hits.size() - 1).value, value) <= 0)
         {
             limit = Math.multiplyExact(limit, 2);
+            // before they are there, and then the entries of those that match
+            work.hold(this, found, (long) limit * (BYTES_OF_A_READ_ENTRY + JsonCount.BYTES_OF_A_KEY));
             hits = hits(limit);
             isLast = hits.size() < limit;
         }
@@ -635,10 +464,11 @@ final class JsonSortedEntries extends BatchedEntries
         boolean isAtEnd = true;
         for (Hit hit : hits)
         {
-            isAtEnd = Arrays.equals(hit.value, value);
+            int byValue = compareValues(hit.value, value);
+            isAtEnd = byValue <= 0;
             if (!isAtEnd)
                 break;
-            if (!JsonIndexView.isIn(ranges, hit.key.partitionKey))
+            if (byValue < 0 || !JsonIndexView.isIn(ranges, hit.key.partitionKey))
                 continue;
             ImmutableBTreePartition partition = read(hit.key);
             Row row = row(partition, hit.key);
@@ -648,8 +478,6 @@ final class JsonSortedEntries extends BatchedEntries
                 rejected(hit.found(value), partition.partitionLevelDeletion(), row);
             else if (after == null || order.compare(place, after) > 0)
                 ofValue.add(hit.found(place.sortKey));
-            if (areTooManyInVain(0) && lookUpAll())
-                return;
         }
         ofValue.sort((left, right) -> order.compare(left.place, right.place));
         found.addAll(ofValue);
@@ -722,12 +550,11 @@ final class JsonSortedEntries extends BatchedEntries
     private List<SegmentCondition> conditions() throws IOException
     {
         boolean leavesOutGone = notGone != null && goneRows >= firstBatch;
-        if (inSeveral == null && !leavesOutGone)
+        if (!isByFirst && !leavesOutGone)
             return conditions.lookedUp();
         List<SegmentCondition> all = new ArrayList<>(conditions.lookedUp());
-        // a condition that is only a list of rows stands for the ranges themselves
-        if (inSeveral != null)
-            all.add(SegmentCondition.union(List.of(filter.divided().asCondition())));
+        if (isByFirst)
+            all.addAll(filter.divided().areReadByFirst());
         if (leavesOutGone)
             all.add(notGone);
         return all;
@@ -758,13 +585,7 @@ final class JsonSortedEntries extends BatchedEntries
         List<Hit> inMemory = new ArrayList<>();
         SortedFields onShards = fields == null ? null : sortedFields((input, row) -> view.shards().get(input).documents.rowKey(row));
         MemorySearch memtables = onShards == null ? view.memory() : view.memory().withFields(onShards);
-        List<SegmentCondition> ofShards = conditions();
-        if (skipped != null && skipped.inMemory != null)
-        {
-            ofShards = new ArrayList<>(ofShards);
-            ofShards.add(skipped.inMemory);
-        }
-        for (SortedSearch.Hit hit : memtables.page(path, isDescending, ofShards, start, limit, work))
+        for (SortedSearch.Hit hit : memtables.page(path, isDescending, conditions(), start, limit, work))
         {
             JsonIndexView.Shard shard = view.shards().get(hit.input);
             inMemory.add(new Hit(fields == null ? hit.value : hit.sortKey, shard.documents.rowKey(hit.row), shard, hit.row, shard.documents.timestamp(hit.row)));
@@ -786,13 +607,17 @@ final class JsonSortedEntries extends BatchedEntries
 
     private int compare(Hit left, Hit right)
     {
+        int byValue = compareValues(left.value, right.value);
+        return byValue != 0 ? byValue : left.key.compareTo(right.key);
+    }
+
+    private int compareValues(@Nullable byte[] left, @Nullable byte[] right)
+    {
         int byValue;
-        if (left.value == null || right.value == null)
-            byValue = Boolean.compare(left.value != null, right.value != null);
+        if (left == null || right == null)
+            byValue = Boolean.compare(left != null, right != null);
         else
-            byValue = Arrays.compareUnsigned(left.value, right.value);
-        if (byValue != 0)
-            return fields == null && isDescending ? -byValue : byValue;
-        return left.key.compareTo(right.key);
+            byValue = Arrays.compareUnsigned(left, right);
+        return fields == null && isDescending ? -byValue : byValue;
     }
 }

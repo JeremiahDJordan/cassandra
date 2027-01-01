@@ -154,6 +154,23 @@ public final class MemorySearch
          */
         public RowSet rows(List<SegmentCondition> conditions, boolean isExact, SearchLimit work) throws IOException
         {
+            RowSet rows = withoutTests(conditions, isExact, work);
+            List<SegmentCondition> tests = tests(conditions);
+            if (!tests.isEmpty())
+                rows.retain(row -> !isLeftOut(tests, row));
+            return rows;
+        }
+
+        /**
+         * @return the same rows with others that {@link #isLeftOut} tells
+         */
+        public RowSet rowsToTest(List<SegmentCondition> conditions, boolean isExact, SearchLimit work) throws IOException
+        {
+            return withoutTests(conditions, isExact, work);
+        }
+
+        private RowSet withoutTests(List<SegmentCondition> conditions, boolean isExact, SearchLimit work) throws IOException
+        {
             StepCounter steps = new StepCounter(work);
             try
             {
@@ -168,6 +185,19 @@ public final class MemorySearch
         }
 
         /**
+         * @param tests the conditions of which each only tells of single rows whether they match
+         */
+        public boolean isLeftOut(List<SegmentCondition> tests, int row) throws IOException
+        {
+            for (int i = 0; i < tests.size(); i++)
+            {
+                if (tests.get(i).leavesOut(this, row))
+                    return true;
+            }
+            return false;
+        }
+
+        /**
          * To be called when nobody uses the rows of a search in this shard any more.
          */
         public void release(SearchLimit work)
@@ -177,7 +207,7 @@ public final class MemorySearch
 
         /**
          * @param wide gets the ranges whose rows take long to look for, which are left to the caller; {@code null} to test them here
-         * @return {@code null} if all conditions are such ranges
+         * @return the rows without a look at the conditions that are tests, {@code null} if all others are such ranges
          */
         @Nullable
         private RowSet matching(List<SegmentCondition> conditions, @Nullable List<ValuesInRange> wide, boolean isExact, StepCounter steps) throws IOException
@@ -191,8 +221,14 @@ public final class MemorySearch
             boolean isWantedListed = false;
             // most are few, and the others leave out more
             List<RowSet> excluded = new ArrayList<>();
+            boolean hasTests = false;
             for (SegmentCondition condition : SegmentMatches.cheapestFirst(conditions))
             {
+                if (condition.isTest())
+                {
+                    hasTests = true;
+                    continue;
+                }
                 if (!isExact && SegmentMatches.isLeftToRows(condition, fewest))
                 {
                     condition.wasSkipped = true;
@@ -236,7 +272,7 @@ public final class MemorySearch
                 fewest = Math.min(fewest, rows.size());
             }
             // these have rows without a document, and no range has
-            if (sets.isEmpty() && !excluded.isEmpty())
+            if (sets.isEmpty() && (!excluded.isEmpty() || hasTests && wide == null && tested.isEmpty()))
             {
                 sets.add(documents(steps));
                 fewest = sets.get(0).size();
@@ -292,7 +328,17 @@ public final class MemorySearch
             RowSet matching = matching(conditions, wide, false, steps);
             steps.finish();
             // those of the matching rows that aren't wanted are tested
-            return new Filter(matching, wide, isWanted);
+            List<SegmentCondition> tests = tests(conditions);
+            return new Filter(matching, wide, tests.isEmpty() ? isWanted : row -> {
+                try
+                {
+                    return isWanted.test(row) && !isLeftOut(tests, row);
+                }
+                catch (IOException e)
+                {
+                    throw new UncheckedIOException(e);
+                }
+            });
         }
 
         private final class Filter implements RowFilter
@@ -712,6 +758,8 @@ public final class MemorySearch
     @Nullable
     private final SortedFields.Rows[] fields;
     private Place candidate;
+    /** Of the page, for the rows that would be in it. */
+    private List<SegmentCondition> tests = List.of();
 
     public MemorySearch(List<Shard> shards)
     {
@@ -733,6 +781,16 @@ public final class MemorySearch
             fields[i] = order.new Rows(i, shard.tableRows, null, shard.segment);
         }
         return new MemorySearch(shards, fields);
+    }
+
+    /**
+     * @return those that only tell of single rows whether they match
+     */
+    public static List<SegmentCondition> tests(List<SegmentCondition> conditions)
+    {
+        List<SegmentCondition> tests = new ArrayList<>(conditions);
+        tests.removeIf(condition -> !condition.isTest());
+        return tests;
     }
 
     private static ByteComparable key(byte[] key)
@@ -776,10 +834,12 @@ public final class MemorySearch
                                         StepCounter steps)
     throws IOException
     {
+        tests = tests(conditions);
+        conditions = new ArrayList<>(conditions);
+        conditions.removeIf(SegmentCondition::isTest);
         if (fields != null && fields[0].startsWithKey())
             return byKey(conditions, start, limit, steps);
         byte[] prefix = SegmentKeys.prefix(path, SegmentKeys.VALUE);
-        conditions = new ArrayList<>(conditions);
         conditions.replaceAll(condition -> withoutElements(condition, steps));
         SortedKeys keys = SortedKeys.of(prefix, conditions);
         if (keys.isEmpty())
@@ -1010,6 +1070,9 @@ public final class MemorySearch
                     {
                         if (walk.matching != null && !walk.matching.contains(rows[i]))
                             continue;
+                        // the others are tested if they are better than those that are kept
+                        if (fields == null && !isStart && firstHit == null && group.isEmpty() && walk.shard.isLeftOut(tests, rows[i]))
+                            continue;
                         if (value == null)
                             value = Arrays.copyOfRange(key, prefix.length, key.length);
                         SortedSearch.Hit hit = new SortedSearch.Hit(walk.position, rows[i], value);
@@ -1054,6 +1117,8 @@ public final class MemorySearch
         if (start != null && !(full == null ? start.isBefore(place.token, place.tableRows, hit.row) : full.isAfter(start)))
             return;
         if (best.size() == limit && best.comparator().compare(place, best.peek()) <= 0)
+            return;
+        if (shards.get(hit.input).isLeftOut(tests, hit.row))
             return;
         Place replaced = best.size() == limit ? best.poll() : null;
         if (full != null)

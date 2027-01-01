@@ -36,7 +36,7 @@ final class RowKeysPage
     static final int BYTES = 4096;
     /**
      * The length, the number of the first row, how many rows and how many partitions there are, the smallest write time, the bytes
-     * that the others have more than that, and flags.
+     * that the others have more than that, and flags with the bytes by which the oldest time of a row is less than its own.
      */
     static final int HEADER_BYTES = 2 * Integer.BYTES + 2 * Short.BYTES + Long.BYTES + 2;
     static final int PLACE_OF_LENGTH = 0;
@@ -50,6 +50,8 @@ final class RowKeysPage
     static final int FLAG_CONTINUED = 1;
     static final int FLAG_HAS_CLUSTERINGS = 2;
     static final int FLAG_HAS_DELETIONS = 4;
+    /** Above the flags. */
+    static final int SHIFT_OF_AGE_BYTES = 4;
 
     /** The first row in the page and the token of a partition without a deletion time. */
     static final int PARTITION_BYTES = Short.BYTES + Long.BYTES;
@@ -75,6 +77,8 @@ final class RowKeysPage
     private long minTimestamp;
     private int timeBytes;
     private long timeMask;
+    private int ageBytes;
+    private long ageMask;
     private boolean isContinued;
     private boolean hasClusterings;
     private boolean hasDeletions;
@@ -181,7 +185,8 @@ final class RowKeysPage
         int parsedTimeBytes = page.get(base + PLACE_OF_TIME_BYTES);
         int flags = page.get(base + PLACE_OF_FLAGS) & 0xFF;
         boolean parsedClusterings = (flags & FLAG_HAS_CLUSTERINGS) != 0;
-        if (parsedTimeBytes < 0 || parsedTimeBytes > Long.BYTES || parsedClusterings != expectedClusterings)
+        int parsedAgeBytes = flags >>> SHIFT_OF_AGE_BYTES;
+        if (parsedTimeBytes < 0 || parsedTimeBytes > Long.BYTES || parsedAgeBytes > Long.BYTES || parsedClusterings != expectedClusterings)
         {
             release();
             return false;
@@ -193,7 +198,9 @@ final class RowKeysPage
         partitions = page.getShort(base + PLACE_OF_PARTITIONS) & 0xFFFF;
         minTimestamp = page.getLong(base + PLACE_OF_MIN_TIMESTAMP);
         timeBytes = parsedTimeBytes;
-        timeMask = timeBytes == 0 ? 0L : -1L >>> (Long.SIZE - timeBytes * Byte.SIZE);
+        timeMask = maskOf(timeBytes);
+        ageBytes = parsedAgeBytes;
+        ageMask = maskOf(ageBytes);
         isContinued = (flags & FLAG_CONTINUED) != 0;
         hasClusterings = parsedClusterings;
         hasDeletions = (flags & FLAG_HAS_DELETIONS) != 0;
@@ -202,7 +209,7 @@ final class RowKeysPage
         {
             partitionFixedBytes = hasDeletions ? PARTITION_WITH_DELETION_BYTES : PARTITION_BYTES;
             partitionStride = partitionFixedBytes + endBytes;
-            rowStride = timeBytes + HASH_BYTES + endBytes;
+            rowStride = timeBytes + ageBytes + HASH_BYTES + endBytes;
             startOfRows = HEADER_BYTES + partitions * partitionStride;
             startOfKeys = startOfRows + rows * rowStride;
             startOfClusterings = keyEnd(partitions - 1);
@@ -211,7 +218,7 @@ final class RowKeysPage
         {
             partitionFixedBytes = 0;
             partitionStride = 0;
-            rowStride = Long.BYTES + timeBytes + HASH_BYTES + endBytes;
+            rowStride = Long.BYTES + timeBytes + ageBytes + HASH_BYTES + endBytes;
             startOfRows = HEADER_BYTES;
             startOfKeys = HEADER_BYTES + rows * rowStride;
             startOfClusterings = length;
@@ -364,7 +371,7 @@ final class RowKeysPage
             return startOfKeys;
         int offset = hasClusterings
                      ? partitionOffset(partition) + partitionFixedBytes
-                     : HEADER_BYTES + partition * rowStride + Long.BYTES + timeBytes + HASH_BYTES;
+                     : placeOfTime(partition) + timeBytes + ageBytes + HASH_BYTES;
         return startOfKeys + end(offset);
     }
 
@@ -405,14 +412,30 @@ final class RowKeysPage
 
     long timestamp(int row)
     {
-        int offset = hasClusterings ? rowOffset(row) : HEADER_BYTES + row * rowStride + Long.BYTES;
-        return minTimestamp + (page.getLong(base + offset) & timeMask);
+        return minTimestamp + (page.getLong(base + placeOfTime(row)) & timeMask);
+    }
+
+    /**
+     * @return the least time of anything in the row
+     */
+    long oldestTimestamp(int row)
+    {
+        return timestamp(row) - (page.getLong(base + placeOfTime(row) + timeBytes) & ageMask);
+    }
+
+    private int placeOfTime(int row)
+    {
+        return hasClusterings ? rowOffset(row) : HEADER_BYTES + row * rowStride + Long.BYTES;
+    }
+
+    private static long maskOf(int bytes)
+    {
+        return bytes == 0 ? 0L : -1L >>> (Long.SIZE - bytes * Byte.SIZE);
     }
 
     long hash(int row)
     {
-        int offset = (hasClusterings ? rowOffset(row) : HEADER_BYTES + row * rowStride + Long.BYTES) + timeBytes;
-        return page.getLong(base + offset) & HASH_MASK;
+        return page.getLong(base + placeOfTime(row) + timeBytes + ageBytes) & HASH_MASK;
     }
 
     private int clusteringStart(int row)
@@ -422,7 +445,7 @@ final class RowKeysPage
 
     private int clusteringEnd(int row)
     {
-        return startOfClusterings + end(rowOffset(row) + timeBytes + HASH_BYTES);
+        return startOfClusterings + end(rowOffset(row) + timeBytes + ageBytes + HASH_BYTES);
     }
 
     ByteBuffer clustering(int row, int partition)

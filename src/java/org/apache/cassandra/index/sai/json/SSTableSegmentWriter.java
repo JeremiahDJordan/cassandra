@@ -164,11 +164,11 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
         try
         {
             if (hasDocument)
-                add(row.clustering(), document, document.timestamp());
+                add(row.clustering(), document, document.timestamp(), document.oldestTimestamp());
             else if (comparator.size() == 0)
                 deletion = Math.max(deletion, deletionOfRow);
             else if (deletionOfRow != RowKeysReader.NO_DELETION)
-                add(row.clustering(), null, deletionOfRow);
+                add(row.clustering(), null, deletionOfRow, deletionOfRow);
         }
         catch (IOException e)
         {
@@ -186,7 +186,7 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
             try
             {
                 if (comparator.size() == 0)
-                    add(Clustering.EMPTY, null, deletion);
+                    add(Clustering.EMPTY, null, deletion, deletion);
                 else
                     startPartition();
             }
@@ -232,7 +232,7 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     /**
      * @param document {@code null} for a deletion
      */
-    private void add(Clustering<?> clustering, @Nullable RowDocument document, long timestamp) throws IOException
+    private void add(Clustering<?> clustering, @Nullable RowDocument document, long timestamp, long oldestTimestamp) throws IOException
     {
         int row = startRow(clustering);
         if (row < 0)
@@ -243,7 +243,7 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
         long hash = document == null ? KeyedRows.DELETION : SegmentSource.hash(document);
         if (document != null && !findInSources(clusteringBytes, timestamp, hash, row))
             parsed.add(document, row);
-        rowKeys.add(clusteringBytes, timestamp, hash);
+        rowKeys.add(clusteringBytes, timestamp, oldestTimestamp, hash);
     }
 
     private void logLongWord()

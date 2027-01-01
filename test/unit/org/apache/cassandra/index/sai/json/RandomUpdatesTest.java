@@ -68,7 +68,6 @@ public class RandomUpdatesTest extends JsonIndexTester
     @After
     public void restore()
     {
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
         RandomRowIndexTest.setBatches(false);
     }
 
@@ -199,7 +198,6 @@ public class RandomUpdatesTest extends JsonIndexTester
         createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, s set<int>, f frozen<set<int>>, m map<text, int>, t text, u text, v vector<float, 2>)");
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 't, u'}");
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[random.nextInt(3)];
         RandomRowIndexTest.setBatches(random.nextBoolean());
         List<String> writes = new ArrayList<>();
         // in some tables each SSTable is newer than those before, in the others the times are mixed
@@ -269,7 +267,7 @@ public class RandomUpdatesTest extends JsonIndexTester
             String json = filter.getKey().replace('\'', '"');
             String as = "seed " + seed + ", " + json + " after\n" + String.join(";\n", writes);
             assertThat(executeLocalSearch(state, "SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + json + '}').one().getLong("count")).as(as).isEqualTo(expected.size());
-            String sort = List.of("", ", \"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"t\"}}", ", \"sort\": {\"a\": 1}", ", \"sort\": {\"b\": -1}", ", \"sort\": {\"b\": 1, \"a\": -1}").get(random.nextInt(5));
+            String sort = List.of("", ", \"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"t\"}}", ", \"sort\": {\"a\": 1}", ", \"sort\": {\"b\": -1}", ", \"sort\": {\"b\": 1, \"a\": -1}", ", \"sort\": {\"id\": 1}", ", \"sort\": {\"id\": 1, \"a\": 1}").get(random.nextInt(7));
             if (sort.contains("$search"))
                 expected.retainAll(ids(rows, row -> hasWord(row, "t", "red")));
             int limit = random.nextInt(2) == 0 ? 100 : 1 + random.nextInt(10);
@@ -289,7 +287,7 @@ public class RandomUpdatesTest extends JsonIndexTester
             }
             Comparator<UntypedResultSet.Row> byB = Comparator.comparingInt(row -> number(row, "b"));
             Comparator<UntypedResultSet.Row> byA = Comparator.comparingInt(row -> number(row, "a"));
-            Comparator<UntypedResultSet.Row> order = !sort.contains("\"b\"") ? byA : !sort.contains("\"a\"") ? byB.reversed() : byB.thenComparing(byA.reversed());
+            Comparator<UntypedResultSet.Row> order = sort.contains("\"id\"") ? Comparator.comparingInt(row -> row.getInt("id")) : !sort.contains("\"b\"") ? byA : !sort.contains("\"a\"") ? byB.reversed() : byB.thenComparing(byA.reversed());
             matching.sort(order);
             for (int i = 0; i < found.size(); i++)
             {

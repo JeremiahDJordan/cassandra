@@ -643,6 +643,17 @@ json_index_filter_cache_size:
 # Min unit: MiB
 json_index_word_counts_cache_size:
 
+# Maximum size in memory of what searches on JSON indexes of whole rows keep for updated rows, for all tables
+# of the node together.
+#
+# After updates a row has parts in several SSTables. Searches keep a few bits for each of these rows, which
+# tell whether a value is replaced by another part. If this is full, what wasn't used for the longest time
+# goes. What has no room is made again by each search, which takes longer the more updated rows there are.
+#
+# Default value is empty to make it "auto" (1/64 of the heap). Set to 0 to keep nothing.
+# Min unit: MiB
+# json_index_updated_rows_cache_size:
+
 # saved caches
 # If not set, the default directory is $CASSANDRA_HOME/data/saved_caches.
 # saved_caches_directory: /var/lib/cassandra/saved_caches

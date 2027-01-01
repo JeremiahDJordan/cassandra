@@ -218,9 +218,9 @@ final class MemtableDocuments
         private static final int ROWS_BETWEEN_COMPARISONS = 4096;
         private static final int CHUNK_ROWS = 1 << CHUNK_SHIFT;
         /** Of a row on the heap, with the objects of its key but without the bytes of that. */
-        private static final int ROW_BYTES = 136;
+        private static final int ROW_BYTES = 144;
         /** The same with clustering columns, without the bytes of the clustering, and what each partition adds. */
-        private static final int ROW_OF_PARTITION_BYTES = 72;
+        private static final int ROW_OF_PARTITION_BYTES = 80;
         private static final int PARTITION_BYTES = 116;
         /** So many rows show whether a search wants few of the shard, which are those that it wants at most one in so many of. */
         private static final int ROWS_LOOKED_AT = 64;
@@ -348,7 +348,7 @@ final class MemtableDocuments
          * @param prepared what the document has
          * @throws IllegalStateException if there is no space for the document. The table has it, and a flush reads it there, so that a search finds it afterwards
          */
-        synchronized void add(DecoratedKey key, @Nullable byte[] clustering, long timestamp, JsonIndex.PreparedRow prepared, Memtable memtable, OpOrder.Group group)
+        synchronized void add(DecoratedKey key, @Nullable byte[] clustering, long timestamp, long oldestTimestamp, JsonIndex.PreparedRow prepared, Memtable memtable, OpOrder.Group group)
         {
             int row = segment.nextRow();
             if (areMerged && (rowsOfAll.incrementAndGet() & ROWS_BETWEEN_COMPARISONS - 1) == 0)
@@ -367,6 +367,7 @@ final class MemtableDocuments
             chunk.keys[place] = lastOfPartition < 0 ? key.retainable() : key(lastOfPartition);
             chunk.tokens[place] = key.getToken().getLongValue();
             chunk.timestamps[place] = timestamp;
+            chunk.oldestTimestamps[place] = oldestTimestamp;
             chunk.hashes[place] = prepared.hash;
             if (partitions == null)
                 rowBytes += ROW_BYTES + key.getKey().remaining();
@@ -507,7 +508,7 @@ final class MemtableDocuments
             {
                 // Also when the only document it deletes is in an sstable or comes later.
                 if (last < 0 || timestamp(last) < timestamp || timestamp(last) == timestamp && !isDeletion(last))
-                    add(key, null, timestamp, JsonIndex.PreparedRow.DELETION, memtable, group);
+                    add(key, null, timestamp, timestamp, JsonIndex.PreparedRow.DELETION, memtable, group);
             }
             else if (last >= 0 && timestamp(last) <= timestamp)
                 mark(last, memtable);
@@ -657,6 +658,14 @@ final class MemtableDocuments
         long timestamp(int row)
         {
             return chunks[row >>> CHUNK_SHIFT].timestamps[row & CHUNK_ROWS - 1];
+        }
+
+        /**
+         * @return the least write time of anything in the document
+         */
+        long oldestTimestamp(int row)
+        {
+            return chunks[row >>> CHUNK_SHIFT].oldestTimestamps[row & CHUNK_ROWS - 1];
         }
 
         boolean isDeletion(int row)
@@ -1124,6 +1133,7 @@ final class MemtableDocuments
         private final DecoratedKey[] keys = new DecoratedKey[Shard.CHUNK_ROWS];
         private final long[] tokens = new long[Shard.CHUNK_ROWS];
         private final long[] timestamps = new long[Shard.CHUNK_ROWS];
+        private final long[] oldestTimestamps = new long[Shard.CHUNK_ROWS];
         private final long[] hashes = new long[Shard.CHUNK_ROWS];
         /** Byte-comparable, {@code null} without clustering columns, as the next ones. */
         private final byte[][] clusterings;
