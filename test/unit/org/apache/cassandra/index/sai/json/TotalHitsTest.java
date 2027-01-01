@@ -20,14 +20,18 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import javax.management.ObjectName;
 
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -94,6 +98,8 @@ public class TotalHitsTest extends JsonIndexTester
         "\"query\": {\"range\": {\"sizes.a\": {\"gte\": 5}}}", row -> row.has("sizes") && row.getMap("sizes", UTF8Type.instance, Int32Type.instance).getOrDefault("a", 0) >= 5);
     private static final String[] SORTS = { "", ", \"sort\": [{\"price\": \"asc\"}]", ", \"sort\": [{\"price\": \"desc\"}, {\"brand\": \"asc\"}]" };
 
+    private static final int KEYS_TO_COUNT_FIRST = BatchedEntries.minKeysToCountFirst;
+
     private static WithProperties properties;
 
     private static final class Answer
@@ -135,6 +141,12 @@ public class TotalHitsTest extends JsonIndexTester
     protected String indexOptions()
     {
         return "{'text_paths': 'title'}";
+    }
+
+    @After
+    public void countFirstAsUsual()
+    {
+        BatchedEntries.minKeysToCountFirst = KEYS_TO_COUNT_FIRST;
     }
 
     private static boolean hasWord(UntypedResultSet.Row row, String word)
@@ -393,8 +405,10 @@ public class TotalHitsTest extends JsonIndexTester
             }
             if (expires)
                 sleepUninterruptibly(2, TimeUnit.SECONDS);
-            if (round == 4)
+            if (round >= 4)
                 compact();
+            // a search with a long list counts first, here also others do
+            BatchedEntries.minKeysToCountFirst = round % 2 == 0 ? 0 : KEYS_TO_COUNT_FIRST;
             Map<String, Predicate<UntypedResultSet.Row>> all = new HashMap<>(searches);
             all.putAll(combined(searches, random));
             for (String partitions : new String[]{ "", "pk = 2 AND ", "pk IN (1, 3, 5, 200) AND " })
@@ -480,6 +494,73 @@ public class TotalHitsTest extends JsonIndexTester
         ObjectName name = new ObjectName(String.format("org.apache.cassandra.metrics:type=StorageAttachedIndex,keyspace=%s,table=%s,index=%s,scope=TableQueryMetrics,name=CountedFromLists",
                                                        KEYSPACE, currentTable(), index));
         return ((Number) jmxConnection.getAttribute(name, "Count")).longValue();
+    }
+
+    /**
+     * The rows of a long list are looked up once for the number and the page. In the last rounds some rows have their values in several sources.
+     */
+    @Test
+    public void testLongListsOfValues()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, price int, brand text, title text, tags set<text>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        Random random = new Random(3);
+        List<String> tags = IntStream.range(0, 60).filter(tag -> tag % 3 > 0).mapToObj(tag -> "t" + tag).collect(Collectors.toList());
+        String list = "{\"terms\": {\"tags\": [\"" + String.join("\", \"", tags) + "\"]}}";
+        String prices = "{\"terms\": {\"price\": [" + IntStream.range(0, 30).mapToObj(String::valueOf).collect(Collectors.joining(", ")) + "]}}";
+        Predicate<UntypedResultSet.Row> hasTag = row -> row.has("tags") && !Collections.disjoint(row.getSet("tags", UTF8Type.instance), tags);
+        Map<String, Predicate<UntypedResultSet.Row>> searches = new LinkedHashMap<>();
+        searches.put("\"query\": " + list, hasTag);
+        searches.put("\"query\": {\"bool\": {\"filter\": [" + list + ", {\"term\": {\"brand\": \"b1\"}}]}}", hasTag.and(row -> row.has("brand") && row.getString("brand").equals("b1")));
+        searches.put("\"query\": {\"bool\": {\"filter\": [" + list + ", {\"range\": {\"price\": {\"lt\": 40}}}]}}", hasTag.and(row -> row.has("price") && row.getInt("price") < 40));
+        searches.put("\"query\": {\"bool\": {\"filter\": [" + list + ", " + prices + "]}}", hasTag.and(row -> row.has("price") && row.getInt("price") < 30));
+        searches.put("\"query\": {\"bool\": {\"must_not\": " + list + "}}", hasTag.negate());
+        searches.put("\"query\": {\"bool\": {\"must\": {\"match\": {\"title\": \"red shoe\"}}, \"filter\": " + list + "}}", hasTag.and(row -> hasWord(row, "red") || hasWord(row, "shoe")));
+        searches.put("\"query\": {\"bool\": {\"must\": {\"match_bool_prefix\": {\"title\": \"sho\"}}, \"filter\": " + list + "}}", hasTag.and(TotalHitsTest::hasPrefix));
+        for (int round = 0; round < 8; round++)
+        {
+            for (int i = 0; i < 150; i++)
+            {
+                int pk = random.nextInt(1200);
+                // a row that is written once has all values in one place
+                if (round < 5)
+                    pk += 1200 * round;
+                else if (random.nextInt(4) == 0)
+                {
+                    execute("UPDATE %s SET " + (random.nextBoolean() ? "price = " + random.nextInt(60) : "tags = tags + {'t" + random.nextInt(90) + "'}") + " WHERE pk = ?", pk);
+                    continue;
+                }
+                if (random.nextInt(10) == 0)
+                    execute("DELETE FROM %s WHERE pk = ?", pk);
+                else
+                    execute("INSERT INTO %s (pk, price, brand, title, tags) VALUES (?, ?, ?, ?, ?)", pk, random.nextInt(10) == 0 ? null : random.nextInt(60), "b" + random.nextInt(3),
+                            WORDS[random.nextInt(WORDS.length)] + ' ' + WORDS[random.nextInt(WORDS.length)], set("t" + random.nextInt(90), "t" + random.nextInt(90)));
+            }
+            if (round % 3 != 2)
+                flush();
+            List<UntypedResultSet.Row> rows = new ArrayList<>();
+            execute("SELECT * FROM %s").forEach(rows::add);
+            for (Map.Entry<String, Predicate<UntypedResultSet.Row>> search : searches.entrySet())
+            {
+                long matches = rows.stream().filter(search.getValue()).count();
+                for (String sort : SORTS)
+                {
+                    for (int limit : new int[]{ 7, 1000 })
+                    {
+                        String as = "round " + round + ' ' + search.getKey() + sort + ' ' + limit;
+                        PageSize pageSize = limit == 7 ? PageSize.NONE : PageSize.inRows(100);
+                        Answer first = search(cql("", search.getKey() + sort + ", \"track_total_hits\": true", " LIMIT " + limit), ConsistencyLevel.ONE, pageSize, null);
+                        assertThat(first.total()).as(as).isEqualTo(matches);
+                        List<List<ByteBuffer>> found = new ArrayList<>(first.rows);
+                        for (Answer page = first; page.state != null; found.addAll(page.rows))
+                            page = search(cql("", search.getKey() + sort + ", \"track_total_hits\": true", " LIMIT " + limit), ConsistencyLevel.ONE, pageSize, page.state);
+                        assertThat(found).as(as).isEqualTo(search(cql("", search.getKey() + sort, " LIMIT " + limit)).rows);
+                        assertThat(found).as(as).hasSize((int) Math.min(limit, matches));
+                    }
+                }
+            }
+        }
     }
 
     private void createDocuments()

@@ -18,6 +18,7 @@ package org.apache.cassandra.index.json;
 
 import java.io.IOException;
 import java.util.Iterator;
+import java.util.OptionalLong;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.DeletionTime;
@@ -104,6 +105,19 @@ public interface SortedEntries extends AutoCloseable
     default UnorderedSearch matches(PartitionRangeReadCommand query, ReadExecutionController controller, PageLimit work)
     {
         return null;
+    }
+
+    /**
+     * Counts the rows that match, if it takes less to do that before the first entry is asked for, as the search then needn't look for them again. To be called once at most, and
+     * before {@link #next}.
+     *
+     * @param query as for {@link #matches}
+     * @param work of the count alone
+     * @return the exact number, empty if the entries should be taken first or if only all rows tell
+     */
+    default OptionalLong countFirst(PartitionRangeReadCommand query, ReadExecutionController controller, PageLimit work)
+    {
+        return OptionalLong.empty();
     }
 
     @Override

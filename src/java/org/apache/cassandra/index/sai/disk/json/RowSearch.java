@@ -137,8 +137,9 @@ public final class RowSearch implements Closeable
      * @param conditions as for {@link #open}
      * @param without rows that aren't counted, ascending
      * @param doubtful gets the rows that aren't counted because only a read tells whether they match, or whether they are there as they have no value
+     * @param all gets a bit for each row that matches, also for those that aren't counted, {@code null} if nobody needs them
      */
-    public static long count(SegmentReader segment, List<SegmentCondition> conditions, int[] runs, int[] without, Rows doubtful, SearchLimit work)
+    public static long count(SegmentReader segment, List<SegmentCondition> conditions, int[] runs, int[] without, Rows doubtful, @Nullable long[] all, SearchLimit work)
     throws IOException
     {
         List<SegmentMatches> matches = Collections.emptyList();
@@ -153,12 +154,12 @@ public final class RowSearch implements Closeable
             if (matches.get(0).isEmpty())
                 return 0;
             withoutValue = cursor.find(key, key.length) ? new KeyRows(cursor, segment.rowCount()) : null;
-            long known = wanted == null ? countOfLists(segment, matches, without, withoutValue, doubtful, work) : -1;
+            long known = wanted == null && all == null ? countOfLists(segment, matches, without, withoutValue, doubtful, work) : -1;
             if (known >= 0)
                 return known;
             try (PostingList rowsWithoutValue = withoutValue == null ? PostingList.EMPTY : withoutValue.postings())
             {
-                return countOfMarks(matches, runs, without, rowsWithoutValue, doubtful, work);
+                return countOfMarks(matches, runs, without, rowsWithoutValue, doubtful, all, work);
             }
         }
         finally
@@ -169,7 +170,7 @@ public final class RowSearch implements Closeable
         }
     }
 
-    private static long countOfMarks(List<SegmentMatches> matches, int[] runs, int[] without, PostingList rowsWithoutValue, Rows doubtful, SearchLimit work)
+    private static long countOfMarks(List<SegmentMatches> matches, int[] runs, int[] without, PostingList rowsWithoutValue, Rows doubtful, @Nullable long[] all, SearchLimit work)
     throws IOException
     {
         for (SegmentMatches match : matches)
@@ -190,6 +191,8 @@ public final class RowSearch implements Closeable
                 int words = MatchingRows.words(from, end);
                 marks = MatchingRows.emptied(marks, words);
                 matching.mark(marks, from, end);
+                if (all != null)
+                    RowSet.addBits(marks, 0, all, from, end - from);
                 while (nextWithout < without.length && without[nextWithout] < from)
                     nextWithout++;
                 for (; nextWithout < without.length && without[nextWithout] < end; nextWithout++)
