@@ -43,6 +43,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
@@ -432,28 +433,38 @@ public abstract class AbstractJsonIndex implements Index
      * @param ranges sorted and without overlaps
      * @param work of the page on this node
      */
-    public abstract FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work);
+    public final FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work)
+    {
+        return filteredKeys(expression, ranges, null, work);
+    }
+
+    /**
+     * @param replicated as for {@link #statistics}
+     */
+    public abstract FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable ReplicatedRanges replicated, SearchLimit work);
 
     /**
      * @param ranked from a paging state, with the hashes of the words that were chosen for a pattern
      * @param partitions as for {@link #statistics}
-     * @return the words of this replica that have them, whatever its token ranges are
+     * @param replicated as for {@link #statistics}
+     * @return the words of this replica that have them, whatever the token ranges of the query are
      */
-    public abstract ChosenWords chosenWords(RankedText ranked, @Nullable List<AbstractBounds<PartitionPosition>> partitions, SearchLimit work);
+    public abstract ChosenWords chosenWords(RankedText ranked, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, SearchLimit work);
 
     /**
      * @param partitions that the query names, sorted and without overlaps, whose rows count alone. Words that only others have aren't in the answer, and don't
      * cut the walk through those of a pattern short. {@code null} for all rows
-     * @return what this replica has for the weights of the words, whatever its token ranges are
+     * @param replicated the token ranges that the coordinator asks for, {@code null} for all. SSTables outside of them are left out
+     * @return what this replica has for the weights of the words, whatever the token ranges of the query are
      */
-    public abstract TextStatistics statistics(TextQuery query, @Nullable List<AbstractBounds<PartitionPosition>> partitions, SearchLimit work);
+    public abstract TextStatistics statistics(TextQuery query, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, SearchLimit work);
 
     /**
      * The same for all rows and a query that {@link TextQuery#hasStoredCounts}, with only the most frequent words.
      */
-    public TextStatistics statisticsOfStart(TextQuery query, SearchLimit work)
+    public TextStatistics statisticsOfStart(TextQuery query, @Nullable ReplicatedRanges replicated, SearchLimit work)
     {
-        return statistics(query, null, work);
+        return statistics(query, null, replicated, work);
     }
 
     /**

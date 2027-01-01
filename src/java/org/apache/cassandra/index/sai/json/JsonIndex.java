@@ -27,6 +27,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
+import java.util.function.Predicate;
 import java.util.function.ToLongFunction;
 
 import javax.annotation.Nullable;
@@ -45,6 +46,7 @@ import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -875,20 +877,20 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     }
 
     @Override
-    public FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work)
+    public FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable ReplicatedRanges replicated, SearchLimit work)
     {
-        return new JsonFilteredKeys(baseCfs, group, expression, ranges, work, Prefetches::new);
+        return new JsonFilteredKeys(baseCfs, group, expression, ranges, JsonIndexGroup.isIn(replicated), work, Prefetches::new);
     }
 
     @Override
     @Nullable
-    public KeyFilter keyFilter(RowFilter.CustomExpression expression, List<AbstractBounds<PartitionPosition>> ranges, PrimaryKey.Factory keys, QueryContext context)
+    public KeyFilter keyFilter(RowFilter.CustomExpression expression, List<AbstractBounds<PartitionPosition>> ranges, Predicate<SSTableReader> isInRanges, PrimaryKey.Factory keys, QueryContext context)
     {
         JsonExpression json = (JsonExpression) expression;
         if (json.query().filter().kind() == Filter.Kind.EVERY_DOCUMENT)
             return null;
         SearchLimit work = PageLimit.ofFilter().withCheck(context::checkpoint);
-        FilteredKeys filtered = new JsonFilteredKeys(baseCfs, group, json, ranges, work, () -> context.vectorPrefetches().part());
+        FilteredKeys filtered = new JsonFilteredKeys(baseCfs, group, json, ranges, isInRanges, work, () -> context.vectorPrefetches().part());
         return new JsonKeyFilter(filtered, keys, baseCfs.metadata().comparator);
     }
 
@@ -905,21 +907,21 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     }
 
     @Override
-    public TextStatistics statisticsOfStart(TextQuery query, SearchLimit work)
+    public TextStatistics statisticsOfStart(TextQuery query, @Nullable ReplicatedRanges replicated, SearchLimit work)
     {
-        TextStatistics ofBestWords = group.statisticsOfStart(query, work);
-        return ofBestWords != null ? ofBestWords : group.statistics(query, work);
+        TextStatistics ofBestWords = group.statisticsOfStart(query, replicated, work);
+        return ofBestWords != null ? ofBestWords : group.statistics(query, replicated, work);
     }
 
     @Override
-    public TextStatistics statistics(TextQuery query, @Nullable List<AbstractBounds<PartitionPosition>> partitions, SearchLimit work)
+    public TextStatistics statistics(TextQuery query, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, SearchLimit work)
     {
-        return partitions == null ? group.statistics(query, work) : group.statistics(query, partitions, work);
+        return partitions == null ? group.statistics(query, replicated, work) : group.statistics(query, partitions, work);
     }
 
     @Override
-    public ChosenWords chosenWords(RankedText ranked, @Nullable List<AbstractBounds<PartitionPosition>> partitions, SearchLimit work)
+    public ChosenWords chosenWords(RankedText ranked, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, SearchLimit work)
     {
-        return group.chosenWords(ranked, partitions, work);
+        return group.chosenWords(ranked, partitions, replicated, work);
     }
 }

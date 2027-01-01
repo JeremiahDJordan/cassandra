@@ -27,9 +27,11 @@ import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadCommandVerbHandler;
 import org.apache.cassandra.db.ReplicaRead;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
+import org.apache.cassandra.index.json.CheckedInput;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.text.ChosenWords;
@@ -43,6 +45,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.concurrent.Future;
 
 /**
@@ -97,6 +100,9 @@ public final class StatisticsRequest
     private final NamedPartitions partitions;
     @Nullable
     final List<AbstractBounds<PartitionPosition>> ranges;
+    /** Those that the replica has for the coordinator, {@code null} for the whole ring, with {@link #ranges} and with {@link #partitions}. */
+    @Nullable
+    final ReplicatedRanges replicated;
     /** By which the coordinator knows the page. */
     private final long page;
     /** What the replica has used for this page before. */
@@ -104,7 +110,8 @@ public final class StatisticsRequest
     private final boolean mayRefuse;
 
     StatisticsRequest(PartitionRangeReadCommand command, boolean countRows, Question question, @Nullable RankedText ranked,
-                      @Nullable NamedPartitions partitions, @Nullable List<AbstractBounds<PartitionPosition>> ranges, long page, long usedSteps, boolean mayRefuse)
+                      @Nullable NamedPartitions partitions, @Nullable List<AbstractBounds<PartitionPosition>> ranges,
+                      @Nullable ReplicatedRanges replicated, long page, long usedSteps, boolean mayRefuse)
     {
         this.command = command;
         this.countRows = countRows;
@@ -112,6 +119,7 @@ public final class StatisticsRequest
         this.ranked = ranked;
         this.partitions = partitions;
         this.ranges = ranges;
+        this.replicated = replicated;
         this.page = page;
         this.usedSteps = usedSteps;
         this.mayRefuse = mayRefuse;
@@ -156,7 +164,7 @@ public final class StatisticsRequest
             case STATISTICS:
             case COUNTS_OF_START:
                 TextQuery query = expression.query().sort().search();
-                TextStatistics ofAll = question == Question.STATISTICS ? index.statistics(query, named, work) : index.statisticsOfStart(query, work);
+                TextStatistics ofAll = question == Question.STATISTICS ? index.statistics(query, named, replicated, work) : index.statisticsOfStart(query, replicated, work);
                 if (countRows && ofAll.needsChoice(query))
                 {
                     PageLimit filter = PageLimit.ofStatistics(work.expiresAtNanos, work.usedSteps());
@@ -180,7 +188,7 @@ public final class StatisticsRequest
                 }
                 return new StatisticsAnswer(work.usedSteps(), StatisticsAnswer.NOT_COUNTED, ofAll, null);
             case WORDS:
-                ChosenWords words = index.chosenWords(ranked, named, work);
+                ChosenWords words = index.chosenWords(ranked, named, replicated, work);
                 return new StatisticsAnswer(work.usedSteps(), 0, null, words);
             default:
                 throw new AssertionError(question);
@@ -192,7 +200,7 @@ public final class StatisticsRequest
         List<AbstractBounds<PartitionPosition>> ranges = named == null ? Collections.singletonList(command.dataRange().keyRange()) : named;
         // it reads the rows that the filter names
         try (CountedRows counted = work.countIn(new CountedRows(ReplicaSearch.localRead(command, ranges), work));
-             RowKey.Source keys = NamedKeys.filteredKeys(index, command, expression, ranges, work))
+             RowKey.Source keys = NamedKeys.filteredKeys(index, command, expression, ranges, replicated, work))
         {
             return NarrowSearch.countRows(keys);
         }
@@ -208,6 +216,18 @@ public final class StatisticsRequest
 
     private static final class Serializer implements IVersionedSerializer<StatisticsRequest>
     {
+        /** A node has at most one separate range for each of its tokens. */
+        private static final int MAX_BYTES_OF_RANGES = 1 << 20;
+
+        /**
+         * @return nothing for the whole ring
+         */
+        private static byte[] replicated(StatisticsRequest request)
+        {
+            boolean isPart = request.replicated != null && !request.replicated.isWholeRing();
+            return isPart ? request.replicated.serialize(request.command.metadata().partitioner) : ByteArrayUtil.EMPTY_BYTE_ARRAY;
+        }
+
         @Override
         public void serialize(StatisticsRequest request, DataOutputPlus out, int version) throws IOException
         {
@@ -224,6 +244,8 @@ public final class StatisticsRequest
                 out.writeBoolean(request.partitions != null);
                 if (request.partitions != null)
                     request.partitions.writeTo(out);
+                else
+                    ByteArrayUtil.writeWithVIntLength(replicated(request), out);
             }
             out.writeUnsignedVInt(request.page);
             out.writeUnsignedVInt(request.usedSteps);
@@ -239,7 +261,9 @@ public final class StatisticsRequest
             RankedText ranked = question == Question.WORDS ? RankedText.stateSerializer.deserialize(in, version) : null;
             List<AbstractBounds<PartitionPosition>> ranges = question == Question.EXACT_COUNT ? SearchRequest.readRanges(command, in, version) : null;
             NamedPartitions partitions = ranges == null && in.readBoolean() ? NamedPartitions.readFrom(in) : null;
-            return new StatisticsRequest(command, countRows, question, ranked, partitions, ranges, in.readUnsignedVInt(), in.readUnsignedVInt(), in.readBoolean());
+            byte[] bytes = ranges == null && partitions == null ? CheckedInput.readBytes(in, MAX_BYTES_OF_RANGES) : ByteArrayUtil.EMPTY_BYTE_ARRAY;
+            ReplicatedRanges replicated = bytes.length == 0 ? null : ReplicatedRanges.deserialize(bytes, command.metadata().partitioner);
+            return new StatisticsRequest(command, countRows, question, ranked, partitions, ranges, replicated, in.readUnsignedVInt(), in.readUnsignedVInt(), in.readBoolean());
         }
 
         @Override
@@ -249,7 +273,8 @@ public final class StatisticsRequest
                    + 1 + (request.question.isAboutCounts() ? TypeSizes.BOOL_SIZE : 0)
                    + (request.question == Question.WORDS ? RankedText.stateSerializer.serializedSize(request.ranked, version) : 0)
                    + (request.question == Question.EXACT_COUNT ? SearchRequest.sizeOfRanges(request.ranges, version)
-                                                               : TypeSizes.BOOL_SIZE + (request.partitions == null ? 0 : request.partitions.size()))
+                                                               : TypeSizes.BOOL_SIZE + (request.partitions != null ? request.partitions.size()
+                                                                                                                         : ByteArrayUtil.serializedSizeWithVIntLength(replicated(request))))
                    + TypeSizes.sizeofUnsignedVInt(request.page) + TypeSizes.sizeofUnsignedVInt(request.usedSteps) + TypeSizes.sizeof(request.mayRefuse);
         }
     }

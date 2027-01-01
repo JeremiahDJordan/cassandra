@@ -42,8 +42,8 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.dht.AbstractBounds;
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.CassandraException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
@@ -66,6 +66,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.NetworkTopologyStrategy;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
+import org.apache.cassandra.locator.RingReplicas;
 import org.apache.cassandra.metrics.ClientRangeRequestMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
 import org.apache.cassandra.net.MessagingService;
@@ -109,6 +110,11 @@ public class StatisticsRound
     private Set<InetAddressAndPort> nodes;
     /** Of these, the ones that have each row, once if possible. */
     private Set<InetAddressAndPort> counting;
+    /** As this node has seen it at the first question. */
+    @Nullable
+    private RingReplicas ring;
+    /** The token ranges of each node that was asked. */
+    private final Map<InetAddressAndPort, ReplicatedRanges> replicated = new HashMap<>();
     /** Whether there were enough live replicas of each range. */
     boolean isComplete = true;
     final Map<InetAddressAndPort, RequestFailureReason> failures = new HashMap<>();
@@ -135,7 +141,7 @@ public class StatisticsRound
         this.consistency = consistency;
         this.requests = requests;
         this.isLocal = isLocal;
-        AbstractReplicationStrategy replication = Keyspace.open(command.metadata().keyspace).getReplicationStrategy();
+        AbstractReplicationStrategy replication = replication();
         boolean hasPatterns = !isLocal && query != null && query.hasPatterns();
         this.replicas = hasPatterns ? consistency.blockFor(replication) : 1;
         this.isInEachDatacenter = hasPatterns && consistency == ConsistencyLevel.EACH_QUORUM && replication instanceof NetworkTopologyStrategy;
@@ -510,19 +516,15 @@ public class StatisticsRound
      */
     private Set<InetAddressAndPort> otherReplicas()
     {
-        AbstractReplicationStrategy replication = Keyspace.open(command.metadata().keyspace).getReplicationStrategy();
         Set<InetAddressAndPort> others = new LinkedHashSet<>();
-        for (Token token : replication.getTokenMetadata().sortedTokens())
+        for (Replica replica : ring().nodes())
         {
-            for (Replica replica : replication.getNaturalReplicas(token))
-            {
-                if (nodes.contains(replica.endpoint()) || others.contains(replica.endpoint()))
-                    continue;
-                if (consistency.isDatacenterLocal() && !datacenter(replica).equals(DatabaseDescriptor.getLocalDataCenter()))
-                    continue;
-                if (canAnswer(replica))
-                    others.add(replica.endpoint());
-            }
+            if (nodes.contains(replica.endpoint()))
+                continue;
+            if (consistency.isDatacenterLocal() && !datacenter(replica).equals(DatabaseDescriptor.getLocalDataCenter()))
+                continue;
+            if (canAnswer(replica))
+                others.add(replica.endpoint());
         }
         return others;
     }
@@ -563,45 +565,90 @@ public class StatisticsRound
      */
     private Collection<List<RangeCover.Range<InetAddressAndPort>>> ranges(int replicas, boolean isInEachDatacenter, Predicate<Replica> isEligible)
     {
-        AbstractReplicationStrategy replication = Keyspace.open(command.metadata().keyspace).getReplicationStrategy();
-        String localDatacenter = DatabaseDescriptor.getLocalDataCenter();
-        Map<String, List<RangeCover.Range<InetAddressAndPort>>> ranges = new LinkedHashMap<>();
-        for (Token token : replication.getTokenMetadata().sortedTokens())
+        RingReplicas ring = ring();
+        List<Replica> nodes = ring.nodes();
+        List<String> datacenters = new ArrayList<>();
+        datacenters.add(DatabaseDescriptor.getLocalDataCenter());
+        // of each node the place of its datacenter, or -1 if it can't answer
+        int[] datacenterOf = new int[nodes.size()];
+        boolean[] hasFailed = new boolean[nodes.size()];
+        for (int node = 0; node < datacenterOf.length; node++)
         {
-            Map<String, List<InetAddressAndPort>> nodes = new LinkedHashMap<>();
-            nodes.put(localDatacenter, new ArrayList<>());
-            boolean hasFailed = false;
-            for (Replica replica : replication.getNaturalReplicas(token))
+            Replica replica = nodes.get(node);
+            hasFailed[node] = failures.containsKey(replica.endpoint());
+            if (!isEligible.test(replica))
             {
-                hasFailed |= failures.containsKey(replica.endpoint());
-                if (!isEligible.test(replica))
-                    continue;
-                String datacenter = datacenter(replica);
-                if (!isInEachDatacenter && !datacenter.equals(localDatacenter))
-                    datacenter = OTHER_DATACENTERS;
-                nodes.computeIfAbsent(datacenter, key -> new ArrayList<>()).add(replica.endpoint());
+                datacenterOf[node] = -1;
+                continue;
             }
+            String datacenter = datacenter(replica);
+            if (!isInEachDatacenter && !datacenter.equals(datacenters.get(0)))
+                datacenter = OTHER_DATACENTERS;
+            if (!datacenters.contains(datacenter))
+                datacenters.add(datacenter);
+            datacenterOf[node] = datacenters.indexOf(datacenter);
+        }
+        if (consistency.isDatacenterLocal())
+            datacenters = datacenters.subList(0, 1);
+        int[] wantedOf = new int[datacenters.size()];
+        List<List<RangeCover.Range<InetAddressAndPort>>> ranges = new ArrayList<>(wantedOf.length);
+        for (int datacenter = 0; datacenter < wantedOf.length; datacenter++)
+        {
+            wantedOf[datacenter] = isInEachDatacenter ? ConsistencyLevel.localQuorumFor(replication(), datacenters.get(datacenter)) : replicas;
+            ranges.add(new ArrayList<>());
+        }
 
+        int[] ofRange = new int[ring.maxReplicas()];
+        for (int range = 0; range < ring.size(); range++)
+        {
+            int count = ring.copyReplicas(range, ofRange);
             int missing = replicas;
-            for (Map.Entry<String, List<InetAddressAndPort>> ofDatacenter : nodes.entrySet())
+            for (int datacenter = 0; datacenter < wantedOf.length; datacenter++)
             {
-                if (consistency.isDatacenterLocal() && !ofDatacenter.getKey().equals(localDatacenter))
-                    continue;
-                int wanted = isInEachDatacenter ? ConsistencyLevel.localQuorumFor(replication, ofDatacenter.getKey()) : missing;
-                wanted = Math.min(wanted, ofDatacenter.getValue().size());
+                List<InetAddressAndPort> ofDatacenter = new ArrayList<>(count);
+                for (int i = 0; i < count; i++)
+                {
+                    if (datacenterOf[ofRange[i]] == datacenter)
+                        ofDatacenter.add(nodes.get(ofRange[i]).endpoint());
+                }
+                int wanted = Math.min(isInEachDatacenter ? wantedOf[datacenter] : missing, ofDatacenter.size());
                 if (wanted == 0)
                     continue;
                 missing -= wanted;
-                ranges.computeIfAbsent(ofDatacenter.getKey(), key -> new ArrayList<>()).add(new RangeCover.Range<>(ofDatacenter.getValue(), wanted));
+                ranges.get(datacenter).add(new RangeCover.Range<>(ofDatacenter, wanted));
             }
-            // the search itself fails if too few replicas are alive, but it can ask one that has failed here, whose words nobody would know
-            if (missing > 0 && hasFailed)
-                throw failure();
-            isComplete &= missing == 0;
+            if (missing > 0)
+            {
+                // the search itself fails if too few replicas are alive, but it can ask one that has failed here, whose words nobody would know
+                for (int i = 0; i < count; i++)
+                {
+                    if (hasFailed[ofRange[i]])
+                        throw failure();
+                }
+                isComplete = false;
+            }
             if (missing == replicas)
-                throw noReplica("the token range that ends at " + token);
+                throw noReplica("the token range that ends at " + ring.end(range));
         }
-        return ranges.values();
+        ranges.removeIf(List::isEmpty);
+        return ranges;
+    }
+
+    private AbstractReplicationStrategy replication()
+    {
+        return Keyspace.open(command.metadata().keyspace).getReplicationStrategy();
+    }
+
+    /**
+     * @return the same one for all questions, so that the nodes that are chosen for a range are also asked about it
+     */
+    private RingReplicas ring()
+    {
+        if (ring == null)
+            ring = replication().getOrCreateRingReplicas();
+        if (ring == null)
+            throw noReplica("the ring");
+        return ring;
     }
 
     final UnavailableException noReplica(String part)
@@ -619,11 +666,30 @@ public class StatisticsRound
                      Map<InetAddressAndPort, StatisticsAnswer> answers)
     {
         List<InetAddressAndPort> asked = new ArrayList<>(nodes);
+        if (!isLocal && !replicated.keySet().containsAll(nodes))
+            addReplicatedRanges(nodes);
         List<StatisticsAnswer> given = ask(question, ranked, asked, null);
         for (int i = 0; i < given.size(); i++)
         {
             if (given.get(i) != null)
                 answers.put(asked.get(i), given.get(i));
+        }
+    }
+
+    /**
+     * Each node is told which ranges it has, as it can know another ring. It leaves out the SSTables outside of them, as the search does.
+     */
+    private void addReplicatedRanges(Set<InetAddressAndPort> nodes)
+    {
+        List<Replica> ofRing = ring().nodes();
+        boolean[] isAsked = new boolean[ofRing.size()];
+        for (int node = 0; node < isAsked.length; node++)
+            isAsked[node] = nodes.contains(ofRing.get(node).endpoint());
+        ReplicatedRanges[] ranges = ring().replicatedRanges(isAsked);
+        for (int node = 0; node < isAsked.length; node++)
+        {
+            if (isAsked[node])
+                replicated.put(ofRing.get(node).endpoint(), ranges[node]);
         }
     }
 
@@ -668,6 +734,7 @@ public class StatisticsRound
                 }
                 before[i] = requests.usedSteps(node);
                 StatisticsRequest request = new StatisticsRequest(command, countRows, question, ranked, named, ranges == null ? null : ranges.get(node),
+                                                                   named != null || ranges != null ? null : replicated.get(node),
                                                                    requests.page, before[i], requests.mayRefuse(deadline));
                 answers.add(null);
                 asked.add(requests.send(node, Verb.JSON_STATISTICS_REQ, request, () -> request.execute(node, approxTime.now(), deadline)));

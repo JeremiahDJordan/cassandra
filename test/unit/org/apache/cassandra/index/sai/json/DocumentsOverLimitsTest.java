@@ -193,7 +193,7 @@ public class DocumentsOverLimitsTest extends JsonSAITester
             JsonIndex ofTable = (JsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
             JsonExpression expression = ofTable.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}}}"));
             TextQuery query = expression.query().sort().search();
-            expression = expression.withRankedText(RankedText.of(query, ofTable.statistics(query, null, new PageLimit(Long.MAX_VALUE, 0)), false));
+            expression = expression.withRankedText(RankedText.of(query, ofTable.statistics(query, null, null, new PageLimit(Long.MAX_VALUE, 0)), false));
             for (boolean isWhole : new boolean[]{ false, true })
             {
                 try (SortedEntries entries = ofTable.sortedEntries(expression, List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), null, 100, new PageLimit(Long.MAX_VALUE, 0)))
@@ -221,7 +221,7 @@ public class DocumentsOverLimitsTest extends JsonSAITester
         JsonIndex ofTable = (JsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
         JsonExpression expression = ofTable.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}}}"));
         TextQuery query = expression.query().sort().search();
-        expression = expression.withRankedText(RankedText.of(query, ofTable.statistics(query, null, new PageLimit(Long.MAX_VALUE, 0)), false));
+        expression = expression.withRankedText(RankedText.of(query, ofTable.statistics(query, null, null, new PageLimit(Long.MAX_VALUE, 0)), false));
         AtomicLong steps = new AtomicLong();
         try (SortedEntries entries = ofTable.sortedEntries(expression, List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), null, 100, steps::addAndGet))
         {
