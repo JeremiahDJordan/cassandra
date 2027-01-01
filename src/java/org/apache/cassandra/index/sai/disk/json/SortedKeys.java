@@ -60,14 +60,32 @@ final class SortedKeys
     {
         if (condition.isRangeAt(prefix))
         {
-            from = greater(from, condition.from);
-            end = lesser(end, condition.to);
+            narrow(condition.from, condition.to);
         }
         else if (condition.kind == SegmentCondition.Kind.INTERSECTION)
         {
             for (SegmentCondition member : condition.members)
                 narrow(member);
         }
+    }
+
+    void narrow(byte[] first, byte[] afterLast)
+    {
+        from = greater(from, first);
+        end = lesser(end, afterLast);
+    }
+
+    /**
+     * @return whether the condition is a range at the path, or that the path is there
+     */
+    boolean isAbout(SegmentCondition condition)
+    {
+        return condition.isRangeAt(prefix) || condition.isExistsAt(prefix);
+    }
+
+    boolean isAtPath(byte[] key)
+    {
+        return key.length > prefix.length && Arrays.equals(key, 0, prefix.length, prefix, 0, prefix.length);
     }
 
     boolean isNarrowed()

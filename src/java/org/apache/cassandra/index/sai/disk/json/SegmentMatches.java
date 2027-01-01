@@ -88,7 +88,9 @@ final class SegmentMatches implements Closeable
     /** Of the keys that are there; the ranks of those that are values at the path. */
     private final List<KeyRows> lists = new ArrayList<>();
     private final List<KeyRows> elements = new ArrayList<>();
-    /** The last one that was found. */
+    /** The first and the last one that was found. */
+    @Nullable
+    private byte[] firstKey;
     @Nullable
     private byte[] key;
     /** The blocks with the first and the last value of a range, and their ranks. */
@@ -194,6 +196,8 @@ final class SegmentMatches implements Closeable
                     byte[] key = condition.keys.get(i);
                     if (!cursor.findNext(key, i == 0))
                         continue;
+                    if (firstKey == null)
+                        firstKey = key;
                     this.key = key;
                     KeyRows rows = new KeyRows(cursor, segment.rowCount());
                     (SegmentKeys.kind(key) == SegmentKeys.VALUE ? lists : elements).add(rows);
@@ -328,7 +332,7 @@ final class SegmentMatches implements Closeable
                     break;
                 }
                 work.spend(SearchSteps.lookedUp(condition.lookups()));
-                SegmentMatches match = new SegmentMatches(segment, condition, cursor, rowsLeft, runs, work);
+                SegmentMatches match = new SegmentMatches(segment, condition, cursor, rowsLeft, runs, work).ofOneMember();
                 matches.add(match);
                 rowsLeft = Math.min(rowsLeft, match.count());
                 if (match.isEmpty())
@@ -354,6 +358,38 @@ final class SegmentMatches implements Closeable
             throw t;
         }
         return matches;
+    }
+
+    /**
+     * @return the only member of a union with rows in the segment, which has the same rows, such as a range of values where no array has an element in the range. Otherwise this,
+     * also for listed rows, which would stand for the runs without the union
+     */
+    private SegmentMatches ofOneMember()
+    {
+        return condition.kind == SegmentCondition.Kind.UNION && members.size() == 1 && !members.get(0).isRuns() ? members.get(0).ofOneMember() : this;
+    }
+
+    /**
+     * Leaves only the keys of values that the rows can have at the path.
+     */
+    void narrow(SortedKeys keys)
+    {
+        keys.narrow(condition);
+        if (isValuesAt(keys))
+            keys.narrow(firstKey, Arrays.copyOf(key, key.length + 1));
+    }
+
+    private boolean isValuesAt(SortedKeys keys)
+    {
+        return condition.kind == SegmentCondition.Kind.ANY_OF && !lists.isEmpty() && elements.isEmpty() && keys.isAtPath(firstKey) && keys.isAtPath(key);
+    }
+
+    /**
+     * @return whether the condition only says which keys of the path its rows have, as a range or one value
+     */
+    boolean isOnlyAbout(SortedKeys keys)
+    {
+        return keys.isAbout(condition) || lists.size() == 1 && isValuesAt(keys);
     }
 
     /**
