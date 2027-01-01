@@ -48,6 +48,8 @@ final class FoundRows implements AutoCloseable
     private final UnorderedSearch search;
     private final PageLimit work;
     @Nullable
+    private final PageLimit ofLists;
+    @Nullable
     private UnfilteredPartitionIterator partitions;
     /** With {@link #row}. */
     @Nullable
@@ -59,14 +61,17 @@ final class FoundRows implements AutoCloseable
     /**
      * @param query of the search
      * @param work of the search
+     * @param ofLists for the count from the lists, {@code null} if nobody asks for {@link #totals}
      */
-    FoundRows(SortedReadCommand command, PartitionRangeReadCommand query, UnorderedSearch search, PageLimit work)
+    FoundRows(SortedReadCommand command, PartitionRangeReadCommand query, UnorderedSearch search, PageLimit work, @Nullable PageLimit ofLists)
     {
         this.command = command;
         this.expression = AbstractJsonIndex.expression(query);
         this.search = search;
         this.work = work;
         this.given = new Counter(command);
+        // the lists have one number for all ranges
+        this.ofLists = given.counts.length == 1 ? ofLists : null;
     }
 
     /**
@@ -106,7 +111,7 @@ final class FoundRows implements AutoCloseable
     boolean next() throws IOException
     {
         if (partitions == null)
-            partitions = search.rows();
+            partitions = search.rows(ofLists);
         while (true)
         {
             while (partition != null && partition.hasNext())
@@ -135,13 +140,11 @@ final class FoundRows implements AutoCloseable
     /**
      * Counts from the lists of the index, or reads the rows that {@link #next} hasn't given yet.
      *
-     * @param ofLists for the count from the lists
      * @return the number of all rows, as {@link Counter} has them
      */
-    long[] totals(PageLimit ofLists) throws IOException
+    long[] totals() throws IOException
     {
-        // the lists have one number for all ranges
-        OptionalLong count = given.counts.length == 1 ? search.count(ofLists) : OptionalLong.empty();
+        OptionalLong count = ofLists != null ? search.count(ofLists) : OptionalLong.empty();
         if (count.isPresent())
             return new long[]{ count.getAsLong() };
         while (next())
