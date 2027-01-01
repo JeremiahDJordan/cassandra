@@ -202,6 +202,39 @@ public class AccordConditionalUpdateTest extends CQLTester
         assertConditionalUpdate(contents(list, ROW_1), batch.replace("%3$s", "v = 5"), row(false, KEY, 1, 1), row(1, 1, 1));
     }
 
+    @Test
+    public void testListsOfRowsWithoutCondition()
+    {
+        createTables(", l list<int>, sl list<int> static");
+        for (String table : tables)
+        {
+            for (String column : new String[]{ "l", "sl" })
+            {
+                String where = " WHERE k = %1$d" + (column.equals("l") ? " AND c = 2" : "");
+                assertBatchChangingList(table, column, "UPDATE " + table + " SET " + column + " = " + column + " - [1]" + where, list(2));
+                assertBatchChangingList(table, column, "UPDATE " + table + " SET " + column + "[0] = 9" + where, list(9, 2));
+                assertBatchChangingList(table, column, "DELETE " + column + "[0] FROM " + table + where, list(2));
+            }
+        }
+    }
+
+    /**
+     * Runs the change of a list in a batch whose only condition is on another row, first with a condition that isn't met.
+     */
+    private void assertBatchChangingList(String table, String column, String change, Object expected)
+    {
+        key++;
+        exec("INSERT INTO " + table + " (k, c, v, sl) VALUES (" + key + ", 1, 1, [1, 2])");
+        exec("INSERT INTO " + table + " (k, c, v, l) VALUES (" + key + ", 2, 1, [1, 2])");
+
+        String batch = "BEGIN BATCH UPDATE " + table + " SET v = 9 WHERE k = %1$d AND c = 1 IF v = %2$d; " + change + "; APPLY BATCH";
+        String select = "SELECT c, " + column + " FROM " + table + " WHERE k = " + key + " AND c = 2";
+        assertRowsNet(exec(String.format(batch, key, 5)), row(false, key, 1, 1));
+        assertRowsNet(exec(select), row(2, list(1, 2)));
+        assertRowsNet(exec(String.format(batch, key, 1)), row(true));
+        assertRowsNet(exec(select), row(2, expected));
+    }
+
     private static final Object KEY = new Object();
     private String[] tables;
     private int key;
