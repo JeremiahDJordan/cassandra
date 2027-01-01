@@ -248,7 +248,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                         result = processor.filter(retriever);
                     }
                 }
-                return CountReturnedTransformation.apply(result, queryContext, controller::finish);
+                return CountReturnedTransformation.apply(result, queryContext, command instanceof SortedReadCommand, controller::finish);
             }
             catch (QueryView.Builder.MissingIndexException e)
             {

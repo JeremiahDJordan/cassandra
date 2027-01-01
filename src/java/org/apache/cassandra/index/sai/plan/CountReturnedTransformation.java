@@ -16,6 +16,11 @@
 
 package org.apache.cassandra.index.sai.plan;
 
+import java.util.HashSet;
+import java.util.Set;
+import javax.annotation.Nullable;
+
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.partitions.AbstractUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Row;
@@ -33,10 +38,15 @@ class CountReturnedTransformation extends Transformation<UnfilteredRowIterator>
 {
     private final QueryContext queryContext;
     private final Transformation<UnfilteredRowIterator> rowCounter;
+    /** The partitions so far, or {@code null} if none comes twice. */
+    @Nullable
+    private final Set<DecoratedKey> partitions;
+    private boolean isNewPartition = true;
 
-    private CountReturnedTransformation(QueryContext queryContext)
+    private CountReturnedTransformation(QueryContext queryContext, boolean repeatsPartitions)
     {
         this.queryContext = queryContext;
+        this.partitions = repeatsPartitions ? new HashSet<>() : null;
         rowCounter = new Transformation<>() {
 
             @Override
@@ -51,7 +61,8 @@ class CountReturnedTransformation extends Transformation<UnfilteredRowIterator>
             @Override
             protected Row applyToStatic(Row row)
             {
-                queryContext.addCellsReturned(row.cellsCount());
+                if (isNewPartition)
+                    queryContext.addCellsReturned(row.cellsCount());
                 return row;
             }
         };
@@ -63,21 +74,24 @@ class CountReturnedTransformation extends Transformation<UnfilteredRowIterator>
      *
      * @param partition the partition iterator containing the final results to return to the coordinator
      * @param queryContext the query context to update with the metrics
+     * @param repeatsPartitions whether each row comes as a partition of its own, as in a sorted read
      * @param onClose a callback to run after the provided partition iterator is closed, even if closing it fails
      * @return a copy of the provided partition iterator, which will populate the query context as it is consumed
      */
-    static UnfilteredPartitionIterator apply(UnfilteredPartitionIterator partition, QueryContext queryContext, Runnable onClose)
+    static UnfilteredPartitionIterator apply(UnfilteredPartitionIterator partition, QueryContext queryContext, boolean repeatsPartitions, Runnable onClose)
     {
         // A transformation's onClose runs before its source closes, so the callback, which releases the query's
         // indexes, runs from the source's close instead, after the iterators reading those indexes have closed.
-        return Transformation.apply(new RunAfterClose(partition, onClose), new CountReturnedTransformation(queryContext));
+        return Transformation.apply(new RunAfterClose(partition, onClose), new CountReturnedTransformation(queryContext, repeatsPartitions));
     }
 
     @Override
     protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
     {
         queryContext.checkpoint();
-        queryContext.addPartitionsReturned(1);
+        isNewPartition = partitions == null || partitions.add(partition.partitionKey());
+        if (isNewPartition)
+            queryContext.addPartitionsReturned(1);
         return Transformation.apply(partition, rowCounter);
     }
 

@@ -404,10 +404,11 @@ public class SlowSAIQueryLoggerTest extends TestBaseImpl
                           "partitionsFetched: 3",
                           "partitionsReturned: 2",
                           "partitionTombstonesFetched: 0",
-                          "rowsFetched: 3",
+                          // with the value of each row that is read to sort them
+                          "rowsFetched: 6",
                           "rowsReturned: 3",
                           "rowTombstonesFetched: 0",
-                          "cellsFetched: 12",
+                          "cellsFetched: 15",
                           "cellsReturned: 12",
                           "trieSegmentsHit: 0",
                           "triePostingsSkips: 0",

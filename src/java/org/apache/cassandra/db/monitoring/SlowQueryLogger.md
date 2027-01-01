@@ -196,7 +196,7 @@ The index query metrics are:
   Much filtering has a high performance cost and maybe better modeling or indexing can help.
 * `partitionTombstonesFetched`: Number of deleted partitions that have been fetched.
   Many tombstones can have a significant performance cost.
-* `rowsFetched`: Number of live rows fetched from the storage engine, before post-filtering.
+* `rowsFetched`: Number of live rows fetched from the storage engine, before post-filtering. A sorted query that reads the value of a row to sort it, and then the row, counts both.
   If there are many rows per partitions it means that there are large partitions.
   Partitions over a few tens of thousands rows are generally problematic for performance,
   and better modelling should be considered.
