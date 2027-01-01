@@ -50,8 +50,6 @@ final class SegmentMatches implements Closeable
     private static final int ROWS_FOR_OPENING_WORDS = 256;
     /** So many are marked in the time that a search for words needs for one that it finds and that doesn't match. */
     private static final int ROWS_MARKED_FOR_ONE_DROPPED = 2;
-    /** A search that goes on for longer than a page needs collects the rows of a range after all, which costs as much for each as a step of the walk. */
-    private static final int ROWS_OF_RANGE_FOR_ONE_WALKED = 8;
     /** Of a range whose values are in one block. */
     private static final int MAX_ROWS_COLLECTED_AT_ONCE = 4096;
     /** The rows of a range are collected, which costs so many times more than to read those of a list. */
@@ -719,7 +717,7 @@ final class SegmentMatches implements Closeable
             case INTERSECTION:
                 if (isEmpty())
                     return PostingList.EMPTY;
-                RowsInRange walk = !isAll && isWalkShorter() ? members.get(0).walk() : null;
+                RowsInRange walk = !isAll && isWalkShorter() ? members.get(0).new RowsInRange(segment.column(members.get(0).condition.prefix)) : null;
                 return new RowsOfAll(walk == null ? candidates(members, isAll) : walk, walk);
             case TEXT:
                 return new TextRows((int) count);
@@ -735,7 +733,7 @@ final class SegmentMatches implements Closeable
                 // a wide range has a row soon wherever one starts
                 if ((collected != null || column() == null || !isScanCheaper(isAll)) && collected() != null)
                     return new RowsInRange(collected);
-                return new RowsInRange(segment.column(condition.prefix), firstRank, lastRank);
+                return new RowsInRange(segment.column(condition.prefix));
             case ELEMENT_IN_RANGE:
                 return new RowsInRange(collected);
             case ROWS:
@@ -755,26 +753,21 @@ final class SegmentMatches implements Closeable
     private boolean isWalkShorter() throws IOException
     {
         double share = 1;
-        long rows = 0;
+        double costOfCollecting = 0;
+        double costOfScan = 0;
         for (SegmentMatches member : members)
         {
             if (!member.isRange() || member.collected != null || member.column() == null)
                 return false;
             // the walk goes through the rows with the path of the first range
             share *= (double) member.count / Math.max(member.column.candidates(), members.get(0).column.candidates());
-            rows += member.count;
         }
-        return rowsForPage / share < rows;
-    }
-
-    /**
-     * @return the rows of a range, found by a look at each row for as long as it takes to collect them, about
-     */
-    private RowsInRange walk() throws IOException
-    {
-        RowsInRange rows = new RowsInRange(segment.column(condition.prefix), firstRank, lastRank);
-        rows.left = fitsInMemory() ? count : Long.MAX_VALUE;
-        return rows;
+        for (SegmentMatches member : members)
+        {
+            costOfCollecting += member.costOfCollecting();
+            costOfScan += member.costOfScan(rowsForPage / share);
+        }
+        return costOfScan < costOfCollecting;
     }
 
     /**
@@ -1161,7 +1154,17 @@ final class SegmentMatches implements Closeable
      */
     private boolean isScanCheaper(boolean isAll)
     {
-        return isAll ? count > segment.rowCount() / 2 : count * count > (long) ROWS_FOR_A_PAGE * column.candidates();
+        double candidates = column.candidates();
+        return costOfScan(isAll ? candidates : rowsForPage * candidates / count) < costOfCollecting();
+    }
+
+    /**
+     * @param rows that have the path, which are gone through one after the other
+     */
+    private double costOfScan(double rows)
+    {
+        double share = Math.min(1, rows / Math.max(1, column.candidates()));
+        return share * column.candidates() * SearchSteps.RANK_READ + pages(share * segment.rowCount(), column.values) * SearchSteps.PAGE_READ;
     }
 
     private boolean fitsInMemory()
@@ -1676,11 +1679,16 @@ final class SegmentMatches implements Closeable
     {
         if (collected != null)
             return true;
+        return costOfCollecting() < costOfTests(tests, candidates);
+    }
+
+    private double costOfCollecting()
+    {
         // the keys of a range are beside each other, and so are the lists of the values with more than a few rows
         double pages = 1 + (lastBlock - firstBlock) / PageAware.PAGE_SIZE;
         if (count >= SegmentWriter.MAX_ROWS_IN_BLOCK && count > lastRank - firstRank + 1)
             pages += pages(count, segment.rowCount());
-        return costOfReading(count, pages) < costOfTests(tests, candidates);
+        return costOfReading(count, pages);
     }
 
     private static double costOfReading(long entries, double pages)
@@ -1991,37 +1999,33 @@ final class SegmentMatches implements Closeable
     }
 
     /**
-     * The rows whose values have ranks between two, found by a look at each row. After as many rows as the range has, about, it would have cost less to collect them, so they are
-     * collected then.
+     * The rows whose values have ranks between two, found by a look at each row. When that has cost as much as to collect them, they are collected.
      */
     private final class RowsInRange implements RowsInMemory, RowsOnDisk, MarkedRows
     {
         /** {@code null} until it is read. */
         @Nullable
         private SegmentReader.RankColumn column;
-        private final int first;
-        private final int last;
         private int next;
         private int size = (int) count;
-        private long left = fitsInMemory() ? count / ROWS_OF_RANGE_FOR_ONE_WALKED : Long.MAX_VALUE;
+        private long left;
         /** All rows from the next one on, once they are collected. */
         @Nullable
         private RowIterator others;
         private final StepCounter steps = steps();
 
-        private RowsInRange(SegmentReader.RankColumn column, int first, int last)
+        private RowsInRange(SegmentReader.RankColumn column)
         {
             this.column = column;
-            this.first = first;
-            this.last = last;
+            this.left = (long) (column.candidates() * costOfCollecting() / costOfScan(column.candidates()));
             rowsInMemory.add(this);
         }
 
         private RowsInRange(RowSet collected)
         {
-            this(null, firstRank, lastRank);
             size = collected.size();
             others = collected.iterator();
+            rowsInMemory.add(this);
         }
 
         @Override
@@ -2064,7 +2068,7 @@ final class SegmentMatches implements Closeable
                 }
                 steps.add(SearchSteps.ENTRY);
                 int rank = column.rank(next++);
-                if (rank >= first && rank <= last)
+                if (rank >= firstRank && rank <= lastRank)
                     return next - 1;
             }
             steps.finish();
