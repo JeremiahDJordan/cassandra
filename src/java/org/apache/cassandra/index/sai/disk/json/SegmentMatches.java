@@ -26,6 +26,8 @@ import javax.annotation.Nullable;
 
 import com.google.common.collect.Iterables;
 
+import org.apache.lucene.util.FixedBitSet;
+
 import org.apache.cassandra.index.json.search.FilterTooLargeException;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.disk.PostingList;
@@ -146,6 +148,11 @@ final class SegmentMatches implements Closeable
     @Nullable
     private PostingList marked;
     private int nextMarked = -1;
+    private long[] ownMarks = new long[0];
+    private long[] marksOfOthers = new long[0];
+    /** Of an intersection. */
+    @Nullable
+    private MatchingRows matching;
     /** The open lists of rows that use {@link #collected} or count together with {@link #textRows}. */
     private final List<RowsInMemory> rowsInMemory = new ArrayList<>();
     private final int[] single = new int[1];
@@ -472,6 +479,8 @@ final class SegmentMatches implements Closeable
             case NOT:
                 long others = members.get(0).exactCount();
                 return others < 0 ? -1 : segment.documents() - others;
+            case TEXT:
+                return text.isCountExact() ? count : -1;
             default:
                 return isEmpty() ? 0 : -1;
         }
@@ -885,11 +894,119 @@ final class SegmentMatches implements Closeable
      */
     void mark(long[] marks, int from, int end) throws IOException
     {
-        if (marked == null)
-            marked = isEmpty() ? PostingList.EMPTY : rows(true);
+        if (isEmpty())
+            return;
+        int words = MatchingRows.words(from, end);
+        switch (condition.kind)
+        {
+            case UNION:
+                for (SegmentMatches member : members)
+                    member.mark(marks, from, end);
+                return;
+            case INTERSECTION:
+                if (matching == null)
+                    matching = new MatchingRows(members);
+                ownMarks = MatchingRows.emptied(ownMarks, words);
+                matching.mark(ownMarks, from, end);
+                for (int i = 0; i < words; i++)
+                    marks[i] |= ownMarks[i];
+                return;
+            case NOT:
+                ownMarks = MatchingRows.emptied(ownMarks, words);
+                markDocuments(ownMarks, from, end);
+                marksOfOthers = MatchingRows.emptied(marksOfOthers, words);
+                members.get(0).mark(marksOfOthers, from, end);
+                for (int i = 0; i < words; i++)
+                    marks[i] |= ownMarks[i] & ~marksOfOthers[i];
+                return;
+            case ROWS:
+                ownMarks = MatchingRows.emptied(ownMarks, words);
+                markDocuments(ownMarks, from, end);
+                marksOfOthers = MatchingRows.emptied(marksOfOthers, words);
+                for (int row = condition.rows.firstFrom(from); row < end; row = condition.rows.firstFrom(row))
+                {
+                    int next = Math.min(end, condition.rows.endOfRun(row));
+                    new FixedBitSet(marksOfOthers, words * Long.SIZE).set(row - from, next - from);
+                    row = next;
+                }
+                for (int i = 0; i < words; i++)
+                    marks[i] |= ownMarks[i] & marksOfOthers[i];
+                return;
+            default:
+                if (marked == null)
+                    marked = rows(true);
+                markRows(marks, from, end);
+        }
+    }
+
+    /**
+     * @return whether the {@link #candidates} can have rows that don't match
+     */
+    boolean needsConfirm()
+    {
+        return condition.kind == SegmentCondition.Kind.PATTERN;
+    }
+
+    /**
+     * As {@link #mark}, with rows that have to be {@link #confirm confirmed}.
+     */
+    void markCandidates(long[] marks, int from, int end) throws IOException
+    {
+        if (marked == null && needsConfirm() && !isEmpty())
+            marked = candidates(true);
+        mark(marks, from, end);
+    }
+
+    private void markRows(long[] marks, int from, int end) throws IOException
+    {
         if (nextMarked < from)
             nextMarked = marked.advance(from);
         nextMarked = MarkedRows.mark(marked, nextMarked, marks, from, end);
+    }
+
+    private void markDocuments(long[] marks, int from, int end) throws IOException
+    {
+        if (segment.documents() == segment.rowCount())
+        {
+            new FixedBitSet(marks, MatchingRows.words(from, end) * Long.SIZE).set(0, end - from);
+            return;
+        }
+        if (marked == null)
+            marked = segment.documentRows();
+        markRows(marks, from, end);
+    }
+
+    /**
+     * @return a row that no row that isn't marked and not before the given one is before
+     */
+    int firstMarkedFrom(int row)
+    {
+        return Math.max(row, nextMarked);
+    }
+
+    /**
+     * @return as {@link #costOfRows}, to mark them
+     */
+    double costOfMarks()
+    {
+        switch (condition.kind)
+        {
+            case PATTERN:
+                return Double.POSITIVE_INFINITY;
+            case ROWS:
+                return 0;
+            case NOT:
+                return members.get(0).costOfMarks();
+            case UNION:
+                double cost = 0;
+                for (SegmentMatches member : members)
+                    cost += member.costOfMarks();
+                return cost;
+            case INTERSECTION:
+                return isEmpty() ? 0 : members.get(0).costOfMarks();
+            default:
+                return costOfRows();
+        }
     }
 
     private PostingList listed() throws IOException
@@ -1303,6 +1420,12 @@ final class SegmentMatches implements Closeable
             public int advance(int row) throws IOException
             {
                 return isOver ? END : moved(segment.readText(text -> rows.advance(row)));
+            }
+
+            @Override
+            public int mark(long[] marks, int first, int end, int row) throws IOException
+            {
+                return isOver ? END : moved(segment.readText(text -> rows.mark(marks, first, end, row)));
             }
 
             private int moved(int row)
@@ -1901,7 +2024,7 @@ final class SegmentMatches implements Closeable
         }
     }
 
-    private final class TextRows implements RowsInMemory
+    private final class TextRows implements RowsInMemory, MarkedRows
     {
         /** {@code null} when it has to be opened again. */
         @Nullable
@@ -1944,6 +2067,16 @@ final class SegmentMatches implements Closeable
         public int nextPosting() throws IOException
         {
             return rows == null ? advance(last + 1) : moved(rows.next());
+        }
+
+        @Override
+        public int mark(long[] marked, int firstRow, int endRow) throws IOException
+        {
+            if (last >= endRow)
+                return last == RowIterator.END ? END_OF_STREAM : last;
+            if (rows == null)
+                advance(last);
+            return moved(rows.mark(marked, firstRow, endRow, last));
         }
 
         @Override

@@ -23,6 +23,8 @@ import java.util.Collections;
 import java.util.List;
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.apache.lucene.util.BitSet;
 
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -39,6 +41,9 @@ public final class RowSearch implements Closeable
     public static final int UNCHECKED = 16;
 
     private static final int MAX_BATCH = 1024;
+    /** That are marked at once for a count. */
+    @VisibleForTesting
+    public static int rowsOfWindow = 1 << 20;
     /** The rows of a list are read so many times faster than those of a range are sorted and looked for in the list. */
     private static final int ROWS_OF_LIST_FOR_ONE_OF_RANGE = 32;
 
@@ -103,7 +108,13 @@ public final class RowSearch implements Closeable
         {
             RowRuns wanted = RowRuns.of(runs, segment.rowCount());
             matches = SegmentMatches.of(segment, conditions, cursor, wanted, isExact, work);
-            return open(segment, tableRows, matches, runs, wanted, isExact, rowsForPage, work);
+            if (matches.get(0).isEmpty())
+                return new RowSearch(segment, tableRows, matches, PostingList.EMPTY, PostingList.EMPTY, runs, isExact, work);
+            preferList(matches);
+            SegmentMatches.expectRows(matches, Math.max(rowsForPage, SegmentMatches.ROWS_FOR_A_PAGE));
+            PostingList list = SegmentMatches.candidates(matches, false);
+            PostingList rows = runs.length == 2 || matches.get(0).isRuns() ? list : wanted.of(list);
+            return new RowSearch(segment, tableRows, matches, rows, list, runs, isExact, work);
         }
         catch (Throwable t)
         {
@@ -113,25 +124,13 @@ public final class RowSearch implements Closeable
         }
     }
 
-    private static RowSearch open(SegmentReader segment, TableRows tableRows, List<SegmentMatches> matches, int[] runs, @Nullable RowRuns wanted, boolean isExact,
-                                  long rowsForPage, SearchLimit work) throws IOException
-    {
-        if (matches.get(0).isEmpty())
-            return new RowSearch(segment, tableRows, matches, PostingList.EMPTY, PostingList.EMPTY, runs, isExact, work);
-        preferList(matches);
-        SegmentMatches.expectRows(matches, Math.max(rowsForPage, SegmentMatches.ROWS_FOR_A_PAGE));
-        PostingList list = SegmentMatches.candidates(matches, false);
-        PostingList rows = runs.length == 2 || matches.get(0).isRuns() ? list : wanted.of(list);
-        return new RowSearch(segment, tableRows, matches, rows, list, runs, isExact, work);
-    }
-
     /**
      * Counts the rows that match, from the lengths of the lists if one condition is left and all rows are wanted.
      *
      * @param conditions as for {@link #open}
      * @param without rows that aren't counted, ascending
      */
-    public static long count(SegmentReader segment, TableRows tableRows, List<SegmentCondition> conditions, int[] runs, int[] without, int[] scratch, SearchLimit work)
+    public static long count(SegmentReader segment, List<SegmentCondition> conditions, int[] runs, int[] without, SearchLimit work)
     throws IOException
     {
         List<SegmentMatches> matches = Collections.emptyList();
@@ -141,25 +140,44 @@ public final class RowSearch implements Closeable
             matches = SegmentMatches.of(segment, conditions, cursor, wanted, true, work);
             long known = wanted == null ? countOfLists(segment, matches, without, work) : -1;
             if (known >= 0)
-            {
-                FileUtils.closeQuietly(matches);
-                segment.release(work);
                 return known;
-            }
-            long count = 0;
-            try (RowSearch search = open(segment, tableRows, matches, runs, wanted, true, SegmentMatches.ROWS_FOR_A_PAGE, work))
-            {
-                for (int size = search.nextMatches(scratch); size > 0; size = search.nextMatches(scratch))
-                    count += size - RowSet.filter(scratch, size, without, without.length, true);
-            }
-            return count;
+            return matches.get(0).isEmpty() ? 0 : countOfMarks(segment, matches, runs, without, work);
         }
-        catch (Throwable t)
+        finally
         {
             FileUtils.closeQuietly(matches);
             segment.release(work);
-            throw t;
         }
+    }
+
+    private static long countOfMarks(SegmentReader segment, List<SegmentMatches> matches, int[] runs, int[] without, SearchLimit work) throws IOException
+    {
+        SegmentMatches.askForCandidates(matches);
+        MatchingRows matching = new MatchingRows(matches);
+        long[] marks = new long[0];
+        long count = 0;
+        int nextWithout = 0;
+        for (int run = 0; run < runs.length; run += 2)
+        {
+            int end;
+            for (int from = matching.firstFrom(runs[run]); from < runs[run + 1]; from = matching.firstFrom(end))
+            {
+                end = (int) Math.min(runs[run + 1], (long) from + rowsOfWindow);
+                int words = MatchingRows.words(from, end);
+                marks = MatchingRows.emptied(marks, words);
+                matching.mark(marks, from, end);
+                while (nextWithout < without.length && without[nextWithout] < from)
+                    nextWithout++;
+                for (; nextWithout < without.length && without[nextWithout] < end; nextWithout++)
+                    marks[without[nextWithout] - from >> 6] &= ~(1L << without[nextWithout] - from);
+                int found = 0;
+                for (int i = 0; i < words; i++)
+                    found += Long.bitCount(marks[i]);
+                work.spend(words + found * SearchSteps.ENTRY);
+                count += found;
+            }
+        }
+        return count;
     }
 
     /**
