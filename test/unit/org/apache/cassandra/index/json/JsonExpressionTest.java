@@ -38,6 +38,7 @@ import org.apache.cassandra.index.json.matcher.JsonMatcher;
 import org.apache.cassandra.index.json.matcher.MatchedDocument;
 import org.apache.cassandra.index.json.model.DocumentParser;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
+import org.apache.cassandra.index.json.query.SearchWriter;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.TextDocument;
@@ -145,6 +146,7 @@ public class JsonExpressionTest extends JsonCQLTester
             texts.add(jsonIndex.textPaths().document(document));
         }
         Texts.CountedWords words = new Texts.CountedWords(texts);
+        int withWords = 0;
         for (String query : queries)
         {
             JsonExpression expression = jsonIndex.customExpressionFor(table, ByteBufferUtil.bytes(query));
@@ -152,12 +154,17 @@ public class JsonExpressionTest extends JsonCQLTester
             TextPaths paths = jsonIndex.textPaths().forQuery(expression.query());
             JsonMatcher matcher = new JsonMatcher(expression.conditions(), paths);
             TextScorer scorer = null;
+            JsonExpression allRows = null;
+            JsonExpression allRowsByWords = null;
             if (sort.search() != null)
             {
                 TextStatistics statistics = TextStatistics.of(sort.search(), List.of(words), steps -> {});
                 RankedText ranked = RankedText.of(sort.search(), statistics, false);
                 expression = expression.withRankedText(ranked);
                 scorer = new TextScorer(ranked);
+                allRows = jsonIndex.customExpressionFor(table, SearchWriter.withoutRank(ByteBufferUtil.bytes(query), AbstractJsonIndex.LIMITS.maxNumberLength));
+                allRowsByWords = allRows.withFoundWords(ranked.withFoundWords(sort.search(), statistics));
+                withWords += allRowsByWords == allRows ? 0 : 1;
             }
             for (int i = 0; i < rows.size(); i++)
             {
@@ -179,8 +186,12 @@ public class JsonExpressionTest extends JsonCQLTester
                 assertThat(expression.sortKey(key, new ColumnDocuments(doc).documentOf(key.partitionKey, live))).as("%s on %s", query, row).isEqualTo(expected);
                 assertThat(expression.place(key, live, NOW)).as("%s on %s", query, row)
                                                           .isEqualTo(matches && expected != null ? new SortedPlace(expected, key) : null);
+                if (allRows != null)
+                    assertThat(allRowsByWords.isSatisfiedBy(table, key.partitionKey, live, NOW)).as("%s on %s", query, row)
+                                                                                                  .isEqualTo(allRows.isSatisfiedBy(table, key.partitionKey, live, NOW));
             }
         }
+        assertThat(withWords).isPositive();
     }
 
     @Test
