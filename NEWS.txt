@@ -103,6 +103,9 @@ token range differ in too many of its rows and no other replica can take the pla
 the table then. The limit is 1,000 reads by key for a page and token range
 (cassandra.sorted_reads.max_reads_of_differences).
 
+The metrics TotalRowsFetched and TotalCellsFetched of such a query, and rowsFetched and cellsFetched
+in the log of slow queries, now also count the values that it reads only to sort the rows.
+
 SCHEMA TABLES IN STORAGE COMPATIBILITY MODE CASSANDRA_4
 =======================================================
 
