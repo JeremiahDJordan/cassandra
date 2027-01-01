@@ -136,34 +136,46 @@ public final class RowSearch implements Closeable
      *
      * @param conditions as for {@link #open}
      * @param without rows that aren't counted, ascending
-     * @param doubtful gets the rows that aren't counted because only their documents tell whether they match
+     * @param doubtful gets the rows that aren't counted because only a read tells whether they match, or whether they are there as they have no value
      */
     public static long count(SegmentReader segment, List<SegmentCondition> conditions, int[] runs, int[] without, Rows doubtful, SearchLimit work)
     throws IOException
     {
         List<SegmentMatches> matches = Collections.emptyList();
+        KeyRows withoutValue = null;
         try (SegmentCursor cursor = segment.cursor())
         {
+            byte[] key = SegmentKeys.prefix("", SegmentKeys.NO_VALUE);
+            long block = segment.blockOf(key, key.length);
+            segment.askForKeys(block, segment.endOfBlock(block));
             RowRuns wanted = RowRuns.of(runs, segment.rowCount());
             matches = SegmentMatches.of(segment, conditions, cursor, wanted, true, work);
-            long known = wanted == null ? countOfLists(segment, matches, without, work) : -1;
+            if (matches.get(0).isEmpty())
+                return 0;
+            withoutValue = cursor.find(key, key.length) ? new KeyRows(cursor, segment.rowCount()) : null;
+            long known = wanted == null ? countOfLists(segment, matches, without, withoutValue, doubtful, work) : -1;
             if (known >= 0)
                 return known;
-            return matches.get(0).isEmpty() ? 0 : countOfMarks(segment, matches, runs, without, doubtful, work);
+            try (PostingList rowsWithoutValue = withoutValue == null ? PostingList.EMPTY : withoutValue.postings())
+            {
+                return countOfMarks(matches, runs, without, rowsWithoutValue, doubtful, work);
+            }
         }
         finally
         {
+            FileUtils.closeQuietly(withoutValue);
             FileUtils.closeQuietly(matches);
             segment.release(work);
         }
     }
 
-    private static long countOfMarks(SegmentReader segment, List<SegmentMatches> matches, int[] runs, int[] without, Rows doubtful, SearchLimit work)
+    private static long countOfMarks(List<SegmentMatches> matches, int[] runs, int[] without, PostingList rowsWithoutValue, Rows doubtful, SearchLimit work)
     throws IOException
     {
         for (SegmentMatches match : matches)
             match.keepDoubtful();
-        SegmentMatches.askForCandidates(matches);
+        SegmentMatches.askForMarks(matches);
+        int nextWithoutValue = rowsWithoutValue.nextPosting();
         MatchingRows matching = new MatchingRows(matches);
         long[] marks = new long[0];
         long count = 0;
@@ -185,6 +197,10 @@ public final class RowSearch implements Closeable
                 unknown.clear();
                 for (SegmentMatches match : matches)
                     match.addDoubtful(from, end, unknown);
+                if (nextWithoutValue < from)
+                    nextWithoutValue = rowsWithoutValue.advance(from);
+                for (; nextWithoutValue < end; nextWithoutValue = rowsWithoutValue.nextPosting())
+                    unknown.addInt(nextWithoutValue);
                 for (int i = 0; i < unknown.size(); i++)
                 {
                     int place = unknown.getInt(i) - from;
@@ -205,10 +221,14 @@ public final class RowSearch implements Closeable
 
     /**
      * @param without rows that aren't counted, ascending
+     * @param doubtful gets the rows without a value that match, which aren't counted either
      * @return the number of the other rows that match, or -1 if only a look at the rows tells
      */
-    private static long countOfLists(SegmentReader segment, List<SegmentMatches> matches, int[] without, SearchLimit work) throws IOException
+    private static long countOfLists(SegmentReader segment, List<SegmentMatches> matches, int[] without, @Nullable KeyRows withoutValue, Rows doubtful, SearchLimit work)
+    throws IOException
     {
+        if (withoutValue != null && !SegmentMatches.areFew(withoutValue.count, segment))
+            return -1;
         SegmentMatches counted = null;
         List<SegmentMatches> others = new ArrayList<>();
         for (SegmentMatches match : matches)
@@ -228,9 +248,31 @@ public final class RowSearch implements Closeable
         for (SegmentMatches match : others)
             match.addRowsLeftOut(leftOut);
         int[] rows = leftOut.build().toArray();
-        int size = counted == null || rows.length == 0 ? rows.length : counted.filter(rows, rows.length, rows.length);
-        work.spend(rows.length * SearchSteps.ROW_TESTED);
-        return count - size;
+        if (withoutValue != null)
+        {
+            RowSet.Builder unknown = new RowSet.Builder(segment.rowCount(), work, segment);
+            try (PostingList postings = withoutValue.postings())
+            {
+                unknown.add(postings);
+            }
+            int[] found = unknown.build().toArray();
+            int size = matching(counted, found, RowSet.filter(found, found.length, rows, rows.length, false), work);
+            for (int i = 0; i < size; i++)
+                doubtful.add(found[i]);
+            count -= size;
+        }
+        return count - matching(counted, rows, rows.length, work);
+    }
+
+    /**
+     * Keeps the rows that match, in their places from the first one on.
+     *
+     * @param counted {@code null} if all rows do
+     */
+    private static int matching(@Nullable SegmentMatches counted, int[] rows, int size, SearchLimit work) throws IOException
+    {
+        work.spend(size * SearchSteps.ROW_TESTED);
+        return counted == null || size == 0 ? size : counted.filter(rows, size, size);
     }
 
     /**
