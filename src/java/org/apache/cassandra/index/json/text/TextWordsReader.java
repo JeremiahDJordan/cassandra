@@ -189,6 +189,12 @@ final class TextWordsReader implements Closeable
         }
 
         @Override
+        public int decodedRows(int[] to)
+        {
+            return list.decodedRows(to);
+        }
+
+        @Override
         public void writePositions(DataOutputBuffer out) throws IOException
         {
             list.copyPositions(out);
