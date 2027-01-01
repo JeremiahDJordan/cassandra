@@ -121,7 +121,6 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.PAXOS_LOG_TTL_LINEARIZABILITY_VIOLATIONS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.PAXOS_MODERN_RELEASE;
 import static org.apache.cassandra.config.Config.PaxosVariant.v2_without_linearizable_reads_or_rejected_writes;
-import static org.apache.cassandra.db.Keyspace.openAndGetStore;
 import static org.apache.cassandra.exceptions.RequestFailureReason.TIMEOUT;
 import static org.apache.cassandra.gms.ApplicationState.RELEASE_VERSION;
 import static org.apache.cassandra.config.DatabaseDescriptor.*;
@@ -677,6 +676,7 @@ public class Paxos
         consistencyForConsensus.validateForCas(metadata.keyspace, clientState);
         consistencyForCommit.validateForCasCommit(Keyspace.open(metadata.keyspace).getReplicationStrategy(), metadata.keyspace, clientState);
 
+        Dispatcher.RequestTime requestTime = new Dispatcher.RequestTime(start);
         Ballot minimumBallot = null;
         int failedAttemptsDueToContention = 0;
         ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(metadata.keyspace);
@@ -689,7 +689,7 @@ public class Paxos
                 // read the current values and check they validate the conditions
                 Tracing.trace("Reading existing values for CAS precondition");
 
-                BeginResult begin = begin(proposeDeadline, readCommand, consistencyForConsensus,
+                BeginResult begin = begin(requestTime, proposeDeadline, readCommand, consistencyForConsensus,
                         true, minimumBallot, failedAttemptsDueToContention);
                 Participants participants = begin.participants;
                 failedAttemptsDueToContention = begin.failedAttemptsDueToContention;
@@ -931,7 +931,7 @@ public class Paxos
                                                  ClientRequestsMetrics metrics)
     {
         if (!waitForContention(deadline, failedAttemptsDueToContention, metadata, partitionKey, consistencyForConsensus, type))
-            throw MaybeFailure.noResponses(participants).markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention, metrics);
+            throw MaybeFailure.noResponses(participants).markAndThrowAsTimeoutOrFailure(type == WRITE, consistencyForConsensus, failedAttemptsDueToContention, metrics);
     }
 
     /**
@@ -1012,7 +1012,9 @@ public class Paxos
         if (failedAttemptsDueToContention > 0)
         {
             metrics.casWriteMetrics.contention.update(failedAttemptsDueToContention);
-            openAndGetStore(metadata).metric.topCasPartitionContention.addSample(partitionKey.getKey(), failedAttemptsDueToContention);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(metadata);
+            if (cfs != null)
+                cfs.metric.topCasPartitionContention.addSample(partitionKey.getKey(), failedAttemptsDueToContention);
         }
 
         metrics.casWriteMetrics.executionTimeMetrics.addNano(latency);
@@ -1056,7 +1058,7 @@ public class Paxos
             while (true)
             {
                 // does the work of applying in-progress writes; throws UAE or timeout if it can't
-                final BeginResult begin = begin(deadline, read, consistencyForConsensus, false, minimumBallot, failedAttemptsDueToContention);
+                final BeginResult begin = begin(requestTime, deadline, read, consistencyForConsensus, false, minimumBallot, failedAttemptsDueToContention);
                 failedAttemptsDueToContention = begin.failedAttemptsDueToContention;
 
                 switch (PAXOS_VARIANT)
@@ -1095,14 +1097,14 @@ public class Paxos
                                 // our proposal.  We yield our uncertainty to the caller via timeout exception.
                                 // TODO: should return more useful result to client, and should also avoid this situation where possible
                                 throw new MaybeFailure(false, begin.participants.sizeOfPoll(), begin.participants.sizeOfConsensusQuorum, 0, emptyMap())
-                                      .markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention, metrics);
+                                      .markAndThrowAsTimeoutOrFailure(false, consistencyForConsensus, failedAttemptsDueToContention, metrics);
 
                             case NO:
                                 minimumBallot = propose.superseded().by;
                                 // We have been superseded without our proposal being accepted by anyone, so we can safely retry
                                 Tracing.trace("Paxos proposal not accepted (pre-empted by a higher ballot)");
                                 if (!waitForContention(deadline, ++failedAttemptsDueToContention, group.metadata(), group.queries.get(0).partitionKey(), consistencyForConsensus, READ))
-                                    throw MaybeFailure.noResponses(begin.participants).markAndThrowAsTimeoutOrFailure(true, consistencyForConsensus, failedAttemptsDueToContention, metrics);
+                                    throw MaybeFailure.noResponses(begin.participants).markAndThrowAsTimeoutOrFailure(false, consistencyForConsensus, failedAttemptsDueToContention, metrics);
                         }
                 }
             }
@@ -1117,10 +1119,12 @@ public class Paxos
             metrics.readMetrics.executionTimeMetrics.addNano(latency);
             metrics.casReadMetrics.executionTimeMetrics.addNano(latency);
             metrics.readMetricsForLevel(consistencyForConsensus).executionTimeMetrics.addNano(latency);
-            TableMetadata table = read.metadata();
-            ColumnFamilyStore cfs = Keyspace.open(table.keyspace).getColumnFamilyStore(table.name);
-            cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
-            cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(read.metadata());
+            if (cfs != null)
+            {
+                cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+                cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            }
             if (failedAttemptsDueToContention > 0)
                 metrics.casReadMetrics.contention.update(failedAttemptsDueToContention);
         }
@@ -1171,7 +1175,8 @@ public class Paxos
      * @return the Paxos ballot promised by the replicas if no in-progress requests were seen and a quorum of
      * nodes have seen the mostRecentCommit.  Otherwise, return null.
      */
-    private static BeginResult begin(long deadline,
+    private static BeginResult begin(Dispatcher.RequestTime requestTime,
+                                     long deadline,
                                      SinglePartitionReadCommand query,
                                      ConsistencyLevel consistencyForConsensus,
                                      final boolean isWrite,
@@ -1264,11 +1269,11 @@ public class Paxos
                 case PROMISED: isPromised = true;
                 case READ_PERMITTED:
                 {
-                    BeginResult result = resolveBeginRead(prepare.success(), query, isPromised, failedAttemptsDueToContention);
+                    BeginResult result = resolveBeginRead(requestTime, prepare.success(), query, isWrite, isPromised, failedAttemptsDueToContention);
                     if (result == null)
                     {
-                        // we need to propose an empty update to linearize our short read, but only had read success
-                        // since we may continue to perform short reads, we ask our prepare not to accept an early
+                        // we need to propose an empty update to linearize our follow-up read, but only had read success
+                        // since we may continue to perform follow-up reads, we ask our prepare not to accept an early
                         // read permission, when a promise may yet be obtained
                         // TODO: increase read size each time this happens?
                         acceptEarlyReadPermission = false;
@@ -1357,30 +1362,38 @@ public class Paxos
 
     /**
      * Resolves the read responses attached to a successful prepare into the {@link BeginResult}, or returns
-     * null when the read came up short and only a read permission (not a promise) was obtained: the caller
+     * null when the read asked a replica for more data and only a read permission (not a promise) was obtained: the caller
      * must then retry the prepare without accepting an early read permission, so that the empty update
-     * linearizing the short read can be proposed.
+     * linearizing the follow-up read can be proposed.
      */
     @Nullable
-    private static BeginResult resolveBeginRead(PaxosPrepare.Success success,
+    private static BeginResult resolveBeginRead(Dispatcher.RequestTime requestTime,
+                                                PaxosPrepare.Success success,
                                                 SinglePartitionReadCommand query,
+                                                boolean isWrite,
                                                 boolean isPromised,
                                                 int failedAttemptsDueToContention)
     {
         // We have received a quorum of promises (or read permissions) that have all witnessed the commit of the prior paxos
         // round's proposal (if any).
-        DataResolver<?, ?> resolver = new DataResolver(query, success.participants, NoopReadRepair.instance, new Dispatcher.RequestTime(query.creationTimeNanos()), QueryInfoTracker.ReadTracker.NOOP);
+        DataResolver<?, ?> resolver = new DataResolver(query, success.participants, NoopReadRepair.instance, requestTime, QueryInfoTracker.ReadTracker.NOOP);
         for (int i = 0 ; i < success.responses.size() ; ++i)
             resolver.preprocess(success.responses.get(i));
 
         class WasRun implements Runnable { boolean v; public void run() { v = true; } }
-        WasRun hadShortRead = new WasRun();
-        PartitionIterator result = resolver.resolve(hadShortRead);
+        WasRun hadFollowUpRead = new WasRun();
+        PartitionIterator result = resolver.resolve(hadFollowUpRead);
+        // the follow-up reads are done while the result is consumed, so we have to do that before the check
+        if (!query.limits().isUnlimited() || !query.rowFilter().isEmpty())
+            result = PartitionIterators.readFully(result, query.nowInSec());
 
-        if (!isPromised && hadShortRead.v)
+        // the variants without linearizable reads don't propose after a read, so another attempt wouldn't help them
+        boolean needsLinearization = hadFollowUpRead.v && (isWrite || getPaxosVariant() == Config.PaxosVariant.v2);
+
+        if (!isPromised && needsLinearization)
             return null;
 
-        return new BeginResult(success.ballot, success.participants, failedAttemptsDueToContention, result, !hadShortRead.v && success.isReadSafe, isPromised, success.supersededBy);
+        return new BeginResult(success.ballot, success.participants, failedAttemptsDueToContention, result, !needsLinearization && success.isReadSafe, isPromised, success.supersededBy);
     }
 
     public static boolean isInRangeAndShouldProcess(InetAddressAndPort from, DecoratedKey key, TableMetadata table, boolean includesRead)

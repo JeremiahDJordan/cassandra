@@ -36,7 +36,21 @@ public interface RowPurger
      * A row has live data only when its primary key liveness is live (see {@link Row#purge} for its purge): the rule of
      * a view with a regular base column in its primary key (CASSANDRA-11500).
      */
-    RowPurger PURGE_ROWS_WITH_EMPTY_PRIMARY_KEY = (row, nowInSec) -> row.primaryKeyLivenessInfo().isLive(nowInSec);
+    RowPurger PURGE_ROWS_WITH_EMPTY_PRIMARY_KEY = new RowPurger()
+    {
+        @Override
+        public boolean hasLiveData(Row row, long nowInSec)
+        {
+            return row.primaryKeyLivenessInfo().isLive(nowInSec);
+        }
+
+        // PURGE_ALL is only used on complete rows, so it drops a row without liveness info, which is dead
+        @Override
+        public boolean shouldPurgeRow(DeletionPurger purger, Row row, long nowInSec)
+        {
+            return purger == DeletionPurger.PURGE_ALL && row.primaryKeyLivenessInfo().isEmpty();
+        }
+    };
 
     /**
      * The rule of a view in DSE's format with {@code requiredColumns} columns required for the liveness of its rows: a

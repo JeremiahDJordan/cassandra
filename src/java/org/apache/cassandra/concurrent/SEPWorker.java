@@ -22,9 +22,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 
+import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import io.netty.util.concurrent.FastThreadLocal;
 import io.netty.util.concurrent.FastThreadLocalThread;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 
@@ -37,6 +39,7 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
 {
     private static final Logger logger = LoggerFactory.getLogger(SEPWorker.class);
     private static final boolean SET_THREAD_NAME = SET_SEP_THREAD_NAME.getBoolean();
+    private static final FastThreadLocal<SharedExecutorPool> workerPool = new FastThreadLocal<>();
 
     final Long workerId;
     final Thread thread;
@@ -86,6 +89,23 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
     }
 
     private final ImmediateDebuggableTask immediateTask = new ImmediateDebuggableTask();
+
+    /**
+     * @return true if the current thread is a worker of {@code pool}
+     */
+    static boolean isWorkerOf(SharedExecutorPool pool)
+    {
+        return workerPool.getIfExists() == pool;
+    }
+
+    /**
+     * Makes the current thread a worker of {@code pool} for {@link #isWorkerOf}, as the threads of that pool are.
+     */
+    @VisibleForTesting
+    static void setWorkerOf(SharedExecutorPool pool)
+    {
+        workerPool.set(pool);
+    }
 
     SEPWorker(ThreadGroup threadGroup, Long workerId, Work initialState, SharedExecutorPool pool)
     {
@@ -142,6 +162,7 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
          *      task will be processed immediately if work permits are available
          */
 
+        workerPool.set(pool);
         SEPExecutor assigned = null;
         Runnable task = null;
         try
@@ -149,7 +170,16 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
             while (true)
             {
                 if (pool.shuttingDown)
+                {
+                    // once WORKING nobody can hand us work; work handed to us before holds a work and a task permit
+                    Work work = getAndSet(Work.WORKING);
+                    if (work.assigned != null)
+                    {
+                        work.assigned.returnClaim();
+                        work.assigned.maybeSignalTermination();
+                    }
                     return;
+                }
 
                 if (isSpinning() && !selfAssign())
                 {
@@ -179,8 +209,7 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
                 // if we do have tasks assigned, nobody will change our state so we can simply set it to WORKING
                 // (which is also a state that will never be interrupted externally)
                 set(Work.WORKING);
-                boolean shutdown;
-                SEPExecutor.TakeTaskPermitResult status = null; // make sure set if shutdown check short circuits
+                SEPExecutor.TakeTaskPermitResult status = null; // make sure set if the abort check short circuits
                 while (true)
                 {
                     // before we process any task, we maybe schedule a new worker _to our executor only_; this
@@ -193,7 +222,8 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
                     assigned.onCompletion();
                     task = null;
 
-                    if (shutdown = assigned.shuttingDown)
+                    // after shutdown() we keep taking queued tasks until none is left, but not after shutdownNow()
+                    if (assigned.aborted)
                         break;
 
                     if (TOOK_PERMIT != (status = assigned.takeTaskPermit(true)))
@@ -209,13 +239,13 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
                 if (status != RETURNED_WORK_PERMIT)
                     assigned.returnWorkPermit();
 
-                if (shutdown)
-                {
-                    if (assigned.getActiveTaskCount() == 0)
-                        assigned.shutdown.signalAll();
-                    return;
-                }
+                boolean shutdown = assigned.shuttingDown;
+                SEPExecutor executor = assigned;
                 assigned = null;
+                // shutdown() may have run while we still held our work permit
+                executor.maybeSignalTermination();
+                if (shutdown)
+                    return;
 
 
                 // try to immediately reassign ourselves some work; if we fail, start spinning
@@ -237,7 +267,10 @@ final class SEPWorker extends AtomicReference<SEPWorker.Work> implements Runnabl
                     break;
             }
             if (assigned != null)
+            {
                 assigned.returnWorkPermit();
+                assigned.maybeSignalTermination();
+            }
             if (task != null)
             {
                 logger.error("Failed to execute task, unexpected exception killed worker", t);

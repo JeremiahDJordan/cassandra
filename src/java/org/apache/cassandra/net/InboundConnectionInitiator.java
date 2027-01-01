@@ -311,6 +311,9 @@ public class InboundConnectionInitiator
         public void handlerAdded(ChannelHandlerContext ctx) throws Exception
         {
             handshakeTimeout = ctx.executor().schedule(() -> {
+                // closed, but not yet removed from the pipeline, which cancels this timeout
+                if (!ctx.channel().isActive())
+                    return;
                 SocketAddress remote = ctx.channel().remoteAddress();
                 if (initiate == null)
                 {
@@ -339,6 +342,13 @@ public class InboundConnectionInitiator
                              settings.bindAddress);
                 failHandshake(ctx);
             }, HandshakeProtocol.TIMEOUT_MILLIS, MILLISECONDS);
+        }
+
+        @Override
+        protected void handlerRemoved0(ChannelHandlerContext ctx)
+        {
+            if (handshakeTimeout != null)
+                handshakeTimeout.cancel(true);
         }
 
         @Override

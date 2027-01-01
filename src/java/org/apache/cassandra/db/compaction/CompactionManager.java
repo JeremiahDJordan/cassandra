@@ -115,6 +115,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.service.PendingRangeCalculatorService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.streaming.PreviewKind;
 import org.apache.cassandra.utils.FBUtilities;
@@ -678,18 +679,26 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             logger.info("Cleanup cannot run while node has pending ranges for keyspace {} table {}, wait for node addition/decommission to complete and try again", cfStore.keyspace.getName(), cfStore.getTableName());
             return AllSSTableOpStatus.ABORTED;
         }
-        // if local ranges is empty, it means no data should remain
-        final RangesAtEndpoint replicas = StorageService.instance.getLocalReplicas(keyspace.getName());
-        final Set<Range<Token>> allRanges = replicas.ranges();
-        final Set<Range<Token>> transientRanges = replicas.onlyTransient().ranges();
-        final Set<Range<Token>> fullRanges = replicas.onlyFull().ranges();
         final boolean hasIndexes = cfStore.indexManager.hasIndexes();
 
         return parallelAllSSTableOperation(cfStore, new OneSSTableOperation()
         {
+            private Set<Range<Token>> allRanges;
+            private Set<Range<Token>> transientRanges;
+
             @Override
             public Iterable<SSTableReader> filterSSTables(LifecycleTransaction transaction)
             {
+                // The node can get ranges, and flush data of them, until the sstables are marked compacting, which waits
+                // for running compactions to stop. Pending ranges are read first, as they become local ones, and count as
+                // full ones. If all of them are empty, it means no data should remain.
+                PendingRangeCalculatorService.instance.blockUntilFinished();
+                Set<Range<Token>> pendingRanges = StorageService.instance.getTokenMetadataForKeyspace(keyspace.getName()).getPendingRanges(keyspace.getName(), FBUtilities.getBroadcastAddressAndPort()).ranges();
+                RangesAtEndpoint replicas = StorageService.instance.getLocalReplicas(keyspace.getName());
+                allRanges = Sets.union(replicas.ranges(), pendingRanges).immutableCopy();
+                transientRanges = Sets.difference(replicas.onlyTransient().ranges(), pendingRanges).immutableCopy();
+                Set<Range<Token>> fullRanges = Sets.union(replicas.onlyFull().ranges(), pendingRanges).immutableCopy();
+
                 List<SSTableReader> sortedSSTables = Lists.newArrayList(transaction.originals());
                 Iterator<SSTableReader> sstableIter = sortedSSTables.iterator();
                 int totalSSTables = 0;
@@ -726,7 +735,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             public void execute(LifecycleTransaction txn) throws IOException
             {
                 CleanupStrategy cleanupStrategy = CleanupStrategy.get(cfStore, allRanges, transientRanges, txn.onlyOne().isRepaired(), FBUtilities.nowInSeconds());
-                doCleanupOne(cfStore, txn, cleanupStrategy, replicas.ranges(), hasIndexes);
+                doCleanupOne(cfStore, txn, cleanupStrategy, allRanges, hasIndexes);
             }
         }, jobs, OperationType.CLEANUP, TableOperation.StopTrigger.CLEANUP);
     }
@@ -776,10 +785,15 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             public void execute(LifecycleTransaction txn)
             {
                 logger.debug("Garbage collecting {}", txn.originals());
-                AbstractCompactionTask task = CompactionTask.forGarbageCollection(cfStore,
-                                                                                  txn,
-                                                                                  getDefaultGcBefore(cfStore, FBUtilities.nowInSeconds()),
-                                                                                  tombstoneOption);
+                long gcBefore = getDefaultGcBefore(cfStore, FBUtilities.nowInSeconds());
+                AbstractCompactionTask task = cfStore.getCompactionStrategy().createCompactionTask(txn, gcBefore, Long.MAX_VALUE);
+                if (task instanceof CompactionTask)
+                    ((CompactionTask) task).setGarbageCollection(tombstoneOption);
+                else
+                {
+                    active.removeTaskFromScheduled(task);
+                    task = CompactionTask.forGarbageCollection(cfStore, txn, gcBefore, tombstoneOption);
+                }
                 task.execute(active);
             }
         }, jobs, OperationType.GARBAGE_COLLECT, TableOperation.StopTrigger.GARBAGE_COLLECT);
@@ -1296,6 +1310,13 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         {
             ColumnFamilyStore cfs = entry.getKey();
             Keyspace keyspace = cfs.keyspace;
+            PendingRangeCalculatorService.instance.blockUntilFinished();
+            if (!StorageService.instance.getTokenMetadataForKeyspace(keyspace.getName()).getPendingRanges(keyspace.getName(), FBUtilities.getBroadcastAddressAndPort()).isEmpty())
+            {
+                logger.warn("Will not clean {}, the node has pending ranges for keyspace {}, wait for node addition/decommission to complete and try again", entry.getValue(), keyspace.getName());
+                continue;
+            }
+
             final RangesAtEndpoint replicas = StorageService.instance.getLocalReplicas(keyspace.getName());
             final Set<Range<Token>> allRanges = replicas.ranges();
             final Set<Range<Token>> transientRanges = replicas.onlyTransient().ranges();
@@ -1830,7 +1851,8 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         logger.info("Anticompacting {} in {}.{} for {}", txn.originals(), cfs.getKeyspaceName(), cfs.getTableName(), pendingRepair);
         Set<SSTableReader> sstableAsSet = txn.originals();
 
-        File destination = cfs.getDirectories().getWriteableLocationAsFile(cfs.getExpectedCompactedFileSize(sstableAsSet, OperationType.ANTICOMPACTION));
+        File destination = cfs.getDirectories().getWriteableLocationAsFile(Iterables.transform(sstableAsSet, sstable -> sstable.descriptor),
+                                                                          cfs.getExpectedCompactedFileSize(sstableAsSet, OperationType.ANTICOMPACTION));
         long nowInSec = FBUtilities.nowInSeconds();
         RateLimiter limiter = getRateLimiter();
 
@@ -2113,6 +2135,9 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         return viewBuildExecutor.submitIfRunning(() -> {
             try(Closeable c = activeCompactions.onOperationStart(task))
             {
+                // forceShutdown stops only the operations it finds running, so a task it left queued stops itself
+                if (viewBuildExecutor.isShutdown())
+                    task.stop(TableOperation.StopTrigger.SHUTDOWN);
                 return task.call();
             }
         }, "view build");
@@ -2626,6 +2651,19 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                                           boolean interruptValidation,
                                           TableOperation.StopTrigger trigger)
     {
+        return interruptCompactionFor(columnFamilies, sstablePredicate, interruptValidation, true, trigger);
+    }
+
+    /**
+     * As {@link #interruptCompactionFor(Iterable, Predicate, boolean, TableOperation.StopTrigger)}, but leaves the
+     * builds of materialized views unless interruptViewBuilds is true.
+     */
+    public boolean interruptCompactionFor(Iterable<TableMetadata> columnFamilies,
+                                          Predicate<SSTableReader> sstablePredicate,
+                                          boolean interruptValidation,
+                                          boolean interruptViewBuilds,
+                                          TableOperation.StopTrigger trigger)
+    {
         assert columnFamilies != null;
 
         // interrupt in-progress compactions
@@ -2634,6 +2672,9 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
         {
             TableOperation.Progress info = operationSource.getProgress();
             if ((info.operationType() == OperationType.VALIDATION) && !interruptValidation)
+                continue;
+
+            if ((info.operationType() == OperationType.VIEW_BUILD) && !interruptViewBuilds)
                 continue;
 
             if (info.metadata() == null || Iterables.contains(columnFamilies, info.metadata()))
@@ -2681,11 +2722,20 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                                           boolean interruptValidation,
                                           TableOperation.StopTrigger trigger)
     {
+        interruptCompactionForCFs(cfss, sstablePredicate, interruptValidation, true, trigger);
+    }
+
+    public void interruptCompactionForCFs(Iterable<ColumnFamilyStore> cfss,
+                                          Predicate<SSTableReader> sstablePredicate,
+                                          boolean interruptValidation,
+                                          boolean interruptViewBuilds,
+                                          TableOperation.StopTrigger trigger)
+    {
         List<TableMetadata> metadata = new ArrayList<>();
         for (ColumnFamilyStore cfs : cfss)
             metadata.add(cfs.metadata());
 
-        interruptCompactionFor(metadata, sstablePredicate, interruptValidation, trigger);
+        interruptCompactionFor(metadata, sstablePredicate, interruptValidation, interruptViewBuilds, trigger);
     }
 
     public void waitForCessation(Iterable<ColumnFamilyStore> cfss, Predicate<SSTableReader> sstablePredicate)
@@ -2707,6 +2757,15 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
                                  boolean interruptValidation,
                                  @Nullable TableOperation.StopTrigger trigger)
     {
+        waitForCessation(cfss, sstablePredicate, interruptValidation, true, trigger);
+    }
+
+    public void waitForCessation(Iterable<ColumnFamilyStore> cfss,
+                                 Predicate<SSTableReader> sstablePredicate,
+                                 boolean interruptValidation,
+                                 boolean interruptViewBuilds,
+                                 @Nullable TableOperation.StopTrigger trigger)
+    {
         long start = nanoTime();
         long delay = TimeUnit.SECONDS.toNanos(CESSATION_WAIT_SECONDS);
 
@@ -2718,7 +2777,7 @@ public class CompactionManager implements CompactionManagerMBean, ICompactionMan
             if (trigger != null)
             {
                 active.cancelScheduledTasksAffecting(cfss, sstablePredicate, trigger);
-                interruptCompactionForCFs(cfss, sstablePredicate, interruptValidation, trigger);
+                interruptCompactionForCFs(cfss, sstablePredicate, interruptValidation, interruptViewBuilds, trigger);
             }
             Uninterruptibles.sleepUninterruptibly(1, TimeUnit.MILLISECONDS);
         }

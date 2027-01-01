@@ -20,6 +20,7 @@ package org.apache.cassandra.cql3;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
@@ -154,14 +155,19 @@ public class Tuples
 
         public static Value fromSerialized(ByteBuffer bytes, TupleType type)
         {
-            ByteBuffer[] values = type.split(ByteBufferAccessor.instance, bytes);
-            if (values.length > type.size())
+            try
             {
-                throw new InvalidRequestException(String.format(
-                        "Tuple value contained too many fields (expected %s, got %s)", type.size(), values.length));
+                type.validate(bytes);
+            }
+            catch (MarshalException e)
+            {
+                throw new InvalidRequestException(e.getMessage());
             }
 
-            return new Value(type.split(ByteBufferAccessor.instance, bytes));
+            ByteBuffer[] values = type.split(ByteBufferAccessor.instance, bytes);
+            for (int i = 0; i < values.length; i++)
+                values[i] = Terms.sortSetsAndMaps(type.type(i), values[i]);
+            return new Value(values);
         }
 
         public ByteBuffer get(ProtocolVersion version)
@@ -269,10 +275,13 @@ public class Tuples
                 assert type.getElementsType() instanceof TupleType;
                 TupleType tupleType = Tuples.getTupleType(type.getElementsType());
 
-                // type.split(bytes)
                 List<List<ByteBuffer>> elements = new ArrayList<>(l.size());
                 for (T element : l)
-                    elements.add(Arrays.asList(tupleType.split(ByteBufferAccessor.instance, type.getElementsType().decompose(element))));
+                {
+                    // a null element is handled as a tuple whose elements are all null
+                    elements.add(element == null ? Collections.nCopies(tupleType.size(), null)
+                                                 : Arrays.asList(Value.fromSerialized(type.getElementsType().decompose(element), tupleType).elements));
+                }
                 return new InValue(elements);
             }
             catch (MarshalException e)

@@ -92,7 +92,10 @@ public class CommitLogReader
     {
         try(RandomAccessReader reader = RandomAccessReader.open(file))
         {
-            CommitLogDescriptor.readHeader(reader, DatabaseDescriptor.getEncryptionContext());
+            CommitLogDescriptor descriptor = CommitLogDescriptor.readHeader(reader, DatabaseDescriptor.getEncryptionContext());
+            // a compressed, encrypted or standard segment that was created but never written holds only its header
+            if (descriptor != null && reader.isEOF())
+                return true;
             int end = reader.readInt();
             long filecrc = reader.readInt() & 0xffffffffL;
             return end == 0 && filecrc == 0;
@@ -205,6 +208,15 @@ public class CommitLogReader
                 // desc outside this block and set it to null in the exception case.
                 desc = CommitLogDescriptor.readHeader(reader, DatabaseDescriptor.getEncryptionContext());
             }
+            catch (ConfigurationException e)
+            {
+                // the descriptor passed its CRC check, but the node can't load its key provider to read the segment
+                handler.handleUnrecoverableError(new CommitLogReadException(
+                    String.format("Could not read commit log descriptor in file %s: %s", file, e),
+                    CommitLogReadErrorReason.UNRECOVERABLE_DESCRIPTOR_ERROR,
+                    false));
+                return;
+            }
             catch (Exception e)
             {
                 desc = null;
@@ -241,10 +253,11 @@ public class CommitLogReader
             }
             catch(Exception e)
             {
+                // the descriptor passed its CRC check and the segment's data is read only later, so this is a configuration error
                 handler.handleUnrecoverableError(new CommitLogReadException(
                     String.format("Unable to create segment reader for commit log file: %s", e),
                     CommitLogReadErrorReason.UNRECOVERABLE_UNKNOWN_ERROR,
-                    tolerateTruncation));
+                    false));
                 return;
             }
 
@@ -419,7 +432,7 @@ public class CommitLogReader
 
             // Only count this as a processed mutation if it is after our min as we suppress reading of mutations that
             // are before this mark.
-            if (mutationPosition >= minPosition.position)
+            if (desc.id > minPosition.segmentId || mutationPosition >= minPosition.position)
                 statusTracker.addProcessedMutation();
         }
     }
@@ -444,7 +457,7 @@ public class CommitLogReader
     {
         // For now, we need to go through the motions of deserializing the mutation to determine its size and move
         // the file pointer forward accordingly, even if we're behind the requested minPosition within this SyncSegment.
-        boolean shouldReplay = entryLocation > minPosition.position;
+        boolean shouldReplay = desc.id > minPosition.segmentId || entryLocation > minPosition.position;
 
         final Mutation mutation;
         try (RebufferingInputStream bufIn = new DataInputBuffer(inputBuffer, 0, size))

@@ -347,8 +347,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public volatile VersionedValue.VersionedValueFactory valueFactory = new VersionedValue.VersionedValueFactory(TokenMetadataProvider.instance.getTokenMetadata().partitioner);
 
     private volatile boolean isShutdown = false;
-    private final List<Runnable> preShutdownHooks = new ArrayList<>();
-    private final List<Runnable> postShutdownHooks = new ArrayList<>();
+    // Held by a drain instead of the monitor of this object, which a join holds until it ends. Otherwise a node that joins
+    // couldn't be stopped.
+    private final Object drainLock = new Object();
+    private final List<Runnable> preShutdownHooks = new CopyOnWriteArrayList<>();
+    private final List<Runnable> postShutdownHooks = new CopyOnWriteArrayList<>();
 
     public final SnapshotManager snapshotManager = new SnapshotManager();
 
@@ -791,7 +794,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (state == null)
             throw new RuntimeException(String.format("Cannot replace_address %s because it doesn't exist in gossip", replaceAddress));
 
-        validateEndpointSnitch(epStates.keySet());
+        validateEndpointSnitch(epStates.values());
+        validateReplacementLocation(replaceAddress, state);
         return replaceNodeAndOwnTokens(replaceAddress, epStates, state);
     }
 
@@ -925,7 +929,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                                                      FBUtilities.getBroadcastAddressAndPort(), REPLACE_ADDRESS.getKey()));
         }
 
-        validateEndpointSnitch(epStates.keySet());
+        // gossip can still have the state of an earlier start of this node
+        validateEndpointSnitch(Maps.filterKeys(epStates, endpoint -> !endpoint.equals(FBUtilities.getBroadcastAddressAndPort())).values());
 
         if (shouldBootstrap() && useStrictConsistency && !allowSimultaneousMoves())
         {
@@ -950,16 +955,61 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         }
     }
 
-    private static void validateEndpointSnitch(Collection<InetAddressAndPort> endpoints)
+    /**
+     * Only the replacing node streams data. In another datacenter or rack, other nodes can become replicas of the ranges
+     * of the replaced node without getting their data.
+     */
+    private static void validateReplacementLocation(InetAddressAndPort replaceAddress, EndpointState replaced)
+    {
+        IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
+        VersionedValue datacenter = replaced.getApplicationState(ApplicationState.DC);
+        VersionedValue rack = replaced.getApplicationState(ApplicationState.RACK);
+        if (datacenter == null || rack == null)
+            logger.warn("The datacenter or rack of {} is unknown. If it differs from this node's ({} and {}), other nodes can become replicas " +
+                        "without the expected data until a full repair is run.",
+                        replaceAddress, snitch.getLocalDatacenter(), snitch.getLocalRack());
+
+        if ((datacenter == null || datacenter.value.equals(snitch.getLocalDatacenter()))
+            && (rack == null || rack.value.equals(snitch.getLocalRack())))
+            return;
+
+        if (!ALLOW_UNSAFE_REPLACE.getBoolean())
+            throw new ConfigurationException(String.format("Cannot replace %s in datacenter %s and rack %s with a node in datacenter %s and rack %s. " +
+                                                           "Replacing a node with one in another datacenter or rack risks invalidating consistency " +
+                                                           "guarantees, as other nodes can become replicas without the expected data until a full repair is run. " +
+                                                           "To start this node in the datacenter and rack of the replaced one, correct its configuration " +
+                                                           "and clear its data and metadata directories. To perform this operation, please restart with " +
+                                                           "-D%s=true and another address than the replaced node's, as with the " +
+                                                           "same address data can go missing that a repair doesn't bring back.",
+                                                           replaceAddress,
+                                                           datacenter == null ? "unknown" : datacenter.value,
+                                                           rack == null ? "unknown" : rack.value,
+                                                           snitch.getLocalDatacenter(),
+                                                           snitch.getLocalRack(),
+                                                           ALLOW_UNSAFE_REPLACE.getKey()));
+
+        logger.warn("Replacing {} with a node in another datacenter or rack. Run a full repair of the datacenters of both nodes " +
+                    "after the replacement, as other nodes can become replicas without the expected data.", replaceAddress);
+    }
+
+    private static void validateEndpointSnitch(Collection<EndpointState> endpointStates)
     {
         Set<String> datacenters = new HashSet<>();
         Set<String> racks = new HashSet<>();
-        endpoints.stream().map(Nodes::localOrPeerInfo).filter(Objects::nonNull).forEach(nodeInfo -> {
-            if (nodeInfo.getDataCenter() != null)
-                datacenters.add(nodeInfo.getDataCenter());
-            if (nodeInfo.getRack() != null)
-                racks.add(nodeInfo.getRack());
-        });
+        // from the shadow round, as Nodes doesn't know the peers of a new node yet
+        for (EndpointState state : endpointStates)
+        {
+            // gossip keeps the state of a removed node for days
+            if (DsePeers.hasLeftTheRing(state))
+                continue;
+
+            VersionedValue val = state.getApplicationState(ApplicationState.DC);
+            if (val != null)
+                datacenters.add(val.value);
+            val = state.getApplicationState(ApplicationState.RACK);
+            if (val != null)
+                racks.add(val.value);
+        }
 
         IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
         if (!snitch.validate(datacenters, racks))
@@ -1526,6 +1576,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     @VisibleForTesting
     public void finishJoiningRing(boolean didBootstrap, Collection<Token> tokens)
     {
+        // The other nodes wouldn't learn of the end of the join, and the next start would skip the bootstrap.
+        if (isShutdown())
+            throw new IllegalStateException("Unable to finish joining the ring because the node is shutting down.");
+
         // start participating in the ring.
         setMode(Mode.JOINING, "Finish joining ring", true);
         SystemKeyspace.setBootstrapState(SystemKeyspace.BootstrapState.COMPLETED);
@@ -2528,9 +2582,22 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public void setConcurrency(String threadPoolName, int newCorePoolSize, int newMaximumPoolSize)
     {
         Stage stage = Stage.fromPoolName(threadPoolName);
-        if (newCorePoolSize >= 0)
-            stage.setCorePoolSize(newCorePoolSize);
+        if (newCorePoolSize < 0)
+        {
+            stage.setMaximumPoolSize(newMaximumPoolSize);
+            return;
+        }
+
+        if (newMaximumPoolSize < 1 || newMaximumPoolSize < newCorePoolSize)
+            throw new IllegalArgumentException("Maximum pool size must be positive and not less than the core pool size");
+
+        // The core size can't exceed the maximum in between. A stage with a fixed core size refuses the first call, also
+        // if that doesn't change the size.
+        boolean raiseMaximumFirst = newCorePoolSize > stage.getMaximumPoolSize();
+        stage.setCorePoolSize(raiseMaximumFirst ? stage.getCorePoolSize() : newCorePoolSize);
         stage.setMaximumPoolSize(newMaximumPoolSize);
+        if (raiseMaximumFirst)
+            stage.setCorePoolSize(newCorePoolSize);
     }
 
     public boolean isBootstrapMode()
@@ -3909,9 +3976,16 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (statusValue != null)
             Gossiper.instance.doOnChangeNotifications(endpoint, statusState, statusValue);
 
+        // NET_VERSION next, so the endpoint's messaging version is known when its SCHEMA is handled and the schema
+        // can be pulled from it
+        VersionedValue netVersion = epState.getApplicationState(ApplicationState.NET_VERSION);
+        if (netVersion != null)
+            Gossiper.instance.doOnChangeNotifications(endpoint, ApplicationState.NET_VERSION, netVersion);
+
         for (Map.Entry<ApplicationState, VersionedValue> entry : epState.states())
         {
-            if (entry.getKey() == ApplicationState.STATUS_WITH_PORT || entry.getKey() == ApplicationState.STATUS)
+            if (entry.getKey() == ApplicationState.STATUS_WITH_PORT || entry.getKey() == ApplicationState.STATUS
+                || entry.getKey() == ApplicationState.NET_VERSION)
                 continue;
             Gossiper.instance.doOnChangeNotifications(endpoint, entry.getKey(), entry.getValue());
         }
@@ -6178,7 +6252,15 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         }
     }
 
-    protected synchronized void drain(boolean isFinalShutdown) throws IOException, InterruptedException, ExecutionException
+    protected void drain(boolean isFinalShutdown) throws IOException, InterruptedException, ExecutionException
+    {
+        synchronized (drainLock)
+        {
+            doDrain(isFinalShutdown);
+        }
+    }
+
+    private void doDrain(boolean isFinalShutdown) throws IOException, InterruptedException, ExecutionException
     {
         if (Stage.areMutationExecutorsTerminated())
         {
@@ -6367,10 +6449,13 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      * @return true on success, false if Cassandra is already shutting down, in which case the runnable
      * has NOT been added.
      */
-    public synchronized boolean addPreShutdownHook(Runnable hook)
+    public boolean addPreShutdownHook(Runnable hook)
     {
-        if (!isDraining() && !isDrained())
-            return preShutdownHooks.add(hook);
+        synchronized (drainLock)
+        {
+            if (!isShutdown())
+                return preShutdownHooks.add(hook);
+        }
 
         return false;
     }
@@ -6378,7 +6463,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     /**
      * Remove a preshutdown hook
      */
-    public synchronized boolean removePreShutdownHook(Runnable hook)
+    public boolean removePreShutdownHook(Runnable hook)
     {
         return preShutdownHooks.remove(hook);
     }
@@ -6390,10 +6475,13 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      * @return true on success, false if Cassandra is already shutting down, in which case the runnable has NOT been
      * added.
      */
-    public synchronized boolean addPostShutdownHook(Runnable hook)
+    public boolean addPostShutdownHook(Runnable hook)
     {
-        if (!isDraining() && !isDrained())
-            return postShutdownHooks.add(hook);
+        synchronized (drainLock)
+        {
+            if (!isShutdown())
+                return postShutdownHooks.add(hook);
+        }
 
         return false;
     }
@@ -6401,7 +6489,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     /**
      * Remove a postshutdownhook
      */
-    public synchronized boolean removePostShutdownHook(Runnable hook)
+    public boolean removePostShutdownHook(Runnable hook)
     {
         return postShutdownHooks.remove(hook);
     }

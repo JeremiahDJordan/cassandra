@@ -400,7 +400,7 @@ public class BTreeRow extends AbstractRow
             boolean isShadowed = mayHaveShadowed && activeDeletion.deletes(cell);
             boolean isSkippable = !queriedByUserTester.test(column);
 
-            if (isForDropped || isShadowed || (isSkippable && cell.timestamp() < rowLiveness.timestamp()))
+            if (isForDropped || isShadowed || (isSkippable && DeserializationHelper.dropsOlderNotQueriedCells(nonNullFilter, rowLiveness) && cell.timestamp() < rowLiveness.timestamp()))
                 return null;
 
             // We should apply the same "optimization" as in Cell.deserialize to avoid discrepances
@@ -494,13 +494,24 @@ public class BTreeRow extends AbstractRow
         LivenessInfo newInfo = purger.shouldPurge(primaryKeyLivenessInfo, nowInSec) ? LivenessInfo.EMPTY : primaryKeyLivenessInfo;
         Deletion newDeletion = purger.shouldPurge(deletion.time()) ? Deletion.LIVE : deletion;
 
-        // a row of PURGE_ROWS_WITH_EMPTY_PRIMARY_KEY is dead when its PK liveness info is not present
-        if (rowPurger == RowPurger.PURGE_ROWS_WITH_EMPTY_PRIMARY_KEY && newDeletion.isLive() && newInfo.isEmpty())
-            return null;
-
-        Function<ColumnData, ColumnData> columnDataPurger = (cd) -> cd.purge(purger, nowInSec);
+        // other purges can see a part of a row whose liveness info is in another sstable, so they only drop the live
+        // data of a row whose own liveness info they purged, and keep its remaining deletions
+        boolean purgedLiveness = rowPurger == RowPurger.PURGE_ROWS_WITH_EMPTY_PRIMARY_KEY
+                                 && newDeletion.isLive() && newInfo.isEmpty() && !primaryKeyLivenessInfo.isEmpty();
+        Function<ColumnData, ColumnData> columnDataPurger = purgedLiveness
+                                                            ? (cd) -> deletionsOnly(cd.purge(purger, nowInSec))
+                                                            : (cd) -> cd.purge(purger, nowInSec);
         Row purged = update(newInfo, newDeletion, BTree.transformAndFilter(btree, columnDataPurger));
         return purged != this && purged != null ? rowPurger.purgeChangedRow(this, purged) : purged;
+    }
+
+    private static ColumnData deletionsOnly(ColumnData cd)
+    {
+        if (cd == null || cd.column().isSimple())
+            return cd == null || ((Cell<?>) cd).isTombstone() ? cd : null;
+
+        BTreeComplexColumn complex = (BTreeComplexColumn) cd;
+        return complex.transformAndFilter(complex.complexDeletion(), (cell) -> cell.isTombstone() ? cell : null);
     }
 
     public Row purgeDataOlderThan(long timestamp, boolean enforceStrictLiveness)

@@ -192,6 +192,15 @@ public class Keyspace
     }
 
     /**
+     * Returns the table's store if its keyspace is loaded and the table exists, without loading the keyspace.
+     */
+    public static ColumnFamilyStore getStoreIfLoaded(TableMetadata table)
+    {
+        Keyspace keyspace = Schema.instance.getKeyspaceInstance(table.keyspace);
+        return keyspace == null ? null : keyspace.getIfExists(table.id);
+    }
+
+    /**
      * Removes every SSTable in the directory from the appropriate Tracker's view.
      * @param directory the unreadable directory, possibly with SSTables in it, but not necessarily.
      */
@@ -647,9 +656,17 @@ public class Keyspace
 
                             // This view update can't happen right now. so rather than keep this thread busy
                             // we will re-apply ourselve to the queue and try again later
-                            Stage.MUTATION.execute(() ->
-                                                   applyInternal(mutation, writeOptions, true, future)
-                            );
+                            Stage.MUTATION.execute(() -> {
+                                try
+                                {
+                                    applyInternal(mutation, writeOptions, true, future);
+                                }
+                                catch (Throwable t)
+                                {
+                                    future.tryFailure(t);
+                                    throw t;
+                                }
+                            });
                             return future;
                         }
                         else

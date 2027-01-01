@@ -22,6 +22,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.Duration;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.dht.ByteOrderedPartitioner;
 
 import org.apache.cassandra.serializers.SimpleDateSerializer;
@@ -713,6 +714,38 @@ public class JsonTest extends CQLTester
     }
 
     @Test
+    public void testInsertJsonAndFromJsonWithDecimalScaleAndPrecision() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, d decimal, l list<decimal>, t frozen<tuple<decimal, double, float>>, s smallint)");
+
+        int k = 0;
+        for (String value : new String[]{ "0.00", "1E+3", "1.2345678901234567890123456789", "-0.0", "0.5", "1e400" })
+        {
+            BigDecimal decimal = new BigDecimal(value);
+            Object[] expected = row(decimal, list(decimal), tuple(decimal, Double.parseDouble(value), Float.parseFloat(value)));
+
+            execute("INSERT INTO %s JSON ?", String.format("{\"k\": %d, \"d\": %s, \"l\": \"[%2$s]\", \"t\": [%2$s, %2$s, %2$s]}", k, value));
+            assertRows(execute("SELECT d, l, t FROM %s WHERE k = ?", k), expected);
+            assertRows(execute("SELECT JSON d FROM %s WHERE k = ?", k), row("{\"d\": " + decimal + "}"));
+
+            execute("INSERT INTO %s (k, d, l, t) VALUES (?, from_json(?), from_json(?), from_json(?))",
+                    k + 1, value, '[' + value + ']', String.format("[%1$s, %1$s, %1$s]", value));
+            assertRows(execute("SELECT d, l, t FROM %s WHERE k = ?", k + 1), expected);
+
+            k += 2;
+        }
+
+        // a float value is rounded through double
+        execute("INSERT INTO %s JSON ?", "{\"k\": 100, \"t\": [0, 0, 1.0000000596046447753906251]}");
+        assertRows(execute("SELECT t FROM %s WHERE k = 100"), row(tuple(BigDecimal.ZERO, 0d, 1.0f)));
+
+        execute("INSERT INTO %s JSON ?", "{\"k\": 101, \"t\": [0, 1e10000000000, -1e-10000000000]}");
+        assertRows(execute("SELECT t FROM %s WHERE k = 101"), row(tuple(BigDecimal.ZERO, Double.POSITIVE_INFINITY, -0.0f)));
+
+        assertInvalidMessage("Unable to make short from '1.0'", "INSERT INTO %s JSON ?", "{\"k\": 102, \"s\": 1e0}");
+    }
+
+    @Test
     public void testToJsonFct() throws Throwable
     {
         String typeName = createType("CREATE TYPE %s (a int, b uuid, c set<text>)");
@@ -965,6 +998,27 @@ public class JsonTest extends CQLTester
 
         execute("INSERT INTO %s (k, durationval) VALUES (?, P1Y1M2DT10H5M)", 0);
         assertRows(execute("SELECT k, to_json(durationval) FROM %s WHERE k = ?", 0), row(0, "\"1y1mo2d10h5m\""));
+    }
+
+    @Test
+    public void testToJsonWithNullCollectionElements() throws Throwable
+    {
+        String typeName = createType("CREATE TYPE %s (a int, b int)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i int, i2 int, l frozen<list<int>>, l2 frozen<list<int>>, " +
+                    "u frozen<" + typeName + ">, u2 frozen<" + typeName + ">)");
+        execute("INSERT INTO %s (k, i, l, u) VALUES (0, 1, [1], {a: 1, b: 2})");
+
+        assertRows(execute("SELECT to_json([i, i2]) FROM %s"), row("[1, null]"));
+        assertRows(execute("SELECT to_json([i2, i]) FROM %s"), row("[null, 1]"));
+        assertRows(execute("SELECT to_json([i, null]) FROM %s"), row("[1, null]"));
+        assertRows(execute("SELECT to_json([l, l2]) FROM %s"), row("[[1], null]"));
+        assertRows(execute("SELECT to_json([u, u2]) FROM %s"), row("[{\"a\": 1, \"b\": 2}, null]"));
+        assertRows(execute("SELECT to_json([u, null]) FROM %s"), row("[{\"a\": 1, \"b\": 2}, null]"));
+        assertRows(execute("SELECT to_json([[i, i2]]) FROM %s"), row("[[1, null]]"));
+        assertRows(execute("SELECT to_json((map<int, int>){1: i, 2: i2}) FROM %s"), row("{\"1\": 1, \"2\": null}"));
+        assertRows(execute("SELECT to_json((map<int, int>){i2: i}) FROM %s"), row("{\"null\": 1}"));
+        assertRows(execute("SELECT to_json({{i}, {i, i2}}) FROM %s"), row("[[null, 1], [1]]"));
+        assertRows(execute("SELECT JSON [i, i2] FROM %s"), row("{\"[i, i2]\": [1, null]}"));
     }
 
     @Test
@@ -1309,6 +1363,60 @@ public class JsonTest extends CQLTester
 
         execute("INSERT INTO %s JSON ?", "{\"k\": 0, \"a\": {\"a\": 0, \"b\": [1, 2, 3], \"c\": null}, \"b\": null}");
         assertRows(execute("SELECT k, a.a, a.b, a.c, b FROM %s"), row(0, 0, set(1, 2, 3), null, null));
+    }
+
+    @Test
+    public void testTupleWithFewerComponentsThanItsType() throws Throwable
+    {
+        String typeName = createType("CREATE TYPE %s (a int, t frozen<tuple<int, int, int>>)");
+        createTable("CREATE TABLE %s (" +
+                    "k int PRIMARY KEY, " +
+                    "t tuple<int, int, int>, " +
+                    "l list<frozen<tuple<int, int, int>>>, " +
+                    "s set<frozen<tuple<int, int, int>>>, " +
+                    "m map<frozen<tuple<int, int, int>>, frozen<tuple<int, int, int>>>, " +
+                    "u frozen<" + typeName + ">)");
+
+        // a tuple value can have fewer components than its type, the missing ones are null
+        execute("INSERT INTO %s (k, t, l, s, m, u) VALUES (0, (1, 2), [(1, 2)], {(1, 2)}, {(1, 2): (3, 4)}, {a: 1, t: (1, 2)})");
+        execute("INSERT INTO %s (k, t) VALUES (1, ?)", TupleType.buildValue(ByteBufferUtil.bytes(1), ByteBufferUtil.bytes(2)));
+
+        String json = "{\"k\": 0, " +
+                      "\"l\": [[1, 2, null]], " +
+                      "\"m\": {\"[1, 2, null]\": [3, 4, null]}, " +
+                      "\"s\": [[1, 2, null]], " +
+                      "\"t\": [1, 2, null], " +
+                      "\"u\": {\"a\": 1, \"t\": [1, 2, null]}}";
+        assertRows(execute("SELECT JSON * FROM %s WHERE k = 0"), row(json));
+        assertRows(execute("SELECT JSON k, t FROM %s WHERE k = 1"), row("{\"k\": 1, \"t\": [1, 2, null]}"));
+        assertRows(execute("SELECT to_json(t), to_json(l), to_json(s), to_json(m), to_json(u), to_json(u.t) FROM %s WHERE k = 0"),
+                   row("[1, 2, null]",
+                       "[[1, 2, null]]",
+                       "[[1, 2, null]]",
+                       "{\"[1, 2, null]\": [3, 4, null]}",
+                       "{\"a\": 1, \"t\": [1, 2, null]}",
+                       "[1, 2, null]"));
+        assertRows(execute("SELECT to_json(t) FROM %s WHERE k = 1"), row("[1, 2, null]"));
+
+        // the JSON is read back as the same values
+        execute("INSERT INTO %s JSON ?", json.replace("\"k\": 0", "\"k\": 2"));
+        assertRows(execute("SELECT JSON * FROM %s WHERE k = 2"), row(json.replace("\"k\": 0", "\"k\": 2")));
+        assertRows(execute("SELECT k FROM %s WHERE t = (1, 2) ALLOW FILTERING"), row(0), row(1), row(2));
+    }
+
+    @Test
+    public void testTupleKeyWithFewerComponentsThanItsType() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k frozen<tuple<int, int, int>>, c frozen<tuple<int, int, int>>, " +
+                    "n tuple<int, frozen<tuple<int, int, int>>>, PRIMARY KEY (k, c))");
+        execute("INSERT INTO %s (k, c, n) VALUES ((1, 2), (3, 4), (1, (2, 3)))");
+        // a tuple value without any component, all of them are null
+        execute("INSERT INTO %s (k, c, n) VALUES ((5, 6, 7), (5, 6, 7), ?)", ByteBufferUtil.EMPTY_BYTE_BUFFER);
+
+        assertRows(execute("SELECT JSON * FROM %s WHERE k = (1, 2)"),
+                   row("{\"k\": [1, 2, null], \"c\": [3, 4, null], \"n\": [1, [2, 3, null]]}"));
+        assertRows(execute("SELECT to_json(k), to_json(c), to_json(n) FROM %s WHERE k = (5, 6, 7)"),
+                   row("[5, 6, 7]", "[5, 6, 7]", "[null, null]"));
     }
 
     // done for CASSANDRA-11146

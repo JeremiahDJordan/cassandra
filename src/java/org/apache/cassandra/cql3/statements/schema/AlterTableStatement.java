@@ -350,7 +350,7 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                 for (AbstractType<?> fieldType : ((UserType) type).fieldTypes())
                 {
                     if (fieldType.isMultiCell())
-                        throw ire("Non-frozen UDTs with nested non-frozen collections are not supported for column " + column.name);
+                        throw ire("Non-frozen UDTs with nested non-frozen collections are not supported for column %s", column.name);
                 }
             }
 
@@ -599,6 +599,15 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                               newName,
                               table,
                               view.name());
+            }
+
+            // sstables can still have data of the dropped column, which is read using the name of the column
+            if (null != table.getDroppedColumn(newName.bytes))
+            {
+                throw ire("Cannot rename column %s to %s in table '%s'; a dropped column with that name exists",
+                          oldName,
+                          newName,
+                          table);
             }
 
             // TODO: some day try and find a way to not rely on Keyspace/IndexManager/Index to find dependent indexes

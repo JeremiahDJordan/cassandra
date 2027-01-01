@@ -333,18 +333,7 @@ public class ViewUpdateGenerator
                                                           ? baseRow.primaryKeyLivenessInfo()
                                                           : computeLivenessInfoForEntry(baseRow));
         currentViewEntryBuilder.addRowDeletion(baseRow.deletion());
-
-        for (ColumnData data : baseRow)
-        {
-            ColumnMetadata viewColumn = viewColumn(data.column());
-            // If that base table column is not denormalized in the view, we had nothing to do.
-            // Alose, if it's part of the view PK it's already been taken into account in the clustering.
-            if (viewColumn == null || viewColumn.isPrimaryKeyColumn())
-                continue;
-
-            addColumnData(viewColumn, data);
-        }
-
+        addAllCells(baseRow);
         submitUpdate();
     }
 
@@ -382,8 +371,54 @@ public class ViewUpdateGenerator
         currentViewEntryBuilder.addPrimaryKeyLivenessInfo(liveness);
         currentViewEntryBuilder.addRowDeletion(mergedBaseRow.deletion());
 
-        addDifferentCells(existingBaseRow, mergedBaseRow);
+        // With strict liveness, or cells required for it, a compaction that purges the expired liveness of the entry
+        // drops the cells it sees with it. A liveness that replaces an expiring one therefore carries all the cells, so
+        // none of them depends on an older liveness that another sstable supersedes.
+        if (replacesExpiringLiveness(existingBaseRow, mergedBaseRow, liveness))
+            addAllCells(mergedBaseRow);
+        else
+            addDifferentCells(existingBaseRow, mergedBaseRow);
         submitUpdate();
+    }
+
+    private boolean replacesExpiringLiveness(Row existingBaseRow, Row mergedBaseRow, LivenessInfo liveness)
+    {
+        if (dseFormat)
+            return outsideDseModes && replacesExpiringRequiredCell(existingBaseRow, mergedBaseRow);
+        if (!view.enforceStrictLiveness())
+            return false;
+        LivenessInfo existingLiveness = computeLivenessInfoForEntry(existingBaseRow);
+        return existingLiveness.isExpiring() && !liveness.equals(existingLiveness);
+    }
+
+    // the liveness of a row of a view in DSE's format is that of its required cells
+    private boolean replacesExpiringRequiredCell(Row existingBaseRow, Row mergedBaseRow)
+    {
+        for (Cell<?> existing : existingBaseRow.cells())
+        {
+            if (!existing.isExpiring())
+                continue;
+            ColumnMetadata viewColumn = viewColumn(existing.column());
+            if (viewColumn != null
+                && viewColumn.isRequiredForLiveness()
+                && !existing.equals(mergedBaseRow.getCell(existing.column())))
+                return true;
+        }
+        return false;
+    }
+
+    private void addAllCells(Row baseRow)
+    {
+        for (ColumnData data : baseRow)
+        {
+            ColumnMetadata viewColumn = viewColumn(data.column());
+            // If that base table column is not denormalized in the view, we had nothing to do.
+            // Alose, if it's part of the view PK it's already been taken into account in the clustering.
+            if (viewColumn == null || viewColumn.isPrimaryKeyColumn())
+                continue;
+
+            addColumnData(viewColumn, data);
+        }
     }
 
     private void addDifferentCells(Row existingBaseRow, Row mergedBaseRow)

@@ -782,7 +782,7 @@ public class Dse51HintsWriterTest extends CQLTester
         }
 
         @Override
-        public DeletionTime readDeletionTime(DataInputPlus in) throws IOException
+        public DeletionTime readDeletionTime(DataInputPlus in, int version) throws IOException
         {
             long markedForDeleteAt = readTimestamp(in);
             int localDeletionTime = (int) in.readUnsignedVInt() + (int) stats().minLocalDeletionTime;

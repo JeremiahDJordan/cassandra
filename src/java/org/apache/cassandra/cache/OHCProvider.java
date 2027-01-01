@@ -125,6 +125,14 @@ public class OHCProvider implements CacheProvider<RowCacheKey, IRowCacheEntry>
         public void clear()
         {
             ohCache.clear();
+            // A replace that had found its entry before the clear can still add the value: wait for it, and clear again
+            for (int i = 0; i < locks.size(); i++)
+            {
+                Lock lock = locks.getAt(i);
+                lock.lock();
+                lock.unlock();
+            }
+            ohCache.clear();
         }
 
         public Iterator<RowCacheKey> hotKeyIterator(int n)

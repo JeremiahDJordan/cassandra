@@ -37,7 +37,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
@@ -726,7 +728,9 @@ public class StorageProxy implements StorageProxyMBean
             metrics.casWriteMetrics.serviceTimeMetrics.addNano(latency);
             metrics.writeMetricsForLevel(consistencyForPaxos).executionTimeMetrics.addNano(latency);
             metrics.writeMetricsForLevel(consistencyForPaxos).serviceTimeMetrics.addNano(latency);
-            Keyspace.openAndGetStore(metadata).metric.coordinatorCasWriteLatency.update(latency, NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(metadata);
+            if (cfs != null)
+                cfs.metric.coordinatorCasWriteLatency.update(latency, NANOSECONDS);
             CostCalculator.populateCostSensors(sensors);
         }
     }
@@ -740,11 +744,9 @@ public class StorageProxy implements StorageProxyMBean
             return;
 
         casMetrics.contention.update(contentions);
-        Keyspace.open(table.keyspace)
-                .getColumnFamilyStore(table.name)
-                .metric
-                .topCasPartitionContention
-                .addSample(key.getKey(), contentions);
+        ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(table);
+        if (cfs != null)
+            cfs.metric.topCasPartitionContention.addSample(key.getKey(), contentions);
     }
 
     /**
@@ -820,7 +822,10 @@ public class StorageProxy implements StorageProxyMBean
 
                 Commit proposal = Commit.newProposal(ballot, proposalPair.left);
                 Tracing.trace("CAS precondition is met; proposing client-requested updates for {}", ballot);
-                if (proposePaxos(proposal, replicaPlan, true, requestTime, casMetrics))
+                // An empty update has no effect, so if only some of the replicas accepted it, we can just try again. It is
+                // proposed after a read, which can take longer than the timeout of a write, so its time starts here.
+                boolean isEmpty = proposal.update.isEmpty();
+                if (proposePaxos(proposal, replicaPlan, !isEmpty, isEmpty ? Dispatcher.RequestTime.forImmediateExecution() : requestTime, casMetrics))
                 {
                     // We skip committing accepted updates when they are empty. This is an optimization which works
                     // because we also skip replaying those same empty update in beginAndRepairPaxos (see the longer
@@ -1195,7 +1200,7 @@ public class StorageProxy implements StorageProxyMBean
         if (shouldBlock)
         {
             AbstractReplicationStrategy rs = replicaPlan.replicationStrategy();
-            responseHandler = rs.getWriteResponseHandler(replicaPlan, null, WriteType.SIMPLE, proposal::makeMutation, requestTime);
+            responseHandler = rs.getWriteResponseHandler(replicaPlan, null, WriteType.SIMPLE, proposal, requestTime);
         }
 
         Message<Commit> message = Message.outWithFlag(PAXOS_COMMIT_REQ, proposal, MessageFlag.CALL_BACK_ON_FAILURE);
@@ -1226,7 +1231,7 @@ public class StorageProxy implements StorageProxyMBean
                 }
                 if (allowHints && shouldHint(replica))
                 {
-                    submitHint(proposal.makeMutation(), replica, null);
+                    submitHint(proposal, replica);
                 }
             }
         }
@@ -1720,10 +1725,14 @@ public class StorageProxy implements StorageProxyMBean
             Set<ColumnFamilyStore> uniqueColumnFamilyStores = new HashSet<>();
             for (IMutation mutation : mutations)
             {
+                // the keyspace or table may have been dropped during the write
+                Keyspace keyspace = Schema.instance.getKeyspaceInstance(mutation.getKeyspaceName());
+                if (keyspace == null)
+                    continue;
                 for (TableId tableId : mutation.getTableIds())
                 {
-                    ColumnFamilyStore store = Keyspace.open(mutation.getKeyspaceName()).getColumnFamilyStore(tableId);
-                    if (uniqueColumnFamilyStores.add(store))
+                    ColumnFamilyStore store = keyspace.getIfExists(tableId);
+                    if (store != null && uniqueColumnFamilyStores.add(store))
                         store.metric.coordinatorWriteLatency.update(latency, NANOSECONDS);
                 }
             }
@@ -2482,9 +2491,18 @@ public class StorageProxy implements StorageProxyMBean
                                                    QueryInfoTracker.ReadTracker readTracker)
     throws InvalidRequestException, UnavailableException, ReadFailureException, ReadTimeoutException
     {
-        return Paxos.useV2()
-                ? Paxos.read(group, consistencyLevel, requestTime)
-                : legacyReadWithPaxos(group, consistencyLevel, clientState, requestTime, readTracker);
+        if (!Paxos.useV2())
+            return legacyReadWithPaxos(group, consistencyLevel, clientState, requestTime, readTracker);
+
+        try
+        {
+            return Paxos.read(group, consistencyLevel, requestTime);
+        }
+        catch (RequestExecutionException e)
+        {
+            readTracker.onError(e);
+            throw e;
+        }
     }
 
     private static PartitionIterator legacyReadWithPaxos(SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel, ClientState clientState, Dispatcher.RequestTime requestTime, QueryInfoTracker.ReadTracker readTracker)
@@ -2530,6 +2548,31 @@ public class StorageProxy implements StorageProxyMBean
                         metrics.casReadMetrics,
                         updateProposer,
                         true); // skip guardrail for ANY which is blocked by CNDB
+
+                result = fetchRows(group.queries, consistencyForReplayCommitsOrFetch, requestTime, readTracker, Paxos.isLinearizable());
+
+                // If the replicas disagree, we have to ask them for the full data, and maybe for more of it while the
+                // result is consumed (for short read protection or replica filtering protection). Another update could be
+                // committed in between. So we do that inside a round, which starts again if another update gets in between.
+                if (result == null)
+                {
+                    AtomicReference<PartitionIterator> read = new AtomicReference<>();
+                    doPaxos(metadata,
+                            key,
+                            consistencyLevel,
+                            consistencyForReplayCommitsOrFetch,
+                            ConsistencyLevel.ANY,
+                            clientState,
+                            Dispatcher.RequestTime.forImmediateExecution(),
+                            metrics.casReadMetrics,
+                            ballot -> {
+                                PartitionIterator rows = fetchRows(group.queries, consistencyForReplayCommitsOrFetch, requestTime, readTracker);
+                                read.set(PartitionIterators.readFully(rows, command.nowInSec()));
+                                return Pair.create(PartitionUpdate.emptyUpdate(metadata, key), null);
+                            },
+                            true); // skip guardrail for ANY which is blocked by CNDB
+                    result = read.get();
+                }
             }
             catch (WriteTimeoutException e)
             {
@@ -2539,8 +2582,6 @@ public class StorageProxy implements StorageProxyMBean
             {
                 throw new ReadFailureException(consistencyLevel, e.received, e.blockFor, false, e.failureReasonByEndpoint);
             }
-
-            result = fetchRows(group.queries, consistencyForReplayCommitsOrFetch, requestTime, readTracker);
         }
         catch (CasWriteUnknownResultException e)
         {
@@ -2632,9 +2673,12 @@ public class StorageProxy implements StorageProxyMBean
             metrics.casReadMetrics.serviceTimeMetrics.addNano(serviceLatency);
             metrics.readMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
             metrics.readMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(serviceLatency);
-            ColumnFamilyStore cfs = Keyspace.open(metadata.keyspace).getColumnFamilyStore(metadata.name);
-            cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
-            cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(metadata);
+            if (cfs != null)
+            {
+                cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+                cfs.metric.coordinatorCasReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            }
         }
         return result;
     }
@@ -2707,7 +2751,12 @@ public class StorageProxy implements StorageProxyMBean
             metrics.readMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(serviceLatency);
             // TODO avoid giving every command the same latency number.  Can fix this in CASSADRA-5329
             for (ReadCommand command : group.queries)
-                Keyspace.openAndGetStore(command.metadata()).metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            {
+                // the table may have been dropped during the read
+                ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(command.metadata());
+                if (cfs != null)
+                    cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
+            }
         }
     }
 
@@ -2762,6 +2811,19 @@ public class StorageProxy implements StorageProxyMBean
                                                QueryInfoTracker.ReadTracker readTracker)
     throws UnavailableException, ReadFailureException, ReadTimeoutException
     {
+        return fetchRows(commands, consistencyLevel, requestTime, readTracker, false);
+    }
+
+    /**
+     * @return the result, or null if {@code onlyIfDigestsMatch} is set and the digests of the replicas don't match
+     */
+    private static PartitionIterator fetchRows(List<SinglePartitionReadCommand> commands,
+                                               ConsistencyLevel consistencyLevel,
+                                               Dispatcher.RequestTime requestTime,
+                                               QueryInfoTracker.ReadTracker readTracker,
+                                               boolean onlyIfDigestsMatch)
+    throws UnavailableException, ReadFailureException, ReadTimeoutException
+    {
         int cmdCount = commands.size();
 
         AbstractReadExecutor[] reads = new AbstractReadExecutor[cmdCount];
@@ -2799,7 +2861,9 @@ public class StorageProxy implements StorageProxyMBean
         boolean logBlockingRepairAttempts = instance.isLoggingReadRepairs();
         for (int i=0; i<cmdCount; i++)
         {
-            reads[i].awaitResponses(logBlockingRepairAttempts);
+            reads[i].awaitResponses(logBlockingRepairAttempts, !onlyIfDigestsMatch);
+            if (!reads[i].isDone() && onlyIfDigestsMatch)
+                return null;
         }
 
         // read repair - if it looks like we may not receive enough full data responses to meet CL, send
@@ -2834,6 +2898,7 @@ public class StorageProxy implements StorageProxyMBean
         private final ReadCommand command;
         private final ReadCallback handler;
         private final boolean trackRepairedStatus;
+        private final long createdAtNanos;
 
         public LocalReadRunnable(ReadCommand command, ReadCallback handler, Dispatcher.RequestTime requestTime)
         {
@@ -2842,10 +2907,11 @@ public class StorageProxy implements StorageProxyMBean
 
         public LocalReadRunnable(ReadCommand command, ReadCallback handler, Dispatcher.RequestTime requestTime, boolean trackRepairedStatus)
         {
-            super(Verb.READ_REQ, requestTime);
+            super(command.verb(), requestTime);
             this.command = command;
             this.handler = handler;
             this.trackRepairedStatus = trackRepairedStatus;
+            this.createdAtNanos = MonotonicClock.Global.preciseTime.now();
         }
 
         protected void runMayThrow()
@@ -2899,8 +2965,8 @@ public class StorageProxy implements StorageProxyMBean
                 }
 
                 if (!readRejected)
-                    // We track latency based on request processing time
-                    MessagingService.instance().latencySubscribers.add(FBUtilities.getBroadcastAddressAndPort(), MonotonicClock.Global.preciseTime.now() - requestTime.startedAtNanos(), NANOSECONDS);
+                    // like a remote replica, timed from when its read was issued
+                    MessagingService.instance().latencySubscribers.add(FBUtilities.getBroadcastAddressAndPort(), MonotonicClock.Global.preciseTime.now() - createdAtNanos, NANOSECONDS);
             }
             catch (Throwable t)
             {
@@ -3503,9 +3569,37 @@ public class StorageProxy implements StorageProxyMBean
         submitHint(mutation, EndpointsForToken.of(target.range().right, target), responseHandler);
     }
 
+    /**
+     * Hints a Paxos commit as created in its ballot's millisecond, so that hint replay drops it if the table was
+     * truncated in or after that millisecond, as it drops every hint created in the millisecond of a truncation.
+     */
+    public static void submitHint(Commit commit, Replica target)
+    {
+        submitHint(commit.makeMutation(), EndpointsForToken.of(target.range().right, target), null, () -> commit.ballot.unix(MILLISECONDS));
+    }
+
     private static void submitHint(Mutation mutation,
                                    EndpointsForToken targets,
                                    AbstractWriteResponseHandler<IMutation> responseHandler)
+    {
+        submitHint(mutation, targets, responseHandler, () -> hintCreationTime(mutation, responseHandler));
+    }
+
+    private static long hintCreationTime(Mutation mutation, AbstractWriteResponseHandler<IMutation> responseHandler)
+    {
+        long creationTime = currentTimeMillis();
+        if (DatabaseDescriptor.isUseCreationTimeForHintTtl())
+        {
+            long mutationCreationTimeNanos = responseHandler != null ? responseHandler.getRequestTime().startedAtNanos() : mutation.getApproxCreatedAtNanos();
+            creationTime -= TimeUnit.MILLISECONDS.convert(Math.max(0, approxTime.now() - mutationCreationTimeNanos), NANOSECONDS);
+        }
+        return creationTime;
+    }
+
+    private static void submitHint(Mutation mutation,
+                                   EndpointsForToken targets,
+                                   AbstractWriteResponseHandler<IMutation> responseHandler,
+                                   LongSupplier creationTimeSupplier)
     {
         Replicas.assertFull(targets); // hints should not be written for transient replicas
         HintRunnable runnable = new HintRunnable(targets)
@@ -3526,12 +3620,7 @@ public class StorageProxy implements StorageProxyMBean
                         logger.debug("Discarding hint for endpoint not part of ring: {}", target);
                 }
 
-                long creationTime = currentTimeMillis();
-                if (DatabaseDescriptor.isUseCreationTimeForHintTtl())
-                {
-                    long mutationCreationTimeNanos = responseHandler != null ? responseHandler.getRequestTime().startedAtNanos() : mutation.getApproxCreatedAtNanos();
-                    creationTime -= TimeUnit.MILLISECONDS.convert(Math.max(0, approxTime.now() - mutationCreationTimeNanos), NANOSECONDS);
-                }
+                long creationTime = creationTimeSupplier.getAsLong();
                 logger.trace("Adding hints for {} with creation time {} ms", validTargets, creationTime);
                 // refused in the DSE modes only: not counted, and a write at ANY times out; with no target in the
                 // ring nothing is stored, and a write at ANY is acknowledged

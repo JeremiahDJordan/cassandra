@@ -18,6 +18,9 @@
 
 package org.apache.cassandra.db;
 
+import java.util.concurrent.Callable;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import com.datastax.driver.core.PreparedStatement;
@@ -28,11 +31,17 @@ import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.index.StubIndex;
+import org.apache.cassandra.index.transactions.IndexTransaction;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.service.CacheService;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 
@@ -225,6 +234,46 @@ public class RowCacheCQLTest extends CQLTester
     }
 
     @Test
+    @BMRule(name = "Run onRule after a read found that the table has a row cache",
+            targetClass = "org.apache.cassandra.db.SinglePartitionReadCommand",
+            targetMethod = "getThroughCache",
+            targetLocation = "AT ENTRY",
+            action = "org.apache.cassandra.db.RowCacheCQLTest.runOnRule()")
+    public void testDisablingCachingWhenReadStarts() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'ALL' }");
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+
+        onRule = () -> alterTable("ALTER TABLE %s WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'NONE' }");
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1));
+        assertNull(onRule);
+    }
+
+    @Test
+    @BMRule(name = "Run onRule after a read found that the table has a row cache",
+            targetClass = "org.apache.cassandra.db.SinglePartitionReadCommand",
+            targetMethod = "getThroughCache",
+            targetLocation = "AT ENTRY",
+            action = "org.apache.cassandra.db.RowCacheCQLTest.runOnRule()")
+    public void testSettingCapacityToZeroWhenReadStarts() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'ALL' }");
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+
+        onRule = () -> CacheService.instance.setRowCacheCapacityInMB(0);
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1));
+        assertNull(onRule);
+
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 2)");
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 2));
+    }
+
+    @Test
     public void testWriteWhileCapacityIsZero() throws Throwable
     {
         CacheService.instance.setRowCacheCapacityInMB(1);
@@ -237,5 +286,145 @@ public class RowCacheCQLTest extends CQLTester
         executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 2)");
         CacheService.instance.setRowCacheCapacityInMB(1);
         assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 2));
+    }
+
+    @Test
+    @BMRule(name = "Run onRule before a read replaces its sentinel with the partition",
+            targetClass = "org.apache.cassandra.cache.OHCProvider$OHCacheAdapter",
+            targetMethod = "replace",
+            targetLocation = "AT INVOKE OHCache.addOrReplace",
+            action = "org.apache.cassandra.db.RowCacheCQLTest.runOnRule()")
+    public void testRaisingCapacityWhileReadStoresPartition() throws Throwable
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                    "WITH caching = { 'keys': 'ALL', 'rows_per_partition': 'ALL' }");
+        executeNet("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 1)");
+
+        FutureTask<?> raiseCapacity = new FutureTask<>(() -> CacheService.instance.setRowCacheCapacityInMB(1), null);
+        Thread thread = new Thread(raiseCapacity);
+        String insert = formatQuery("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 2)");
+        onRule = () -> {
+            CacheService.instance.setRowCacheCapacityInMB(0);
+            QueryProcessor.executeInternal(insert);
+            thread.start();
+            Util.spinAssertEquals(true, () -> raiseCapacity.isDone() || thread.getState() == Thread.State.WAITING, 60);
+        };
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 1));
+        assertNull(onRule);
+        raiseCapacity.get(1, TimeUnit.MINUTES);
+
+        assertRowsNet(executeNet("SELECT ck, v FROM %s WHERE pk = 1"), row(1, 2));
+    }
+
+    /**
+     * A write whose index fails removes the partition from the cache, as the memtable can have applied it.
+     */
+    @Test
+    public void testIndexFailureDuringWrite()
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        for (String memtable : new String[]{ "skiplist", "trie" })
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) " +
+                        "WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' } AND memtable = '" + memtable + '\'');
+            createIndex("CREATE CUSTOM INDEX ON %s (v) USING '" + FailingIndex.class.getName() + '\'');
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 0)");
+            assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(0));
+
+            FailingIndex.shouldFail = true;
+            try
+            {
+                assertThatThrownBy(() -> execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, 1)")).hasMessageContaining("Index failure");
+            }
+            finally
+            {
+                FailingIndex.shouldFail = false;
+            }
+
+            // whether the memtable has applied the write or not
+            Object[][] cached = getRows(execute("SELECT ck FROM %s WHERE pk = 0"));
+            CacheService.instance.invalidateRowCache();
+            assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), cached);
+        }
+    }
+
+    /**
+     * A truncate that fails because of an index clears the cache.
+     */
+    @Test
+    public void testIndexFailureOnTruncate()
+    {
+        CacheService.instance.setRowCacheCapacityInMB(1);
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH caching = { 'keys': 'NONE', 'rows_per_partition': 'ALL' }");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING '" + FailingIndex.class.getName() + '\'');
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, 0)");
+        flush();
+        assertRows(execute("SELECT ck FROM %s WHERE pk = 0"), row(0));
+
+        FailingIndex.shouldFail = true;
+        try
+        {
+            assertThatThrownBy(() -> getCurrentColumnFamilyStore().truncateBlocking()).hasStackTraceContaining("Index failure");
+        }
+        finally
+        {
+            FailingIndex.shouldFail = false;
+        }
+
+        assertEmpty(execute("SELECT ck FROM %s WHERE pk = 0"));
+    }
+
+    public static class FailingIndex extends StubIndex
+    {
+        public static volatile boolean shouldFail;
+
+        public FailingIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
+        {
+            super(baseCfs, metadata);
+        }
+
+        @Override
+        public Indexer indexerFor(DecoratedKey key,
+                                  RegularAndStaticColumns columns,
+                                  long nowInSec,
+                                  WriteContext ctx,
+                                  IndexTransaction.Type transactionType,
+                                  Memtable memtable)
+        {
+            return new Indexer()
+            {
+                @Override
+                public void finish()
+                {
+                    if (shouldFail)
+                        throw new RuntimeException("Index failure");
+                }
+            };
+        }
+
+        @Override
+        public boolean shouldBuildBlocking()
+        {
+            return true;
+        }
+
+        @Override
+        public IndexBuildingSupport getBuildTaskSupport()
+        {
+            if (shouldFail)
+                throw new RuntimeException("Index failure");
+            return super.getBuildTaskSupport();
+        }
+
+        @Override
+        public Callable<?> getTruncateTask(long truncatedAt)
+        {
+            return () -> {
+                if (shouldFail)
+                    throw new RuntimeException("Index failure");
+                return null;
+            };
+        }
     }
 }

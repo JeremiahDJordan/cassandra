@@ -247,8 +247,9 @@ public interface Row extends Unfiltered, Iterable<ColumnData>, IMeasurableMemory
      * @param purger the {@code DeletionPurger} to use to decide what can be purged.
      * @param nowInSec the current time to decide what is deleted and what isn't (in the case of expired cells).
      * @param rowPurger the rule of the table for live rows, {@link TableMetadata#rowPurger()}: with
-     *                  {@link RowPurger#PURGE_ROWS_WITH_EMPTY_PRIMARY_KEY}, rows with empty PK liveness info and no
-     *                  row deletion are purged
+     *                  {@link RowPurger#PURGE_ROWS_WITH_EMPTY_PRIMARY_KEY}, {@link DeletionPurger#PURGE_ALL} purges rows
+     *                  with empty PK liveness info, and other purgers purge the live data of rows whose PK liveness
+     *                  info they purged when no row deletion remains
      *
      * @return this row but without any deletion info purged by {@code purger}, or this row as it is if
      *         {@code rowPurger} keeps it whole. If the purged row is empty, or {@code rowPurger} drops it, returns
@@ -812,8 +813,10 @@ public interface Row extends Unfiltered, Iterable<ColumnData>, IMeasurableMemory
 
             private DeletionTime activeDeletion;
 
-            private final BTreeComplexColumn.Builder complexBuilder;
-            private final List<Iterator<Cell<?>>> complexCells;
+            // Created on first use if none of the columns the merger was created for is complex: the rows can still
+            // hold cells of a dropped complex column that are newer than the drop, which are merged like any other.
+            private BTreeComplexColumn.Builder complexBuilder;
+            private List<Iterator<Cell<?>>> complexCells;
             private final CellReducer cellReducer;
 
             public ColumnDataReducer(int size, boolean hasComplex)
@@ -865,6 +868,11 @@ public interface Row extends Unfiltered, Iterable<ColumnData>, IMeasurableMemory
                 }
                 else
                 {
+                    if (complexBuilder == null)
+                    {
+                        complexBuilder = BTreeComplexColumn.builder();
+                        complexCells = new ArrayList<>(versions.size());
+                    }
                     complexBuilder.newColumn(column);
                     complexCells.clear();
                     DeletionTime complexDeletion = DeletionTime.LIVE;
@@ -877,7 +885,8 @@ public interface Row extends Unfiltered, Iterable<ColumnData>, IMeasurableMemory
                         complexCells.add(cd.iterator());
                     }
 
-                    if (complexDeletion.supersedes(activeDeletion))
+                    // kept unless the active deletion supersedes it, as BTreeRow.Reconciler and the row filters keep it
+                    if (!complexDeletion.isLive() && !activeDeletion.supersedes(complexDeletion))
                     {
                         cellReducer.setActiveDeletion(complexDeletion);
                         complexBuilder.addComplexDeletion(complexDeletion);

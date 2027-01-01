@@ -21,23 +21,33 @@ package org.apache.cassandra.db.compaction;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
+import com.google.common.base.Strings;
+import com.google.common.collect.Iterables;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.DataRateSpec;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.IScrubber;
+import org.apache.cassandra.io.sstable.IVerifier;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
@@ -45,7 +55,9 @@ import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMRules;
 import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -141,6 +153,116 @@ public class CompactionsBytemanTest extends CQLTester
         createPossiblyExpiredSSTable(cfs, false);
         cfs.forceMajorCompaction(false);
         dropTable("DROP TABLE %s");
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrub output can't be started",
+    targetClass = "CompactionAwareWriter",
+    targetMethod = "switchCompactionWriter",
+    action = "throw new RuntimeException(\"Not enough space\");") } )
+    public void testScrubFailsWhenOutputCannotBeStarted() throws Throwable
+    {
+        testScrubFailsWhenOutputFails("Not enough space");
+    }
+
+    @Test
+    @BMRules(rules = { @BMRule(name = "Scrub output can't be written",
+    targetClass = "SortedTableWriter",
+    targetMethod = "addRow",
+    condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\")",
+    action = "throw new java.io.IOException(\"No space left on device\");") } )
+    public void testScrubFailsWhenOutputWriteFails() throws Throwable
+    {
+        testScrubFailsWhenOutputFails("No space left on device");
+    }
+
+    private void testScrubFailsWhenOutputFails(String message) throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.disableAutoCompaction();
+        for (int k = 0; k < 10; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, k);
+        flush();
+        SSTableReader sstable = Iterables.getOnlyElement(cfs.getLiveSSTables());
+
+        assertThatThrownBy(() -> cfs.scrub(true, IScrubber.options().build(), 1)).hasStackTraceContaining(message);
+        assertEquals(Collections.singleton(sstable), cfs.getLiveSSTables());
+        assertEquals(10, execute("SELECT * FROM %s").size());
+    }
+
+    @Test
+    @BMRule(name = "Pause the scrub while its data file reader has no buffer",
+            targetClass = "RandomAccessReader",
+            targetMethod = "reBufferAt",
+            targetLocation = "AFTER INVOKE release",
+            condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\") && " +
+                        "$0.getFile().path().contains(\"cql_test_keyspace\") && " +
+                        "$0.bufferHolder instanceof org.apache.cassandra.io.util.LimitingRebufferer && !flagged(\"scrubPaused\")",
+            action = "flag(\"scrubPaused\");\n" +
+                     "org.apache.cassandra.db.compaction.CompactionsBytemanTest.STARTED.release();\n" +
+                     "org.apache.cassandra.db.compaction.CompactionsBytemanTest.PROCEED.acquireUninterruptibly();")
+    public void testScrubProgressWhileReadingDataFile() throws Throwable
+    {
+        testProgressWhileReadingDataFile(OperationType.SCRUB, () -> getCurrentColumnFamilyStore().scrub(true, IScrubber.options().build(), 1));
+    }
+
+    @Test
+    @BMRule(name = "Pause the verify while its data file reader has no buffer",
+            targetClass = "RandomAccessReader",
+            targetMethod = "reBufferAt",
+            targetLocation = "AFTER INVOKE release",
+            condition = "Thread.currentThread().getName().startsWith(\"CompactionExecutor\") && " +
+                        "$0.getFile().path().contains(\"cql_test_keyspace\") && " +
+                        "$0.bufferHolder instanceof org.apache.cassandra.io.util.LimitingRebufferer && !flagged(\"verifyPaused\")",
+            action = "flag(\"verifyPaused\");\n" +
+                     "org.apache.cassandra.db.compaction.CompactionsBytemanTest.STARTED.release();\n" +
+                     "org.apache.cassandra.db.compaction.CompactionsBytemanTest.PROCEED.acquireUninterruptibly();")
+    public void testVerifyProgressWhileReadingDataFile() throws Throwable
+    {
+        testProgressWhileReadingDataFile(OperationType.VERIFY, () -> getCurrentColumnFamilyStore().verify(IVerifier.options().extendedVerification(true).build()));
+    }
+
+    private void testProgressWhileReadingDataFile(OperationType operationType, Callable<CompactionManager.AllSSTableOpStatus> operation) throws Throwable
+    {
+        STARTED = new Semaphore(0);
+        PROCEED = new Semaphore(0);
+
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text) WITH compression = {'enabled': false}");
+        String value = Strings.repeat("x", 1024);
+        for (int k = 0; k < 200; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, value);
+        flush();
+
+        // the data file reader of an online scrub or verify is rate limited only when compaction throughput is limited
+        DataRateSpec.LongBytesPerSecondBound throughput = DatabaseDescriptor.getRawConfig().compaction_throughput;
+        DatabaseDescriptor.setCompactionThroughputMebibytesPerSec(1024);
+        try
+        {
+            FutureTask<CompactionManager.AllSSTableOpStatus> task = new FutureTask<>(operation);
+            try
+            {
+                new Thread(task).start();
+                Util.spinAssertEquals(true, () -> task.isDone() || STARTED.availablePermits() > 0, 10);
+                assertFalse(task.isDone());
+
+                Map<String, String> progress = Iterables.getOnlyElement(Iterables.filter(CompactionManager.instance.getCompactions(),
+                                                                                         c -> currentTable().equals(c.get(TableOperation.Progress.COLUMNFAMILY))));
+                assertEquals(operationType.toString(), progress.get(TableOperation.Progress.OPERATION_TYPE));
+                long completed = Long.parseLong(progress.get(TableOperation.Progress.COMPLETED));
+                assertTrue(completed > 0 && completed <= Long.parseLong(progress.get(TableOperation.Progress.TOTAL)));
+                CompactionManager.instance.active.estimatedRemainingWriteToDiskBytes();
+            }
+            finally
+            {
+                PROCEED.release();
+            }
+            assertEquals(CompactionManager.AllSSTableOpStatus.SUCCESSFUL, task.get(1, TimeUnit.MINUTES));
+        }
+        finally
+        {
+            DatabaseDescriptor.getRawConfig().compaction_throughput = throughput;
+        }
     }
 
     @Test
