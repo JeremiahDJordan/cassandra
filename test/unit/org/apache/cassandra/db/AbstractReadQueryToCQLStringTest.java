@@ -485,6 +485,21 @@ public class AbstractReadQueryToCQLStringTest extends CQLTester
     }
 
     @Test
+    public void testMultiColumnRelations() throws Throwable
+    {
+        for (String order : new String[]{ "ASC", "DESC" })
+        {
+            createTable("CREATE TABLE %s (k int, c1 int, c2 int, c3 int, PRIMARY KEY (k, c1, c2, c3)) " +
+                        "WITH CLUSTERING ORDER BY (c1 " + order + ", c2 " + order + ", c3 " + order + ')');
+
+            test("SELECT * FROM %s WHERE k = 0 AND (c1, c2) > (1, 2)");
+            test("SELECT * FROM %s WHERE k = 0 AND (c1, c2, c3) <= (1, 2, 3)");
+            test("SELECT * FROM %s WHERE k = 0 AND c1 = 1 AND (c2, c3) < (2, 3)");
+            test("SELECT * FROM %s WHERE (c1, c2) >= (1, 2) ALLOW FILTERING");
+        }
+    }
+
+    @Test
     public void testQuotedNames() throws Throwable
     {
         createKeyspace("CREATE KEYSPACE \"K\" WITH replication={ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
