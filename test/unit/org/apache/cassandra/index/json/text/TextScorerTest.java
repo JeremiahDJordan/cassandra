@@ -700,6 +700,45 @@ public class TextScorerTest
     }
 
     @Test
+    public void testWordsFoundWithTheStatistics() throws Exception
+    {
+        TextPaths paths = paths("standard", "t");
+        TextIndex segment = segment(paths, "shoe", "shoe", "shows", "red", "shoes red");
+        for (TextQuery.Options options : List.of(new TextQuery.Options(false, 1, 1, false, 3), new TextQuery.Options(true, 1, 1, false, 3)))
+        {
+            TextQuery query = paths.query("shoes red", weights("t", 1), options);
+            TextStatistics statistics = TextStatistics.of(query, List.of(segment), steps -> {});
+            RankedText ranked = RankedText.of(query, statistics, false);
+            RankedText found = copy(ranked.withFoundWords(query, statistics), RankedText.serializer);
+            assertThat(ranked.needsSegment()).isTrue();
+            assertThat(found.needsSegment()).isFalse();
+            assertThat(found.isOf(query)).isTrue();
+            assertThat(terms(found, segment)).containsExactlyInAnyOrderElementsOf(terms(ranked, segment));
+            // it isn't in the paging state
+            assertThat(bytes(found, RankedText.stateSerializer)).isEqualTo(bytes(ranked, RankedText.stateSerializer));
+
+            TextQuery filter = found.filter(query);
+            assertThat(ranked.filter(query)).isSameAs(query);
+            assertThat(query.hasPatterns()).isTrue();
+            assertThat(filter.hasPatterns()).isFalse();
+            for (String text : new String[]{ "shoe", "shoes", "shows red", "red", "shoe red", "green", "shop" })
+            {
+                TextDocument document = document(paths, "{\"t\": \"" + text + "\"}");
+                assertThat(filter.matches(document)).as(text).isEqualTo(query.matches(document) && !text.contains("shop"));
+                assertThat(new TextScorer(found).score(document)).as(text).isEqualTo(Float.valueOf(new TextScorer(ranked).score(document)));
+            }
+        }
+
+        // the best ones of too many aren't all
+        TextQuery query = paths.query("shoes", weights("t", 1), new TextQuery.Options(false, 1, 1, false, 1));
+        TextStatistics statistics = TextStatistics.of(query, List.of(segment), steps -> {});
+        RankedText ranked = RankedText.of(query, statistics, false);
+        assertThat(ranked.hasChosenWords()).isTrue();
+        assertThat(ranked.withFoundWords(query, statistics)).isSameAs(ranked);
+        assertThat(ranked.filter(query)).isSameAs(query);
+    }
+
+    @Test
     public void testBestWordsAreChosenWhenTooManyMatch() throws Exception
     {
         TextPaths paths = paths("standard", "t");

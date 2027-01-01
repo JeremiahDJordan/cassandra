@@ -130,6 +130,7 @@ public class StatisticsRound
     @Nullable
     private Integer hashOfSearch;
     private boolean countRows;
+    private boolean hasOldCounts;
     @Nullable
     private StatisticsAnswer knownRows;
     /** Counts included with the statistics. The same node can answer for two different sets of partitions. */
@@ -179,6 +180,26 @@ public class StatisticsRound
                 return ofBestWords;
         }
         return answer(Question.STATISTICS, null).statistics;
+    }
+
+    /**
+     * To be called before the next question.
+     *
+     * @return the nodes whose words are all in the statistics unless these say that some are left out, with the token ranges for which that is so. There are
+     * none for an earlier answer, as rows written since then can have other words
+     */
+    Map<InetAddressAndPort, ReplicatedRanges> countedRanges()
+    {
+        Map<InetAddressAndPort, ReplicatedRanges> counted = new HashMap<>();
+        if (hasOldCounts || nodes == null || namesPartitions())
+            return counted;
+        for (InetAddressAndPort node : nodes)
+        {
+            ReplicatedRanges ranges = isLocal ? ReplicatedRanges.ofWholeRing(command.metadata().partitioner) : replicated.get(node);
+            if (ranges != null)
+                counted.put(node, ranges);
+        }
+        return counted;
     }
 
     /**
@@ -337,7 +358,10 @@ public class StatisticsRound
         RecentAnswers.Key key = canCache() ? key(question, ranked) : null;
         StatisticsAnswer known = key == null ? null : RecentAnswers.instance.get(key);
         if (known != null)
+        {
+            hasOldCounts |= question.isAboutCounts();
             return known;
+        }
         if (question.isAboutCounts() && NarrowSearch.isPossible(AbstractJsonIndex.expression(command), namesPartitions()))
         {
             knownRows = key == null ? null : RecentAnswers.instance.get(key(Question.FILTERED_ROWS, null));

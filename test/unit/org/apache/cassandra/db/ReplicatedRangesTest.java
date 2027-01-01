@@ -105,6 +105,27 @@ public class ReplicatedRangesTest
     }
 
     @Test
+    public void testContainsRange()
+    {
+        PartitionPosition minimum = Murmur3Partitioner.MINIMUM.minKeyBound();
+        ReplicatedRanges ranges = new ReplicatedRanges();
+        ranges.add(new Range<>(minimum, bound(10)));
+        ranges.add(new Range<>(bound(20), bound(40)));
+        ranges.add(new Range<>(bound(80), minimum));
+        for (Range<PartitionPosition> inside : List.of(new Range<>(minimum, bound(10)), new Range<>(minimum, bound(5)), new Range<>(bound(20), bound(40)),
+                                                       new Range<>(bound(25), bound(30)), new Range<>(bound(80), minimum), new Range<>(bound(90), minimum)))
+            assertThat(ranges.contains(inside)).as("%s", inside).isTrue();
+        for (Range<PartitionPosition> outside : List.of(new Range<>(minimum, minimum), new Range<>(minimum, bound(11)), new Range<>(bound(10), bound(20)),
+                                                        new Range<>(bound(15), bound(30)), new Range<>(bound(25), bound(41)), new Range<>(bound(5), bound(30)),
+                                                        new Range<>(bound(70), minimum), new Range<>(bound(30), minimum), new Range<>(bound(40), bound(50))))
+            assertThat(ranges.contains(outside)).as("%s", outside).isFalse();
+
+        ReplicatedRanges all = ReplicatedRanges.ofWholeRing(Murmur3Partitioner.instance);
+        for (Range<PartitionPosition> inside : List.of(new Range<>(minimum, minimum), new Range<>(minimum, bound(5)), new Range<>(bound(5), bound(6)), new Range<>(bound(5), minimum)))
+            assertThat(all.contains(inside)).as("%s", inside).isTrue();
+    }
+
+    @Test
     public void testDamagedRanges()
     {
         assertDamaged(10, 20, 30);

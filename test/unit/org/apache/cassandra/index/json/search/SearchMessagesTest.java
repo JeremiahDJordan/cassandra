@@ -19,6 +19,7 @@ package org.apache.cassandra.index.json.search;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 
 import org.junit.Test;
@@ -149,43 +150,81 @@ public class SearchMessagesTest extends JsonCQLTester
         int paths = 32;
         for (boolean isFuzzy : new boolean[]{ true, false })
         {
-            try (DataOutputBuffer out = new DataOutputBuffer())
+            for (boolean isState : new boolean[]{ false, true })
             {
-                out.writeBoolean(false);
-                out.writeBoolean(false);
-                out.writeUnsignedVInt32(1);
-                out.writeFloat(0);
-                out.writeUnsignedVInt32(0);
-                out.writeUnsignedVInt32(paths);
-                for (int path = 0; path < paths; path++)
-                    writeWeight(path, out);
-                int words = isFuzzy ? 400 : 10;
-                out.writeUnsignedVInt32(words);
-                for (int word = 0; word < words; word++)
-                {
-                    out.writeByte(isFuzzy ? 1 : 0);
-                    out.writeBoolean(false);
-                    out.writeUnsignedVInt(1L);
-                    out.writeUnsignedVInt32(isFuzzy ? 2 : 0);
-                    out.writeUnsignedVInt32(0);
-                    out.writeUnsignedVInt32(0); // no member key
-                    int terms = isFuzzy ? 1 : 1024;
-                    out.writeUnsignedVInt32(terms);
-                    for (int term = 0; term < terms; term++)
-                        ByteBufferUtil.writeWithVIntLength(isFuzzy ? ByteBufferUtil.bytes("abcdefghijklmnopqrstuvwxyz0123456789") : ByteBuffer.allocate(2).putShort(0, (short) term), out);
-                    int pathsOf = isFuzzy ? 1 : paths;
-                    out.writeUnsignedVInt32(pathsOf);
-                    for (int path = 0; path < pathsOf; path++)
-                    {
-                        writeWeight(path, out);
-                        if (isFuzzy)
-                            out.writeFloat(1);
-                    }
-                    out.writeBoolean(false);
-                }
-                for (IVersionedSerializer<RankedText> serializer : List.of(RankedText.serializer, RankedText.stateSerializer))
-                    assertThat(CheckedMemory.read("many words", () -> serializer.deserialize(new DataInputBuffer(out.toByteArray()), VERSION))).isTrue();
+                byte[] bytes = manyWords(paths, isFuzzy, isState, 0, 0);
+                IVersionedSerializer<RankedText> serializer = isState ? RankedText.stateSerializer : RankedText.serializer;
+                assertThat(CheckedMemory.read("many words", () -> serializer.deserialize(new DataInputBuffer(bytes), VERSION))).isTrue();
             }
+        }
+    }
+
+    /**
+     * The words that a request has for its patterns take no more than all of it can.
+     */
+    @Test
+    public void testManyFoundWords() throws IOException
+    {
+        for (int[] found : new int[][]{ { 1, 1000, 1, 1 }, { 1, 20, 1024, 1 }, { 1, 1001, 1, 0 }, { 1, 2, 1025, 0 }, { 400, 1000, 1, 0 }, { 400, 1, 1024, 0 } })
+        {
+            byte[] bytes = manyWords(1, true, false, found[1], found[2], found[0]);
+            for (boolean isInFrames : new boolean[]{ false, true })
+                assertThat(CheckedMemory.read("found words", () -> RankedText.serializer.deserialize(isInFrames ? new CheckedMemory.Frames(bytes) : new DataInputBuffer(bytes), VERSION)))
+                .as("%s", Arrays.toString(found)).isEqualTo(found[3] == 1);
+        }
+    }
+
+    private static byte[] manyWords(int paths, boolean isFuzzy, boolean isState, int found, int bytesOfFound) throws IOException
+    {
+        return manyWords(paths, isFuzzy, isState, found, bytesOfFound, isFuzzy ? 400 : 10);
+    }
+
+    /**
+     * @param found how many words each pattern has beside it
+     */
+    private static byte[] manyWords(int paths, boolean isFuzzy, boolean isState, int found, int bytesOfFound, int words) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.writeBoolean(false);
+            out.writeBoolean(false);
+            out.writeUnsignedVInt32(1);
+            out.writeFloat(0);
+            out.writeUnsignedVInt32(0);
+            out.writeUnsignedVInt32(paths);
+            for (int path = 0; path < paths; path++)
+                writeWeight(path, out);
+            out.writeUnsignedVInt32(words);
+            for (int word = 0; word < words; word++)
+            {
+                out.writeByte(isFuzzy ? 1 : 0);
+                out.writeBoolean(false);
+                out.writeUnsignedVInt(1L);
+                out.writeUnsignedVInt32(isFuzzy ? 2 : 0);
+                out.writeUnsignedVInt32(0);
+                out.writeUnsignedVInt32(0); // no member key
+                int terms = isFuzzy ? 1 : 1024;
+                out.writeUnsignedVInt32(terms);
+                for (int term = 0; term < terms; term++)
+                    ByteBufferUtil.writeWithVIntLength(isFuzzy ? ByteBufferUtil.bytes("abcdefghijklmnopqrstuvwxyz0123456789") : ByteBuffer.allocate(2).putShort(0, (short) term), out);
+                int pathsOf = isFuzzy ? 1 : paths;
+                out.writeUnsignedVInt32(pathsOf);
+                for (int path = 0; path < pathsOf; path++)
+                {
+                    writeWeight(path, out);
+                    if (isFuzzy)
+                        out.writeFloat(1);
+                }
+                out.writeBoolean(false);
+                if (isState)
+                    continue;
+                out.writeBoolean(found > 0);
+                if (found > 0)
+                    out.writeUnsignedVInt32(found);
+                for (int i = 0; i < found; i++)
+                    ByteBufferUtil.writeWithVIntLength(ByteBuffer.allocate(bytesOfFound), out);
+            }
+            return out.toByteArray();
         }
     }
 

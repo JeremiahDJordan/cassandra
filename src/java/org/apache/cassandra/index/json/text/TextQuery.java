@@ -320,7 +320,25 @@ public final class TextQuery
         {
             if (places != other.places || isAlternative != other.isAlternative)
                 return false;
+            return hasSamePattern(other);
+        }
+
+        /**
+         * @return whether the same terms stand for both, wherever they are looked for
+         */
+        boolean hasSamePattern(Word other)
+        {
             return kind == other.kind && maxEdits == other.maxEdits && prefixLength == other.prefixLength && Arrays.equals(key, other.key) && haveSameTerms(other);
+        }
+
+        /**
+         * @param others that match the pattern, beside the word itself
+         */
+        Word withTerms(List<byte[]> others)
+        {
+            List<byte[]> all = new ArrayList<>(others);
+            all.addAll(terms);
+            return new Word(all, key, Kind.EXACT, 0, 0, places, isAlternative);
         }
 
         /**
@@ -667,6 +685,11 @@ public final class TextQuery
     public int minWords()
     {
         return minWords;
+    }
+
+    TextQuery withWords(List<Word> changed)
+    {
+        return new TextQuery(paths, weights, fields, changed, isAll, minWords, maxExpansions, isCrossFields, shareOfOtherPaths, minWordsOfField, phrase, rankedPhrases);
     }
 
     public TextQuery copy()
