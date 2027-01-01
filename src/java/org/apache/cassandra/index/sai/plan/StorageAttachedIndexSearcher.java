@@ -920,6 +920,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private final long nowInSec;
         private final CountFetchedTransformation fetchedRowsCounter;
 
+        // Of the rows that were given or are in overwrittenRows
         private final HashSet<PrimaryKey> processedKeys;
         private final Queue<UnfilteredRowIterator> pendingRows;
 
@@ -1372,6 +1373,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 }
                 if (count == maxRowsPerPartition)
                 {
+                    processedKeys.remove(worst.sortKey.primaryKey());
                     if (worst == row)
                         return;
                     overwrittenRows.remove(worst);
@@ -1383,7 +1385,11 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             overwrittenRowCount += row.rowCount;
             // A static value can give a whole partition. Keep it only if at least one row can make the limit.
             while (overwrittenRowCount - overwrittenRows.peekLast().rowCount >= softLimit)
-                overwrittenRowCount -= overwrittenRows.pollLast().rowCount;
+            {
+                PrimaryKeyIterator last = overwrittenRows.pollLast();
+                overwrittenRowCount -= last.rowCount;
+                processedKeys.remove(last.sortKey.primaryKey());
+            }
         }
 
         /** Whether the key comes from the scan for NULLS FIRST or NULLS LAST. */
