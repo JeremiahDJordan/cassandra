@@ -47,7 +47,7 @@ import org.apache.lucene.util.FixedBitSet;
 /**
  * The rows of one segment whose string at a path matches a pattern, or an element of the array there. The keys of the path are walked over, which costs the more the more
  * different strings it has, or the values of given rows are looked up one by one. As long as these are fewer than the blocks of the walk, the walk isn't made.
- * If the path has {@link SegmentKeys#GRAM} keys, only the rows with all of those of the pattern are looked up.
+ * If the path has {@link SegmentKeys#GRAM} keys, only the rows with all of those of the pattern are looked up, unless the walk costs less than that.
  */
 public final class PatternMatches implements Closeable
 {
@@ -55,6 +55,7 @@ public final class PatternMatches implements Closeable
     private static final int MIN_BLOCKS_FOR_SAMPLE = 16;
     private static final int SAMPLES = 4;
     private static final int KEYS_OF_SAMPLE = 32;
+    private static final int ROWS_TESTED_AT_ONCE = 1024;
     @VisibleForTesting
     static volatile int minRowsKept = 1024;
     /** So many rows that have the rarest key of a pattern are read in the time of a block. */
@@ -75,10 +76,12 @@ public final class PatternMatches implements Closeable
     /** The rows of the keys of the pattern, the fewest first, or {@code null} if the path doesn't have them. */
     @Nullable
     private final List<KeyRows> grams;
-    private final boolean hasStrings;
-    private final boolean hasElements;
+    private boolean hasStrings;
+    private boolean hasElements;
     /** What the walk reads. */
     private final long blocks;
+    /** Whether the rows come from the walk although there are {@link #grams}. */
+    private boolean isWalkInstead;
     /** For the test of a row, {@code null} if the values of the rows aren't known. */
     @Nullable
     private final Lookup lookup;
@@ -156,12 +159,13 @@ public final class PatternMatches implements Closeable
             try
             {
                 grams(condition.grams, cursor, found);
-                if (found.isEmpty() || pattern.prefix().length == 0 || (blocks(start) + blocks(startOfElements)) * ROWS_OF_GRAM_FOR_A_BLOCK >= found.get(0).count)
+                long blocksOfWalk = found.isEmpty() ? 0 : blocks(start) + blocks(startOfElements);
+                if (found.isEmpty() || pattern.prefix().length == 0 || blocksOfWalk * ROWS_OF_GRAM_FOR_A_BLOCK >= found.get(0).count)
                 {
                     grams = found;
                     hasStrings = true;
                     hasElements = true;
-                    blocks = Long.MAX_VALUE;
+                    blocks = blocksOfWalk;
                     count = grams.isEmpty() ? 0 : grams.get(0).count;
                     SegmentReader.RankColumn column = count == 0 || condition.isLeftToDocuments() ? null : segment.column(prefix, cursor);
                     lookup = column == null ? null : new Lookup(column);
@@ -301,11 +305,11 @@ public final class PatternMatches implements Closeable
     }
 
     /**
-     * @return how many of them the walk over the strings goes over
+     * @return how many of them the walk over the strings goes over, or 0 if the rows are found without it
      */
     long blocks()
     {
-        return blocks;
+        return grams == null ? blocks : 0;
     }
 
     /**
@@ -314,8 +318,27 @@ public final class PatternMatches implements Closeable
     double costOfRows()
     {
         if (grams != null)
-            return (double) SearchSteps.LOOKUP * count;
-        return found != null ? found.count : count + (double) blocks * PageAware.PAGE_SIZE;
+            return isWalkCheaper(1) ? costOfWalk() : costOfGrams();
+        return found != null ? found.count : costOfWalk();
+    }
+
+    private double costOfGrams()
+    {
+        return (double) SearchSteps.LOOKUP * count;
+    }
+
+    private double costOfWalk()
+    {
+        return count + (double) blocks * PageAware.PAGE_SIZE;
+    }
+
+    /**
+     * @param share of the segment in which all rows that match are wanted
+     * @return whether it takes less to walk over all strings than to look up those of the rows there with the rarest of the {@link #grams}
+     */
+    private boolean isWalkCheaper(double share)
+    {
+        return lookup != null && costOfWalk() < costOfGrams() * share;
     }
 
     /**
@@ -324,7 +347,7 @@ public final class PatternMatches implements Closeable
     double costOfRowsIn(double share)
     {
         if (grams != null)
-            return costOfRows() * share;
+            return Math.min(costOfGrams() * share, costOfRows());
         if (found != null)
             return found.count;
         boolean isAnyRead = pattern.partLength() > 0;
@@ -333,10 +356,23 @@ public final class PatternMatches implements Closeable
 
     /**
      * Looks for the pattern of a count in all segments at once if free threads can help.
+     *
+     * @param runs of rows that are counted, for each of the segments
      */
-    public static void findInAll(List<SegmentReader> segments, List<SegmentCondition> conditions, SearchLimit limit) throws IOException
+    public static void findInAll(List<SegmentReader> segments, List<int[]> runs, List<SegmentCondition> conditions, SearchLimit limit) throws IOException
     {
-        find(segments, onlyPattern(conditions), true, limit);
+        SegmentCondition only = onlyPattern(conditions, true);
+        if (only == null)
+            return;
+        List<KeyWalk> walks = new ArrayList<>(segments.size());
+        for (int i = 0; i < segments.size(); i++)
+        {
+            SegmentReader segment = segments.get(i);
+            RowRuns counted = RowRuns.of(runs.get(i), segment.rowCount());
+            if (counted == null || counted.rows > 0)
+                addWalk(segment, only, true, counted == null ? 1 : (double) counted.rows / segment.rowCount(), walks, limit);
+        }
+        start(walks, limit);
     }
 
     /**
@@ -346,40 +382,42 @@ public final class PatternMatches implements Closeable
      */
     public static void findInOthers(SegmentReader first, List<SegmentReader> others, List<SegmentCondition> conditions, SearchLimit limit) throws IOException
     {
-        SegmentCondition only = onlyPattern(conditions);
+        SegmentCondition only = onlyPattern(conditions, false);
         Found found = only == null ? null : found(first, only);
-        if (found != null && found.count * (others.size() + 1) <= SegmentMatches.ROWS_FOR_A_PAGE)
-            find(others, only, false, limit);
+        if (found == null || found.count * (others.size() + 1) > SegmentMatches.ROWS_FOR_A_PAGE)
+            return;
+        List<KeyWalk> walks = new ArrayList<>(others.size());
+        for (SegmentReader segment : others)
+            addWalk(segment, only, false, 1, walks, limit);
+        start(walks, limit);
     }
 
     /**
      * @return the pattern if no other condition leaves only some of the rows, which would then be looked up. Otherwise {@code null}
      */
     @Nullable
-    private static SegmentCondition onlyPattern(List<SegmentCondition> conditions)
+    private static SegmentCondition onlyPattern(List<SegmentCondition> conditions, boolean isAll)
     {
         SegmentCondition only = null;
         for (SegmentCondition condition : conditions)
         {
             if (condition.kind == SegmentCondition.Kind.NOT)
                 continue;
-            if (only != null || condition.kind != SegmentCondition.Kind.PATTERN || !condition.grams.isEmpty())
+            if (only != null || condition.kind != SegmentCondition.Kind.PATTERN || !isAll && !condition.grams.isEmpty())
                 return null;
             only = condition;
         }
         return only;
     }
 
-    private static void find(List<SegmentReader> segments, @Nullable SegmentCondition pattern, boolean isAll, SearchLimit limit) throws IOException
+    private static void addWalk(SegmentReader segment, SegmentCondition pattern, boolean isAll, double share, List<KeyWalk> walks, SearchLimit limit) throws IOException
     {
-        if (pattern == null)
-            return;
-        List<KeyWalk> walks = new ArrayList<>(segments.size());
-        for (SegmentReader segment : segments)
-        {
-            if (!isRange(pattern, segment))
-                walks.add(new KeyWalk(segment, pattern, isAll, limit));
-        }
+        if (!isRange(pattern, segment))
+            walks.add(new KeyWalk(segment, pattern, isAll, share, limit));
+    }
+
+    private static void start(List<KeyWalk> walks, SearchLimit limit) throws IOException
+    {
         walks.sort(Comparator.comparingInt(walk -> -walk.segment.rowCount()));
         SharedWalk.start(walks, limit);
     }
@@ -402,13 +440,15 @@ public final class PatternMatches implements Closeable
         private final SegmentReader segment;
         private final SegmentCondition condition;
         private final boolean isAll;
+        private final double share;
         private final SearchLimit ofSearch;
 
-        private KeyWalk(SegmentReader segment, SegmentCondition condition, boolean isAll, SearchLimit ofSearch)
+        private KeyWalk(SegmentReader segment, SegmentCondition condition, boolean isAll, double share, SearchLimit ofSearch)
         {
             this.segment = segment;
             this.condition = condition;
             this.isAll = isAll;
+            this.share = share;
             this.ofSearch = ofSearch;
         }
 
@@ -431,7 +471,9 @@ public final class PatternMatches implements Closeable
                 // the search pays for it when it uses what was found
                 try (SegmentCursor cursor = own.cursor(); PatternMatches matches = new PatternMatches(own, condition, cursor, 0, limit, null))
                 {
-                    if (matches.grams == null && !matches.isFound(isAll))
+                    if (matches.grams != null && !matches.isWalkInstead(isAll, share))
+                        return;
+                    if (!matches.isFound(isAll))
                         matches.walkOverKeys(isAll);
                     if (matches.found != null)
                         keep(segment, condition.pattern, condition.prefix, matches.found, ofSearch);
@@ -524,10 +566,11 @@ public final class PatternMatches implements Closeable
 
     /**
      * @param isAll whether all rows will be read, or as many as a page needs
+     * @param share of the segment in which they are
      */
-    PostingList rows(boolean isAll) throws IOException
+    PostingList rows(boolean isAll, double share) throws IOException
     {
-        if (grams != null)
+        if (grams != null && !isWalkInstead(isAll, share))
             return grams.isEmpty() ? PostingList.EMPTY : new RowsWithGrams(true);
         if (isAll)
             walkOverAll();
@@ -547,9 +590,27 @@ public final class PatternMatches implements Closeable
     /**
      * As {@link SegmentMatches#candidates}.
      */
-    PostingList candidates(boolean isAll) throws IOException
+    PostingList candidates(boolean isAll, double share) throws IOException
     {
-        return grams == null || grams.isEmpty() ? rows(isAll) : new RowsWithGrams(false);
+        return grams == null || grams.isEmpty() || isWalkInstead(isAll, share) ? rows(isAll, share) : new RowsWithGrams(false);
+    }
+
+    private boolean isWalkInstead(boolean isAll, double share) throws IOException
+    {
+        if (!isWalkInstead && isAll && isWalkCheaper(share))
+            walkInstead();
+        return isWalkInstead;
+    }
+
+    private void walkInstead() throws IOException
+    {
+        try (SegmentCursor cursor = segment.cursor())
+        {
+            byte[] start = KeyPattern.start(pattern, prefix);
+            hasStrings = cursor.seek(start, start.length) && cursor.hasPrefix(start);
+            hasElements = hasElements(condition, cursor);
+        }
+        isWalkInstead = true;
     }
 
     /**
@@ -558,7 +619,7 @@ public final class PatternMatches implements Closeable
     int confirm(int[] rows, int size) throws IOException
     {
         // without these keys the candidates match
-        return grams == null ? size : lookup == null ? withDoubts(rows, size) : filterByStrings(rows, size);
+        return grams == null || isWalkInstead ? size : lookup == null ? withDoubts(rows, size) : filterByStrings(rows, size);
     }
 
     /**
@@ -606,7 +667,7 @@ public final class PatternMatches implements Closeable
      */
     int filter(int[] rows, int size) throws IOException
     {
-        if (grams != null)
+        if (grams != null && !isWalkInstead)
             return filterByGrams(rows, size);
         tested += size;
         if (found == null && tested > blocks)
@@ -693,17 +754,24 @@ public final class PatternMatches implements Closeable
             {
                 for (boolean isAtMatch = cursor.firstMatch(keys, blocks); isAtMatch; isAtMatch = cursor.nextMatch(keys, blocks))
                 {
-                    count += cursor.count();
                     if (keys.isDoubtful())
+                    {
+                        if (grams != null)
+                        {
+                            addRowsWithGrams();
+                            continue;
+                        }
                         addRows(undecided);
+                    }
+                    count += cursor.count();
                     if (manyRanks != null)
                     {
                         manyRanks.set(rank());
                         continue;
                     }
                     boolean areMany = areTooMany();
-                    // the value of a row with an array doesn't tell which elements it has
-                    if (lookup != null && !(hasElements && isAll))
+                    // the value of a row with an array doesn't tell which elements it has, and that of a long string not which pieces
+                    if (lookup != null && grams == null && !(hasElements && isAll))
                     {
                         if (rankCount == ranks.length)
                             ranks = Arrays.copyOf(ranks, 2 * rankCount);
@@ -737,8 +805,41 @@ public final class PatternMatches implements Closeable
                             stepsForPage = steps.total() - stepsBefore;
                     }
                     if (keys.isDoubtful())
+                    {
+                        if (grams != null)
+                        {
+                            addRowsWithGrams();
+                            continue;
+                        }
                         addRows(undecided);
+                    }
                     addRows(rows);
+                }
+            }
+        }
+
+        /**
+         * Adds those of the current key that can match, as the {@link #grams} are those of the whole string, also if it is longer than its key.
+         */
+        private void addRowsWithGrams() throws IOException
+        {
+            int[] some = new int[Math.min(cursor.count(), ROWS_TESTED_AT_ONCE)];
+            try (PostingList list = cursor.postingList())
+            {
+                int row = list.nextPosting();
+                while (row != PostingList.END_OF_STREAM)
+                {
+                    int size = 0;
+                    for (; size < some.length && row != PostingList.END_OF_STREAM; row = list.nextPosting())
+                        some[size++] = row;
+                    steps.add((long) SearchSteps.ENTRY * size);
+                    for (KeyRows gram : grams)
+                    {
+                        steps.add((long) SearchSteps.ROW_TESTED * size);
+                        size = SegmentMatches.filterByKey(gram, some, size);
+                    }
+                    undecided.add(some, 0, size);
+                    rows.add(some, 0, size);
                 }
             }
         }

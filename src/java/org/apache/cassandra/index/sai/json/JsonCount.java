@@ -525,9 +525,13 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
 
         view.askForEdges(work);
         List<SegmentReader> readers = new ArrayList<>(view.segments().size());
+        List<int[]> runsCounted = new ArrayList<>(view.segments().size());
         for (Segment segment : view.segments())
+        {
             readers.add(segment.reader);
-        PatternMatches.findInAll(readers, wanted, work);
+            runsCounted.add(segment.rowsIn(group.cfs, work));
+        }
+        PatternMatches.findInAll(readers, runsCounted, wanted, work);
         for (Segment segment : view.segments())
         {
             int[] runs = segment.rowsIn(group.cfs, work);

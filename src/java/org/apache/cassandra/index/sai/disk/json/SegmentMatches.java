@@ -786,7 +786,7 @@ final class SegmentMatches implements Closeable
         double cost = costOfRows();
         if (runs == null)
             return cost;
-        double share = (double) runs.rows / segment.rowCount();
+        double share = shareOfRuns();
         switch (condition.kind)
         {
             case ROWS:
@@ -861,7 +861,7 @@ final class SegmentMatches implements Closeable
                     return members.get(0).condition.rows.without(segment.documentRows(), (int) count);
                 return SortedSearch.Difference.of(segment.documentRows(), () -> members.get(0).rows(isAll), (int) count);
             case PATTERN:
-                return pattern.rows(isAll || isShorterThanWalk());
+                return pattern.rows(isAll || isShorterThanWalk(), shareOfRuns());
             case RANGE:
                 // a wide range has a row soon wherever one starts
                 if ((collected != null || column() == null || !isScanCheaper(isAll)) && collected() != null)
@@ -909,7 +909,12 @@ final class SegmentMatches implements Closeable
      */
     PostingList candidates(boolean isAll) throws IOException
     {
-        return condition.kind == SegmentCondition.Kind.PATTERN ? pattern.candidates(isAll || isShorterThanWalk()) : rows(isAll);
+        return condition.kind == SegmentCondition.Kind.PATTERN ? pattern.candidates(isAll || isShorterThanWalk(), shareOfRuns()) : rows(isAll);
+    }
+
+    private double shareOfRuns()
+    {
+        return runs == null ? 1 : (double) runs.rows / segment.rowCount();
     }
 
     /**
