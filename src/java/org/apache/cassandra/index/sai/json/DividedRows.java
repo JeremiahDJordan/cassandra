@@ -46,6 +46,7 @@ import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BitSet;
+import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.FixedBitSet;
 
 /**
@@ -55,6 +56,8 @@ import org.apache.lucene.util.FixedBitSet;
 final class DividedRows
 {
     private static final int ROWS_BETWEEN_CHECKS = 1024;
+    /** A search that asks for more of the rows that a segment shares with memtables marks all of them. */
+    private static final int MAX_WALKED_IN_MEMORY = 1024;
     static final long NOTHING_EXPIRES = -1;
 
     interface RowConsumer
@@ -85,6 +88,8 @@ final class DividedRows
     private final Set<String> others;
     @Nullable
     private Counts counts;
+    /** For some segments all divided rows. */
+    private final FixedBitSet[] marked;
 
     /**
      * @param columnsOfPlace with the place of a row in the order of the search, without those of the key
@@ -103,6 +108,7 @@ final class DividedRows
         sources.addAll(view.shards());
         inMemory = new ArrayList<>(sources.size());
         isShared = new boolean[sources.size()];
+        marked = new FixedBitSet[view.segments().size()];
         saying = sayingSomething(columnsOfPlace);
         others = saying != null ? keysOf(saying) : view.canShareWithOthers() ? keysOf(view.segments()) : null;
         boolean hasRows = false;
@@ -217,12 +223,8 @@ final class DividedRows
 
         private Walk(int source) throws IOException
         {
-            this(source, DividedRows.this.inMemory.get(source), others);
-        }
-
-        private Walk(int source, @Nullable List<SharedInMemory.Rows> inMemory, @Nullable Set<String> others) throws IOException
-        {
-            this.inMemory = inMemory == null ? null : new SharedInMemory.Walk(inMemory);
+            List<SharedInMemory.Rows> rows = DividedRows.this.inMemory.get(source);
+            this.inMemory = rows == null ? null : new SharedInMemory.Walk(rows);
             onDisk = isShared[source] ? view.sharedRows().open(view.segments().get(source).segment, others) : null;
         }
 
@@ -259,27 +261,19 @@ final class DividedRows
         private final int source;
         @Nullable
         private final List<SharedInMemory.Rows> inMemory;
-        /** The keys of the other segments, {@code null} for all. */
-        @Nullable
-        private final Set<String> others;
         private final int count;
         /** Those that other segments have a part of, {@code null} if there are none or they aren't known. */
         @Nullable
         private final BitSet marks;
         private Walk walk;
+        private int walked;
         private int last = -1;
         private int next = -1;
 
         private AllOfSegment(int source) throws IOException
         {
-            this(source, DividedRows.this.inMemory.get(source), DividedRows.this.others);
-        }
-
-        private AllOfSegment(int source, @Nullable List<SharedInMemory.Rows> inMemory, @Nullable Set<String> others) throws IOException
-        {
             this.source = source;
-            this.inMemory = inMemory;
-            this.others = others;
+            this.inMemory = DividedRows.this.inMemory.get(source);
             this.marks = isShared[source] ? view.sharedRows().marks(view.segments().get(source).segment, others, work) : null;
             JsonIndexView.Segment segment = view.segments().get(source);
             long rows = (isShared[source] ? view.sharedRows().count(segment.segment, others) : 0) + countInMemory(inMemory);
@@ -299,15 +293,39 @@ final class DividedRows
                 return row >= marks.length() ? DocIdSetIterator.NO_MORE_DOCS : marks.nextSetBit(row);
             if (row > last && row <= next)
                 return next;
+            if (inMemory != null && ++walked == MAX_WALKED_IN_MEMORY)
+                markAll();
+            FixedBitSet all = marked[source];
+            if (all != null)
+                return row >= all.length() ? DocIdSetIterator.NO_MORE_DOCS : all.nextSetBit(row);
             if (walk == null || row <= last)
             {
                 close();
-                walk = new Walk(source, inMemory, others);
+                walk = new Walk(source);
                 view.closeWithThis(this);
             }
             last = row - 1;
             next = walk.firstFrom(row);
             return next;
+        }
+
+        private void markAll() throws IOException
+        {
+            if (marked[source] != null || isShared[source] && marks == null)
+                return;
+            int length = Math.max(1, rowCount(source));
+            // the walk does without them
+            if (!work.tryHold(DividedRows.this, sources.get(source), length / Byte.SIZE))
+                return;
+            FixedBitSet all = new FixedBitSet(length);
+            if (marks != null)
+                all.or(new BitSetIterator(marks, 0));
+            for (SharedInMemory.Rows ofOther : inMemory)
+                ofOther.mark(all.getBits(), 0, length);
+            work.spend((int) Math.min(Integer.MAX_VALUE, countInMemory(inMemory)) * SearchSteps.ENTRY);
+            marked[source] = all;
+            work.setClose(DividedRows.this, sources.get(source), () -> marked[source] = null);
+            close();
         }
 
         @Override

@@ -690,6 +690,29 @@ public class WholeRowsTest extends JsonIndexTester
     }
 
     /**
+     * Of the rows in several parts some have them in two SSTables, some in an SSTable and a memtable, and some in all three.
+     */
+    @Test
+    public void testManyRowsSharedWithAMemtable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < ALL_ROWS; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, ?)", id, place(id, ALL_ROWS), id >= ROWS_IN_TWO_PARTS ? 3 : 5);
+        flush();
+        for (int id = 0; id < ROWS_IN_TWO_PARTS; id += 2)
+            execute("UPDATE %s SET b = ? WHERE id = ?", id % 3 == 0 ? 6 : id % 5 == 0 ? 3 : 4, id);
+        flush();
+        for (int id = 0; id < ROWS_IN_TWO_PARTS; id++)
+        {
+            if (id % 2 != 0 || id % 3 == 0)
+                execute("UPDATE %s SET b = ? WHERE id = ?", id % 5 == 0 ? 3 : 4, id);
+        }
+        assertHaveRowsInOnePart(executeAll(searchesOfRowsInOnePart()));
+    }
+
+    /**
      * So that nobody has asked for the lists of the new SSTable yet.
      */
     private void compactTheSmaller()
