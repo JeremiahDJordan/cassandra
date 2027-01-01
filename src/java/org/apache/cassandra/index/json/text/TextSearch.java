@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.function.IntToDoubleFunction;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.index.sai.disk.json.RowSet;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
@@ -1351,7 +1352,7 @@ final class TextSearch implements RankedSegment
             return NO_ROWS;
 
         List<CostedRows> places = phrase == null ? null : new ArrayList<>(words);
-        RowIterator ofWords = words.size() == 1 ? words.get(0).iterator : query.isAll() || words.size() == query.minWords() ? new AllRows(words) : new RowsOfSeveral(words, query.minWords());
+        RowIterator ofWords = words.size() == 1 ? words.get(0).iterator : query.isAll() || words.size() == query.minWords() ? new AllRows(words, held) : new RowsOfSeveral(words, query.minWords());
         return phrase == null ? ofWords : new RowsOfPhrase(ofWords, places, phrase, reader, held, ahead);
     }
 
@@ -1563,13 +1564,26 @@ final class TextSearch implements RankedSegment
      */
     private static final class AllRows implements RowIterator
     {
+        /** So many rows of a list are marked in the time that it takes to look for one. */
+        private static final int ROWS_MARKED_FOR_ONE_FOUND = 32;
+
         private final RowIterator[] lists;
         private final int[] current;
+        private final HeldTerms held;
+        /** Whether to mark the rows of each list takes less than to look for those of the first one in the others. */
+        private final boolean areMarkedFaster;
+        private long[] marksOfAll = new long[0];
+        private long[] marksOfOne = new long[0];
         private int row = -1;
 
-        private AllRows(List<CostedRows> children)
+        private AllRows(List<CostedRows> children, HeldTerms held)
         {
             children.sort(Comparator.comparingLong(c -> c.cost));
+            this.held = held;
+            long cost = 0;
+            for (CostedRows child : children)
+                cost += child.cost;
+            this.areMarkedFaster = cost <= ROWS_MARKED_FOR_ONE_FOUND * children.get(0).cost;
             this.lists = new RowIterator[children.size()];
             this.current = new int[children.size()];
             Arrays.fill(this.current, -1);
@@ -1620,6 +1634,31 @@ final class TextSearch implements RankedSegment
             }
             row = END;
             return END;
+        }
+
+        @Override
+        public int mark(long[] marks, int first, int end, int currentRow) throws IOException
+        {
+            if (!areMarkedFaster || currentRow >= end)
+                return RowIterator.super.mark(marks, first, end, currentRow);
+            int words = end - currentRow + Long.SIZE - 1 >> 6;
+            if (marksOfAll.length < words)
+            {
+                held.add(2L * Long.BYTES * (words - marksOfAll.length));
+                marksOfAll = new long[words];
+                marksOfOne = new long[words];
+            }
+            Arrays.fill(marksOfAll, 0, words, 0);
+            current[0] = lists[0].mark(marksOfAll, currentRow, end, current[0]);
+            for (int i = 1; i < lists.length; i++)
+            {
+                Arrays.fill(marksOfOne, 0, words, 0);
+                current[i] = lists[i].mark(marksOfOne, currentRow, end, current[i]);
+                for (int word = 0; word < words; word++)
+                    marksOfAll[word] &= marksOfOne[word];
+            }
+            RowSet.addBits(marksOfAll, 0, marks, currentRow - first, end - currentRow);
+            return advance(end);
         }
     }
 
