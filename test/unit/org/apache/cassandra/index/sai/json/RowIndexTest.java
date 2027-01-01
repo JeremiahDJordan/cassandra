@@ -1793,6 +1793,26 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * The last window has fewer rows than those before it.
+     */
+    @Test
+    public void testCountOfNegationsInWindows() throws Throwable
+    {
+        RowSearch.rowsOfWindow = 100;
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 230; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, ?)", id, id % 10, id % 2);
+        beforeAndAfterFlush(() -> {
+            assertCount(207, true, "{\"a\": {\"$ne\": 3}}");
+            assertCount(184, true, "{\"a\": {\"$nin\": [3, 4]}}");
+            assertCount(92, true, "{\"a\": {\"$ne\": 3}, \"b\": 1}");
+            assertCount(138, true, "{\"$or\": [{\"a\": 3}, {\"$nor\": [{\"b\": 1}]}]}");
+        });
+    }
+
+    /**
      * As on a node that has more rows than those of the ranges that the coordinator asks it for.
      */
     @Test
