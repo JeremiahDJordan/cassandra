@@ -104,7 +104,7 @@ public class SharedWalkTest
                 segments.add(TextSegment.open(ofSegment, paths));
             TextQuery query = paths.query("abcdab ddcabb", Map.of("a", 2f, "b", 1f), Texts.options(false, 2, false));
             PatternWords found = limit == null ? null : PatternWords.find(query, segments, limit);
-            return Texts.bytes(TextStatistics.of(query, segments, found, ofStatistics), TextStatistics.serializer);
+            return Texts.bytes(TextStatistics.of(query, segments, found, false, ofStatistics), TextStatistics.serializer);
         }
         finally
         {

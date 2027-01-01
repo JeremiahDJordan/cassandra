@@ -23,11 +23,16 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.SortedMap;
+import java.util.SortedSet;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import javax.annotation.Nullable;
+
+import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.index.json.pattern.Expansions.Expansion;
+import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.CheckedInput;
@@ -48,6 +53,9 @@ public final class TextStatistics
     private static final int MIN_EXPANSIONS = 64;
     /** That a node gives for all words together. */
     private static final int MAX_EXPANSIONS = 4096;
+    /** That a node names for a count, for a word with typing errors if no others match it. */
+    @VisibleForTesting
+    static volatile int maxForCount = TextQuery.MAX_EXPANSIONS;
     /** That a node gives for what somebody types. */
     private static final int WORDS_OF_START = 8;
     /** Of what a node answers, if the terms of the query alone don't take more. */
@@ -57,6 +65,8 @@ public final class TextStatistics
     private final long[] lengths;
     /** By word of the query: the terms that stand for it, with the documents of each path that have them. */
     private final List<SortedMap<byte[], long[]>> terms;
+    /** By word of the query, all terms that match it, for a count alone. {@code null} if that isn't wanted or some are left out. */
+    private final List<SortedSet<byte[]>> allTerms;
     /** By word of the query. */
     private final boolean[] isCut;
     /** By word of the query, whether a node didn't look at all of its words. */
@@ -93,6 +103,7 @@ public final class TextStatistics
         isCut = new boolean[words];
         isStopped = new boolean[words];
         rests = new long[words][paths];
+        allTerms = new ArrayList<>(Collections.nCopies(words, null));
         terms = new ArrayList<>(words);
         for (int i = 0; i < words; i++)
             terms.add(new TreeMap<>(Arrays::compareUnsigned));
@@ -106,13 +117,14 @@ public final class TextStatistics
      */
     public static TextStatistics of(TextQuery query, List<? extends TextIndex> all, SearchLimit work) throws IOException
     {
-        return of(query, all, null, work);
+        return of(query, all, null, false, work);
     }
 
     /**
      * @param found words of some of the segments, {@code null} for none
+     * @param isForCount whether all words that match one with typing errors are wanted as well. That changes nothing else
      */
-    public static TextStatistics of(TextQuery query, List<? extends TextIndex> all, @Nullable PatternWords found, SearchLimit work) throws IOException
+    public static TextStatistics of(TextQuery query, List<? extends TextIndex> all, @Nullable PatternWords found, boolean isForCount, SearchLimit work) throws IOException
     {
         TextStatistics statistics = new TextStatistics(query);
         int patterns = 0;
@@ -124,6 +136,12 @@ public final class TextStatistics
         {
             limits[word] = Math.min(Math.max(MIN_EXPANSIONS, 2 * query.maxExpansions(query.words().get(word))), Math.max(1, MAX_EXPANSIONS / Math.max(1, patterns)));
             largest = Math.max(largest, limits[word]);
+        }
+        for (int word = 0; word < limits.length && isForCount; word++)
+        {
+            StringPattern pattern = query.words().get(word).pattern();
+            if (pattern != null && !pattern.isPrefix())
+                statistics.allTerms.set(word, new TreeSet<>(Arrays::compareUnsigned));
         }
         for (TextIndex index : all)
             statistics.addTerms(query, index, work);
@@ -150,7 +168,9 @@ public final class TextStatistics
             }
             largest /= 2;
         }
-        while (largest > 0 && serializer.serializedSize(statistics, MessagingService.current_version) > MAX_BYTES);
+        while (largest > 0 && serializer.serializedSize(statistics, MessagingService.current_version) - statistics.allTermsSize() > MAX_BYTES);
+        for (int word = 0; word < limits.length && serializer.serializedSize(statistics, MessagingService.current_version) > MAX_BYTES; word++)
+            statistics.allTerms.set(word, null);
         return statistics;
     }
 
@@ -399,7 +419,10 @@ public final class TextStatistics
             sources.add(found == null ? index.wordList(query.path(i)) : found.wordList(index, query.path(i), query.words().get(word).pattern()));
         // one more shows that there are others
         LimitedWords.Steps steps = new LimitedWords.Steps(work, true);
-        List<Expansion> expansions = query.words().get(word).expansions(sources, limit + 1, steps);
+        int most = Math.max(limit, allTerms.get(word) == null ? 0 : maxForCount);
+        List<Expansion> expansions = query.words().get(word).expansions(sources, most + 1, steps);
+        addAllTerms(word, expansions.size() <= most && !steps.hasLeftOut() ? expansions : null);
+        expansions = expansions.subList(0, Math.min(expansions.size(), limit + 1));
         isCut[word] |= expansions.size() > limit;
         if (expansions.size() > limit)
             rests[word][i] = Math.max(rests[word][i], expansions.get(limit).documents);
@@ -412,6 +435,64 @@ public final class TextStatistics
                 addTerm(word, expansion.word, i, expansion.documents);
         }
         return expansions.size() <= limit && !steps.hasLeftOut();
+    }
+
+    /**
+     * @param expansions at one path, {@code null} if some are left out
+     */
+    private void addAllTerms(int word, @Nullable List<Expansion> expansions)
+    {
+        SortedSet<byte[]> ofWord = allTerms.get(word);
+        if (ofWord == null)
+            return;
+        for (int i = 0; expansions != null && i < expansions.size(); i++)
+            ofWord.add(expansions.get(i).word);
+        if (expansions == null || ofWord.size() > maxForCount)
+            allTerms.set(word, null);
+    }
+
+    private void addAllTerms(TextStatistics other)
+    {
+        for (int word = 0; word < allTerms.size(); word++)
+        {
+            SortedSet<byte[]> ofWord = allTerms.get(word);
+            if (ofWord != null && other.allTerms.get(word) != null)
+                ofWord.addAll(other.allTerms.get(word));
+            if (ofWord != null && (other.allTerms.get(word) == null || ofWord.size() > maxForCount))
+                allTerms.set(word, null);
+        }
+    }
+
+    /**
+     * @return all terms of the nodes that match the word, {@code null} if they aren't known
+     */
+    @Nullable
+    SortedSet<byte[]> allTerms(int word)
+    {
+        return allTerms.get(word);
+    }
+
+    /**
+     * The count looks for them itself then.
+     */
+    public void leaveOutAllTerms()
+    {
+        Collections.fill(allTerms, null);
+    }
+
+    private long allTermsSize()
+    {
+        long size = 0;
+        for (SortedSet<byte[]> ofWord : allTerms)
+        {
+            size += TypeSizes.sizeof(ofWord != null);
+            if (ofWord == null)
+                continue;
+            size += TypeSizes.sizeofUnsignedVInt(ofWord.size());
+            for (byte[] term : ofWord)
+                size += ByteArrayUtil.serializedSizeWithVIntLength(term);
+        }
+        return size;
     }
 
     /**
@@ -566,6 +647,7 @@ public final class TextStatistics
 
     public void add(TextStatistics other)
     {
+        addAllTerms(other);
         foundWords = Math.max(foundWords, other.foundWords);
         stepsOfAllWords = Math.max(stepsOfAllWords, other.stepsOfAllWords);
         for (int path = 0; path < documents.length; path++)
@@ -609,6 +691,7 @@ public final class TextStatistics
      */
     public void addUnknownTerms(TextStatistics other)
     {
+        addAllTerms(other);
         foundWords = Math.max(foundWords, other.foundWords);
         stepsOfAllWords = Math.max(stepsOfAllWords, other.stepsOfAllWords);
         for (int word = 0; word < terms.size(); word++)
@@ -756,6 +839,13 @@ public final class TextStatistics
                     for (long count : entry.getValue())
                         out.writeUnsignedVInt(count);
                 }
+                SortedSet<byte[]> allOfWord = statistics.allTerms.get(word);
+                out.writeBoolean(allOfWord != null);
+                if (allOfWord == null)
+                    continue;
+                out.writeUnsignedVInt32(allOfWord.size());
+                for (byte[] term : allOfWord)
+                    ByteArrayUtil.writeWithVIntLength(term, out);
             }
         }
 
@@ -793,6 +883,12 @@ public final class TextStatistics
                     statistics.terms.get(word).put(term, counts);
                     statistics.termBytes += ByteArrayUtil.serializedSizeWithVIntLength(term) + countsSize(counts);
                 }
+                if (!in.readBoolean())
+                    continue;
+                SortedSet<byte[]> allOfWord = new TreeSet<>(Arrays::compareUnsigned);
+                for (int remaining = CheckedInput.readCount(in, TextQuery.MAX_EXPANSIONS); remaining > 0; remaining--)
+                    allOfWord.add(TextQuery.readTerm(in));
+                statistics.allTerms.set(word, allOfWord);
             }
             return statistics;
         }
@@ -807,7 +903,7 @@ public final class TextStatistics
                         + TypeSizes.sizeofUnsignedVInt(statistics.lengths[path]);
             for (int word = 0; word < statistics.terms.size(); word++)
                 size += 2 * TypeSizes.sizeof(true) + countsSize(statistics.rests[word]) + TypeSizes.sizeofUnsignedVInt(statistics.terms.get(word).size());
-            return size + statistics.termBytes();
+            return size + statistics.termBytes() + statistics.allTermsSize();
         }
     }
 }

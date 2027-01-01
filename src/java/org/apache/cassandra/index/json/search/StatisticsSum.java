@@ -53,9 +53,16 @@ final class StatisticsSum
 
     private void checkSize()
     {
+        if (isTooLarge() && sum.statistics != null)
+            sum.statistics.leaveOutAllTerms();
         // the same words of several nodes are there once
-        if (StatisticsAnswer.serializer.serializedSize(sum, MessagingService.current_version) > MAX_BYTES)
+        if (isTooLarge())
             throw new InvalidRequestException("Too many words of the index match the search. Use fewer words or paths, or a smaller maxExpansions");
+    }
+
+    private boolean isTooLarge()
+    {
+        return StatisticsAnswer.serializer.serializedSize(sum, MessagingService.current_version) > MAX_BYTES;
     }
 
     /**

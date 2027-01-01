@@ -231,7 +231,7 @@ public final class JsonSortedPager extends SortedReadPager
         updateOrder();
         if (!countedRanges.isEmpty())
         {
-            JsonExpression withFoundWords = expression.withRankedText(expression.rankedText().withFoundWords(search, statistics));
+            JsonExpression withFoundWords = expression.withRankedText(expression.rankedText().withFoundWords(search, statistics, wantsTotal()));
             order = new JsonOrder(expression, fewRows, foundWords, new JsonOrder(withFoundWords, fewRows, foundWords), countedRanges);
         }
     }

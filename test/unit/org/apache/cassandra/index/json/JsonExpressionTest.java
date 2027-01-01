@@ -163,7 +163,7 @@ public class JsonExpressionTest extends JsonCQLTester
                 expression = expression.withRankedText(ranked);
                 scorer = new TextScorer(ranked);
                 allRows = jsonIndex.customExpressionFor(table, SearchWriter.withoutRank(ByteBufferUtil.bytes(query), AbstractJsonIndex.LIMITS.maxNumberLength));
-                allRowsByWords = allRows.withFoundWords(ranked.withFoundWords(sort.search(), statistics));
+                allRowsByWords = allRows.withFoundWords(ranked.withFoundWords(sort.search(), statistics, true));
                 withWords += allRowsByWords == allRows ? 0 : 1;
             }
             for (int i = 0; i < rows.size(); i++)

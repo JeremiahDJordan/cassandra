@@ -143,7 +143,7 @@ public final class RankedText
         /** {@code null} when all terms that match stand for the word. */
         @Nullable
         private final List<byte[]> chosen;
-        /** All other terms of the nodes that match, in ascending order, {@code null} when only a segment tells them. */
+        /** All other terms of the nodes that match, in ascending order, {@code null} when only a segment tells them. They can be more than the chosen ones. */
         @Nullable
         private final List<byte[]> found;
         /** Of the chosen terms, in ascending order, as long as these aren't known. */
@@ -221,7 +221,7 @@ public final class RankedText
          */
         private Word withFound(List<byte[]> found)
         {
-            return new Word(word, paths, fields, weights, otherWeights, null, null, found);
+            return new Word(word, paths, fields, weights, otherWeights, chosen, null, found);
         }
 
         /**
@@ -578,10 +578,17 @@ public final class RankedText
      *
      * @param query whose weights these are
      * @param statistics that were just taken
+     * @param isForCount whether {@link #filter} needs all terms, also of the words with chosen ones
      * @return this search with the terms that the nodes have found for its patterns, so that no segment has to look for them, or this one if they
      * are too large for a request
      */
-    public RankedText withFoundWords(TextQuery query, TextStatistics statistics)
+    public RankedText withFoundWords(TextQuery query, TextStatistics statistics, boolean isForCount)
+    {
+        RankedText all = foundWords(query, statistics, isForCount);
+        return all == this && isForCount && hasChosenWords() ? foundWords(query, statistics, false) : all;
+    }
+
+    private RankedText foundWords(TextQuery query, TextStatistics statistics, boolean besideChosen)
     {
         // a segment goes through these from the most frequent one on, and mostly ends early
         if (isOfAllStartedWords())
@@ -591,16 +598,19 @@ public final class RankedText
         for (int i = 0; i < words.size(); i++)
         {
             Word word = words.get(i);
+            List<byte[]> found = null;
             if (word.needsSegment() && statistics.hasAllTerms(i))
             {
-                List<Expansion> found = found(word.word, statistics.terms(i));
-                if (found.size() <= query.maxExpansions(word.word))
-                {
-                    word = word.withFound(besideTheWord(word.word, found));
-                    hasFound = true;
-                }
+                List<Expansion> terms = found(word.word, statistics.terms(i));
+                found = terms.size() <= query.maxExpansions(word.word) ? besideTheWord(word.word, terms) : null;
             }
-            all.add(word);
+            else if (besideChosen && word.chosen != null && statistics.allTerms(i) != null)
+            {
+                found = new ArrayList<>(statistics.allTerms(i));
+                found.removeIf(word::isItself);
+            }
+            hasFound |= found != null;
+            all.add(found == null ? word : word.withFound(found));
         }
         if (!hasFound)
             return this;
@@ -719,7 +729,7 @@ public final class RankedText
             throw new IllegalStateException("There are no other words to search for");
         List<Word> all = new ArrayList<>(words.size());
         for (Word word : words)
-            all.add(new Word(word.word, word.paths, word.fields, word.weights, word.otherWeights, null, null, word.found));
+            all.add(new Word(word.word, word.paths, word.fields, word.weights, word.otherWeights, null, null, word.chosen == null ? word.found : null));
         return new RankedText(paths, averageLengths, Collections.unmodifiableList(all), isAll, minWords, shareOfOtherPaths, minWordsOfField, this, List.of());
     }
 
@@ -1479,7 +1489,7 @@ public final class RankedText
                 {
                     writeTerms(word.chosen, out);
                 }
-                else if (!isState)
+                if (!isState)
                 {
                     out.writeBoolean(word.found != null);
                     if (word.found != null)
@@ -1580,7 +1590,7 @@ public final class RankedText
                         bytesLeft -= termsSize(chosen);
                     }
                 }
-                else if (!isState && in.readBoolean())
+                if (!isState && in.readBoolean())
                 {
                     TextQuery.check(word.hasPattern());
                     found = readTerms(in, bytesLeft);
@@ -1617,19 +1627,14 @@ public final class RankedText
                     size += TypeSizes.sizeofUnsignedVInt(path);
                 for (int i = 0; i < word.fields.length && ranked.hasFields(); i++)
                     size += TypeSizes.sizeofUnsignedVInt(word.fields[i]);
-                if (word.chosen == null && word.hashes == null)
+                if (!isState)
                 {
-                    if (!isState)
-                        size += TypeSizes.sizeof(false) + (word.found == null ? 0 : termsSize(word.found));
+                    size += TypeSizes.sizeof(false) + (word.found == null ? 0 : termsSize(word.found)) + (word.chosen == null ? 0 : termsSize(word.chosen));
                 }
-                else if (isState)
+                else if (word.chosen != null || word.hashes != null)
                 {
                     int count = word.chosen == null ? word.hashes.length : word.chosen.size();
                     size += TypeSizes.sizeofUnsignedVInt(count) + (long) count * Long.BYTES;
-                }
-                else
-                {
-                    size += termsSize(word.chosen);
                 }
             }
             return size;

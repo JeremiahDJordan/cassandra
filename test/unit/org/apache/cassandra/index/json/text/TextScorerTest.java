@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongPredicate;
 import java.util.stream.Collectors;
@@ -709,7 +710,7 @@ public class TextScorerTest
             TextQuery query = paths.query("shoes red", weights("t", 1), options);
             TextStatistics statistics = TextStatistics.of(query, List.of(segment), steps -> {});
             RankedText ranked = RankedText.of(query, statistics, false);
-            RankedText found = copy(ranked.withFoundWords(query, statistics), RankedText.serializer);
+            RankedText found = copy(ranked.withFoundWords(query, statistics, true), RankedText.serializer);
             assertThat(ranked.needsSegment()).isTrue();
             assertThat(found.needsSegment()).isFalse();
             assertThat(found.isOf(query)).isTrue();
@@ -728,14 +729,114 @@ public class TextScorerTest
                 assertThat(new TextScorer(found).score(document)).as(text).isEqualTo(Float.valueOf(new TextScorer(ranked).score(document)));
             }
         }
+    }
 
-        // the best ones of too many aren't all
-        TextQuery query = paths.query("shoes", weights("t", 1), new TextQuery.Options(false, 1, 1, false, 1));
-        TextStatistics statistics = TextStatistics.of(query, List.of(segment), steps -> {});
-        RankedText ranked = RankedText.of(query, statistics, false);
-        assertThat(ranked.hasChosenWords()).isTrue();
-        assertThat(ranked.withFoundWords(query, statistics)).isSameAs(ranked);
-        assertThat(ranked.filter(query)).isSameAs(query);
+    /**
+     * A filter gets all words that match, and none if a node has left some out.
+     */
+    @Test
+    public void testAllWordsBesideTheChosenOnes() throws Exception
+    {
+        TextPaths paths = paths("standard", "t");
+        TreeSet<String> words = new TreeSet<>();
+        for (char letter = 'a'; letter <= 'z'; letter++)
+            words.addAll(List.of("shoe" + letter, "sho" + letter + "s", "sh" + letter + "es", "s" + letter + "oes"));
+        TextIndex many = segment(paths, words.toArray(new String[0]));
+        TextIndex few = segment(paths, "shoe", "red");
+        TextQuery query = paths.query("shoes", weights("t", 1), new TextQuery.Options(false, 1, 1, false, 2));
+        int maxForCount = TextStatistics.maxForCount;
+        try
+        {
+            for (boolean isCut : new boolean[]{ false, true })
+            {
+                TextStatistics.maxForCount = isCut ? words.size() - 1 : maxForCount;
+                TextStatistics statistics = copy(TextStatistics.of(query, List.of(few), null, true, steps -> {}), TextStatistics.serializer);
+                statistics.add(copy(TextStatistics.of(query, List.of(many), null, true, steps -> {}), TextStatistics.serializer));
+                RankedText ranked = RankedText.of(query, statistics, false);
+                RankedText found = copy(ranked.withFoundWords(query, statistics, true), RankedText.serializer);
+                assertThat(found.hasChosenWords()).isTrue();
+                assertThat(terms(found, many)).isEqualTo(terms(ranked, many)).containsExactly("shoes", "saoes");
+
+                TextQuery filter = found.filter(query);
+                assertThat(filter.hasPatterns()).isEqualTo(isCut);
+                for (String word : words)
+                    assertThat(filter.matches(document(paths, "{\"t\": \"" + word + "\"}"))).as(word).isTrue();
+                assertThat(filter.matches(document(paths, "{\"t\": \"shirt\"}"))).isFalse();
+                // the search for the other words looks for them itself
+                assertThat(found.withOtherWords().needsSegment()).isTrue();
+            }
+        }
+        finally
+        {
+            TextStatistics.maxForCount = maxForCount;
+        }
+    }
+
+    /**
+     * The words for a count change neither the best words nor their weights, also when nodes and paths have others among their best ones.
+     */
+    @Test
+    public void testSameBestWordsWithAndWithoutTheCount() throws Exception
+    {
+        TextPaths paths = paths("standard", "a", "b");
+        Random random = new Random(3);
+        int chosen = 0;
+        int named = 0;
+        for (int round = 0; round < 30; round++)
+        {
+            List<List<TextIndex>> nodes = new ArrayList<>();
+            for (int node = 0; node < 3; node++)
+            {
+                List<TextDocument> documents = new ArrayList<>();
+                for (int i = 0; i < 300; i++)
+                    documents.add(document(paths, "{\"a\": \"" + near(random) + ' ' + near(random) + "\", \"b\": \"" + near(random) + "\"}"));
+                nodes.add(List.of(new Texts.CountedWords(documents)));
+            }
+            TextQuery query = paths.query("shoes", weights("a", 2, "b", 1), new TextQuery.Options(false, 2, 1, false, 5));
+            TextStatistics.maxForCount = 20 + random.nextInt(1000);
+            try
+            {
+                byte[][] ranked = new byte[2][];
+                byte[][] sums = new byte[2][];
+                for (boolean isForCount : new boolean[]{ false, true })
+                {
+                    TextStatistics sum = null;
+                    for (List<TextIndex> node : nodes)
+                    {
+                        TextStatistics ofNode = copy(TextStatistics.of(query, node, null, isForCount, steps -> {}), TextStatistics.serializer);
+                        if (sum == null)
+                            sum = ofNode;
+                        else
+                            sum.add(ofNode);
+                    }
+                    RankedText weights = RankedText.of(query, sum, false);
+                    chosen += weights.hasChosenWords() ? 1 : 0;
+                    ranked[isForCount ? 1 : 0] = bytes(weights, RankedText.serializer);
+                    named += sum.allTerms(0) != null ? 1 : 0;
+                    sum.leaveOutAllTerms();
+                    sums[isForCount ? 1 : 0] = bytes(sum, TextStatistics.serializer);
+                }
+                assertThat(ranked[1]).as("round %d", round).isEqualTo(ranked[0]);
+                assertThat(sums[1]).as("round %d", round).isEqualTo(sums[0]);
+            }
+            finally
+            {
+                TextStatistics.maxForCount = TextQuery.MAX_EXPANSIONS;
+            }
+        }
+        assertThat(chosen).isPositive();
+        assertThat(named).isBetween(1, 29);
+    }
+
+    /**
+     * @return a word with one or two other letters than "shoes", some of them much more often than others
+     */
+    private static String near(Random random)
+    {
+        char[] word = "shoes".toCharArray();
+        for (int i = 0; i < 2; i++)
+            word[1 + random.nextInt(4)] = (char) ('a' + (int) (26 * random.nextDouble() * random.nextDouble()));
+        return new String(word);
     }
 
     @Test
