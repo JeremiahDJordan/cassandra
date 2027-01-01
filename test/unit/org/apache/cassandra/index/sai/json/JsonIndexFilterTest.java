@@ -540,7 +540,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
                 return;
             case ENTRIES_RANKED:
                 JsonExpression ranked = expression(filter, BY_WORD);
-                RankedText words = RankedText.of(ranked.query().sort().search(), index().statistics(ranked.query().sort().search(), null, steps -> {}), true);
+                RankedText words = RankedText.of(ranked.query().sort().search(), index().statistics(ranked.query().sort().search(), null, null, steps -> {}), true);
                 Set<String> withWord = idsWithWord(accepted, "red");
                 assertThat(entries(ranked.withRankedText(words), ranges, withWord)).isEqualTo(inRanges(withWord, ranges));
                 return;

@@ -275,7 +275,7 @@ public final class TextModel
         public static Counts of(Search search, AbstractJsonIndex index, TableMetadata table)
         {
             TextQuery query = index.customExpressionFor(table, ByteBufferUtil.bytes("{\"sort\": " + search.withAllWords().sort() + '}')).query().sort().search();
-            TextStatistics statistics = index.statistics(query, null, steps -> {});
+            TextStatistics statistics = index.statistics(query, null, null, steps -> {});
             Counts counts = new Counts();
             for (int path = 0; path < query.pathCount(); path++)
             {

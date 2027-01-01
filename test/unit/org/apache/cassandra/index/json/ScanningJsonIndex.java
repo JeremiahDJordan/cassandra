@@ -47,6 +47,7 @@ import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
@@ -232,7 +233,7 @@ public class ScanningJsonIndex extends AbstractJsonIndex
      * Counts the live rows of this node, or of some partitions.
      */
     @Override
-    public TextStatistics statistics(TextQuery query, @Nullable List<AbstractBounds<PartitionPosition>> partitions, SearchLimit work)
+    public TextStatistics statistics(TextQuery query, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, SearchLimit work)
     {
         failIfWanted();
         searches.incrementAndGet();
@@ -257,7 +258,7 @@ public class ScanningJsonIndex extends AbstractJsonIndex
     }
 
     @Override
-    public ChosenWords chosenWords(RankedText ranked, @Nullable List<AbstractBounds<PartitionPosition>> partitions, SearchLimit work)
+    public ChosenWords chosenWords(RankedText ranked, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, SearchLimit work)
     {
         failIfWanted();
         try
@@ -282,7 +283,7 @@ public class ScanningJsonIndex extends AbstractJsonIndex
     }
 
     @Override
-    public FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work)
+    public FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable ReplicatedRanges replicated, SearchLimit work)
     {
         List<RowKey> keys = new ArrayList<>();
         forEachRow((key, row) -> {
