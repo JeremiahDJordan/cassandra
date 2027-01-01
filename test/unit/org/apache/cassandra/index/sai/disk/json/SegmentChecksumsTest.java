@@ -34,6 +34,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntFunction;
 
 import org.junit.BeforeClass;
 import org.junit.Rule;
@@ -463,17 +464,134 @@ public class SegmentChecksumsTest
         }
     }
 
+    /**
+     * To open the words reads nothing of their files. A verification and an import compare all pages, and find also the file of another build.
+     */
+    @Test
+    public void testComparedFilesOfWords() throws Exception
+    {
+        assumeTrue(chunkSize == PAGE);
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAPPED, isMapped);
+             TextPaths paths = new TextPaths(List.of(new TextPaths.Definition("t", "whitespace", null).withPositions())))
+        {
+            SegmentFiles files = filesOfWords(paths);
+            writeWords(files, paths, 20_000, row -> "w" + row % 3000 + " w" + row % 20 + (row % 2 == 0 ? " z w z" : ""));
+            SegmentFiles otherFiles = filesOfWords(paths);
+            writeWords(otherFiles, paths, 20_000, row -> "v" + (row ^ 1) % 3000 + " v" + (row ^ 1) % 20 + (row % 2 == 1 ? " z z v" : ""));
+            for (SegmentFiles.Component component : files.components())
+            {
+                if (!component.isOfText)
+                    continue;
+                Path path = files.file(component).toPath();
+                String name = path.getFileName().toString();
+                byte[] bytes = bytes(files, component);
+                for (int place : new int[]{ 0, bytes.length / 2, bytes.length - 1 })
+                {
+                    byte[] damaged = bytes.clone();
+                    damaged[place] ^= 1;
+                    Files.write(path, damaged);
+                    assertDamageIsCompared(files, name);
+                }
+                byte[] other = bytes(otherFiles, component);
+                assertThat(other).as(name).hasSameSizeAs(bytes).isNotEqualTo(bytes);
+                Files.write(path, other);
+                assertDamageIsCompared(files, name);
+                Files.write(path, bytes);
+            }
+            try (SegmentReader segment = new SegmentReader(files.forSearches()))
+            {
+                segment.compareChecksums();
+            }
+        }
+    }
+
+    private SegmentFiles filesOfWords(TextPaths paths) throws Exception
+    {
+        File directory = new File(folder.newFolder());
+        return new SegmentFiles(name -> new File(directory, name), "", Collections.emptySet(), paths);
+    }
+
+    private static void assertDamageIsCompared(SegmentFiles files, String name) throws Exception
+    {
+        try (SegmentReader segment = new SegmentReader(files.forSearches()))
+        {
+            segment.text();
+            assertThatThrownBy(segment::compareChecksums).as(name).isInstanceOf(CorruptSSTableException.class).hasMessageContaining(name);
+        }
+    }
+
+    /**
+     * A search in files that are too short fails with the name of the file, or finds everything if it doesn't need what is gone.
+     */
+    @Test
+    public void testWordsInFilesThatAreCutOff() throws Exception
+    {
+        assumeTrue(chunkSize == PAGE);
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAPPED, isMapped);
+             TextPaths paths = new TextPaths(List.of(new TextPaths.Definition("t", "whitespace", null))))
+        {
+            SegmentFiles files = filesOfWords(paths);
+            writeWords(files, paths, 20_000);
+            List<Object> expected = searchWords(files, paths);
+            for (SegmentFiles.Component component : files.components())
+            {
+                if (!component.isOfText)
+                    continue;
+                Path path = files.file(component).toPath();
+                String name = path.getFileName().toString();
+                byte[] bytes = Files.readAllBytes(path);
+                List<Integer> lengths = new ArrayList<>(List.of(0, 1, bytes.length / 2, bytes.length - 1));
+                for (int length = PAGE; length < bytes.length; length += Math.max(1, bytes.length / PAGE / 8) * PAGE)
+                    lengths.add(length);
+                int failed = 0;
+                for (int length : lengths)
+                {
+                    Files.write(path, Arrays.copyOf(bytes, length));
+                    try
+                    {
+                        assertThat(searchWords(files, paths)).as("%s cut to %d bytes", name, length).isEqualTo(expected);
+                    }
+                    catch (CorruptSSTableException e)
+                    {
+                        assertThat(e.getMessage()).contains(name);
+                        failed++;
+                    }
+                    assertThatThrownBy(() -> compareAll(files)).as("%s cut to %d bytes", name, length).isInstanceOf(CorruptSSTableException.class).hasMessageContaining(name);
+                }
+                assertThat(failed).as(name).isPositive();
+                Files.delete(path);
+                assertThatThrownBy(() -> searchWords(files, paths)).as(name).isInstanceOf(CorruptSSTableException.class).hasMessageContaining(name);
+                Files.write(path, bytes);
+            }
+        }
+    }
+
+    private static void compareAll(SegmentFiles files) throws Exception
+    {
+        try (SegmentReader segment = new SegmentReader(files.forSearches()))
+        {
+            segment.compareChecksums();
+        }
+    }
+
     private void writeWords(SegmentFiles files, TextPaths paths, int rows) throws Exception
+    {
+        writeWords(files, paths, rows, row -> {
+            StringBuilder text = new StringBuilder("w" + random.nextInt(3000));
+            for (int i = random.nextInt(20); i > 0; i--)
+                text.append(" w").append(random.nextInt(20));
+            return text.toString();
+        });
+    }
+
+    private static void writeWords(SegmentFiles files, TextPaths paths, int rows, IntFunction<String> texts) throws Exception
     {
         MemorySegment memory = new MemorySegment(new OpOrder(), BufferType.OFF_HEAP, Collections.emptySet(), paths);
         int[] map = new int[rows];
         RowNumbers numbers = new RowNumbers();
         for (int row = 0; row < rows; row++)
         {
-            StringBuilder text = new StringBuilder("w" + random.nextInt(3000));
-            for (int i = random.nextInt(20); i > 0; i--)
-                text.append(" w").append(random.nextInt(20));
-            map[row] = memory.add(ByteBufferUtil.bytes("{\"t\":\"" + text + "\"}"));
+            map[row] = memory.add(ByteBufferUtil.bytes("{\"t\":\"" + texts.apply(row) + "\"}"));
             numbers.set(map[row], row);
         }
         SegmentTextMerge words = new SegmentTextMerge(steps -> {});
