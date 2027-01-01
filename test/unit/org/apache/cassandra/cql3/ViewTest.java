@@ -43,6 +43,7 @@ import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.utils.FBUtilities;
+import org.assertj.core.api.Assertions;
 import org.awaitility.Awaitility;
 import org.jboss.byteman.contrib.bmunit.BMRule;
 import org.jboss.byteman.contrib.bmunit.BMRules;
@@ -764,5 +765,33 @@ public class ViewTest extends ViewAbstractTest
         }
 
         return execute("SELECT * FROM " + viewName);
+    }
+
+    @Test
+    public void testFilterThatFailsWrites() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k text, c text, v int, PRIMARY KEY (k, c))");
+        execute("USE " + keyspace());
+        executeNet("USE " + keyspace());
+
+        for (String filter : new String[]{ "k = '' AND c IS NOT NULL",
+                                           "k IN ('', 'a') AND c IS NOT NULL",
+                                           "k = null AND c IS NOT NULL",
+                                           "k IS NOT NULL AND c = null" })
+        {
+            Assertions.assertThatThrownBy(() -> createView("mv_refused", "CREATE MATERIALIZED VIEW %s AS SELECT * FROM %%s WHERE " + filter + " PRIMARY KEY (k, c)"))
+                      .as(filter)
+                      .isInstanceOf(InvalidQueryException.class);
+        }
+
+        // an empty clustering is valid
+        createView("mv_empty_clustering", "CREATE MATERIALIZED VIEW %s AS SELECT * FROM %%s WHERE k = 'key' AND c = '' PRIMARY KEY (k, c)");
+        execute("INSERT INTO %s (k, c, v) VALUES ('key', '', 1)");
+        assertRows(execute("SELECT v FROM %s"), row(1));
+
+        createTable("CREATE TABLE %s (k int, c vector<float, 2>, PRIMARY KEY (k, c))");
+        Assertions.assertThatThrownBy(() -> createView("mv_refused", "CREATE MATERIALIZED VIEW %s AS SELECT * FROM %%s WHERE k IS NOT NULL AND c IS NOT NULL AND GEO_DISTANCE(c, [1.0, 2.0]) < 100 PRIMARY KEY (c, k)"))
+                  .isInstanceOf(InvalidQueryException.class)
+                  .hasMessageContaining("has an unsupported restriction on a primary key column of its base table");
     }
 }

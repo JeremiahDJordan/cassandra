@@ -35,6 +35,7 @@ import org.apache.cassandra.cql3.selection.RawSelector;
 import org.apache.cassandra.cql3.selection.Selectable;
 import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
 import org.apache.cassandra.cql3.statements.StatementType;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.ReversedType;
@@ -341,6 +342,21 @@ public final class CreateViewStatement extends AlterSchemaStatement
 
         ViewMetadata view = new ViewMetadata(table.id, table.name, rawColumns.isEmpty(), whereClause, builder.build());
         view.metadata.validate();
+
+        // Each write to the base table builds this query to filter the view, and fails if the filter has, for example, an
+        // empty partition key or a null. The base table might not exist in the current schema when a schema is restored.
+        ColumnFamilyStore baseCfs = ColumnFamilyStore.getIfExists(table.id);
+        if (baseCfs != null)
+        {
+            try
+            {
+                new View(view, baseCfs).getReadQuery();
+            }
+            catch (UnsupportedOperationException e)
+            {
+                throw ire("Materialized view '%s' has an unsupported restriction on a primary key column of its base table", viewName);
+            }
+        }
 
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.views.with(view)));
     }
