@@ -16,15 +16,21 @@
 package org.apache.cassandra.index.json.search;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.transform.Transformation;
+import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.text.RankedText;
@@ -32,6 +38,7 @@ import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.plan.TopKProcessor;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
@@ -56,6 +63,11 @@ public final class JsonOrder implements SortedOrder
     final int fewRows;
     /** Of {@link org.apache.cassandra.index.json.text.TextStatistics#foundWords}, or {@link #UNKNOWN_WORDS}. */
     final long foundWords;
+    /** The same with the terms that match the patterns, for the nodes in {@link #countedRanges}, or {@code null}. */
+    @Nullable
+    private final JsonOrder withFoundWords;
+    /** See {@link StatisticsRound#countedRanges}. */
+    private final Map<InetAddressAndPort, ReplicatedRanges> countedRanges;
 
     public JsonOrder(JsonExpression expression)
     {
@@ -64,9 +76,30 @@ public final class JsonOrder implements SortedOrder
 
     JsonOrder(JsonExpression expression, int fewRows, long foundWords)
     {
+        this(expression, fewRows, foundWords, null, Collections.emptyMap());
+    }
+
+    JsonOrder(JsonExpression expression, int fewRows, long foundWords, @Nullable JsonOrder withFoundWords, Map<InetAddressAndPort, ReplicatedRanges> countedRanges)
+    {
         this.expression = expression;
         this.fewRows = fewRows;
         this.foundWords = foundWords;
+        this.withFoundWords = withFoundWords;
+        this.countedRanges = countedRanges;
+    }
+
+    @Override
+    public SortedOrder forReplica(InetAddressAndPort node, List<AbstractBounds<PartitionPosition>> ranges)
+    {
+        ReplicatedRanges counted = countedRanges.get(node);
+        if (withFoundWords == null || counted == null)
+            return this;
+        for (AbstractBounds<PartitionPosition> range : ranges)
+        {
+            if (!counted.contains(range))
+                return this;
+        }
+        return withFoundWords;
     }
 
     public static JsonOrder deserialize(JsonExpression expression, DataInputPlus in) throws IOException

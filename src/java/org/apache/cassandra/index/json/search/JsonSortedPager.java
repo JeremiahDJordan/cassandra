@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
 
@@ -30,6 +31,7 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadQuery;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.partitions.PartitionIterator;
@@ -44,6 +46,7 @@ import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.json.text.TextStatistics;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.net.MessagingService;
@@ -183,8 +186,14 @@ public final class JsonSortedPager extends SortedReadPager
         if (search.words().isEmpty())
             isExhausted = true;
         RankedText known = expression.rankedText();
-        if (isExhausted() || known != null && !known.needsWords())
+        if (isExhausted())
             return;
+        if (known != null && !known.needsWords())
+        {
+            // rows written since the first page can have words that weren't found for it
+            updateOrder();
+            return;
+        }
 
         boolean isLocal = page.self != null;
         PageRequests requests = new PageRequests(command, page.requestTime, page.readTracker);
@@ -199,6 +208,8 @@ public final class JsonSortedPager extends SortedReadPager
         }
 
         TextStatistics statistics = round.statistics();
+        // other nodes can answer the next question
+        Map<InetAddressAndPort, ReplicatedRanges> countedRanges = round.countedRanges();
         boolean countsAll = search.countsAllWords(statistics, PageLimit.maxStepsOnStartedWords());
         weigh(statistics, countsAll);
         // all words that match count unless they are too many, and then as well if the filter lets a few rows through, which can be read for less than the lists of many words
@@ -212,6 +223,11 @@ public final class JsonSortedPager extends SortedReadPager
         if (expression.rankedText().hasChosenWords())
             otherWords = otherWords(statistics, round);
         updateOrder();
+        if (!countedRanges.isEmpty())
+        {
+            JsonExpression withFoundWords = expression.withRankedText(expression.rankedText().withFoundWords(search, statistics));
+            order = new JsonOrder(expression, fewRows, foundWords, new JsonOrder(withFoundWords, fewRows, foundWords), countedRanges);
+        }
     }
 
     private OtherWords otherWords(TextStatistics statistics, StatisticsRound round)

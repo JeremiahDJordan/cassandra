@@ -666,6 +666,14 @@ public final class TextStatistics
     }
 
     /**
+     * @return whether the nodes have no other terms that stand for the word
+     */
+    boolean hasAllTerms(int word)
+    {
+        return !isCut(word) && !hasRest(rests[word]);
+    }
+
+    /**
      * @return about how many words match on the node that has the most, each once for a segment and path that has it. Of some partitions it can be fewer
      */
     public long foundWords()
