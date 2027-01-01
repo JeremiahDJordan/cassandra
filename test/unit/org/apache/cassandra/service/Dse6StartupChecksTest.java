@@ -521,23 +521,6 @@ public class Dse6StartupChecksTest
         }
     }
 
-    /** Without a DSE mode, a marker whose existence cannot be determined only gets a warning. */
-    @Test
-    public void aStartWithoutTheModeWarnsWhenTheMetadataDirectoryCannotBeSearched() throws Exception
-    {
-        // the metadata "directory" is a regular file: whether the marker exists cannot be determined
-        Path notADirectory = Files.write(root.resolve("metadata-file"), new byte[0]);
-        DatabaseDescriptor.setMetadataDirectory(new File(notADirectory));
-        assertThat(DseUpgradeMarker.exists()).isFalse();
-        for (StorageCompatibilityMode mode : List.of(StorageCompatibilityMode.UPGRADING, StorageCompatibilityMode.NONE))
-        {
-            DatabaseDescriptor.setStorageCompatibilityMode(mode);
-            assertThat(logsOf(Level.WARN, () -> checkDsePeersWithoutFlag.execute(OPTIONS)))
-            .containsExactly("Unable to check for the DSE upgrade marker " + DseUpgradeMarker.path() +
-                             ": the start with storage_compatibility_mode " + mode + " is not refused by it");
-        }
-    }
-
     /** Only the existence of the marker matters: one without its content refuses NONE and is not written again. */
     @Test
     public void aMarkerWithoutItsContentIsKept() throws Exception

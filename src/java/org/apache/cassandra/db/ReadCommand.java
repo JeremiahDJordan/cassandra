@@ -46,6 +46,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.statements.SelectOptions;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DataStorageSpec;
+import org.apache.cassandra.db.rows.RowPurger;
 import org.apache.cassandra.db.transform.BasePartitions;
 import org.apache.cassandra.db.transform.BaseRows;
 import org.apache.cassandra.db.guardrails.Threshold;
@@ -485,12 +486,12 @@ public abstract class ReadCommand extends AbstractReadQuery
     
     public DataLimits.Counter createLimitedCounter(boolean assumeLiveData)
     {
-        return limits().newCounter(nowInSec(), assumeLiveData, selectsFullPartition(), metadata().enforceStrictLiveness()).onlyCount();
+        return limits().newCounter(nowInSec(), assumeLiveData, selectsFullPartition(), metadata().rowPurger()).onlyCount();
     }
 
     public DataLimits.Counter createUnlimitedCounter(boolean assumeLiveData)
     {
-        return DataLimits.NONE.newCounter(nowInSec(), assumeLiveData, selectsFullPartition(), metadata().enforceStrictLiveness());
+        return DataLimits.NONE.newCounter(nowInSec(), assumeLiveData, selectsFullPartition(), metadata().rowPurger());
     }
 
     long indexSerializedSize(int version)
@@ -527,9 +528,9 @@ public abstract class ReadCommand extends AbstractReadQuery
     }
 
     @Override
-    public void validateSelectOptions(SelectOptions selectOptions, ClientState state)
+    public void validateSelectOptions(SelectOptions selectOptions, ClientState state, ConsistencyLevel consistency)
     {
-        selectOptions.validate(state, metadata(), limits().count(), IndexRegistry.obtain(metadata()), indexQueryPlan);
+        selectOptions.validate(state, metadata(), consistency, limits().count(), IndexRegistry.obtain(metadata()), indexQueryPlan);
     }
 
     /**
@@ -615,7 +616,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                 if (executionController.isTrackingRepairedStatus())
                 {
                     DataLimits.Counter limit =
-                    limits().newCounter(nowInSec(), false, selectsFullPartition(), metadata().enforceStrictLiveness());
+                    limits().newCounter(nowInSec(), false, selectsFullPartition(), metadata().rowPurger());
                     iterator = limit.applyTo(iterator);
                     // ensure that a consistent amount of repaired data is read on each replica. This causes silent
                     // overreading from the repaired data set, up to limits(). The extra data is not visible to
@@ -750,7 +751,7 @@ public abstract class ReadCommand extends AbstractReadQuery
     {
         class MetricRecording extends Transformation<UnfilteredRowIterator>
         {
-            private final boolean enforceStrictLiveness = metadata().enforceStrictLiveness();
+            private final RowPurger rowPurger = metadata().rowPurger();
 
             private int liveRows = 0;
             private int lastReportedLiveRows = 0;
@@ -798,7 +799,7 @@ public abstract class ReadCommand extends AbstractReadQuery
                     }
                 }
 
-                if (row.hasLiveData(ReadCommand.this.nowInSec(), enforceStrictLiveness))
+                if (row.hasLiveData(ReadCommand.this.nowInSec(), rowPurger))
                     ++liveRows;
                 else if (!row.primaryKeyLivenessInfo().isLive(ReadCommand.this.nowInSec())
                         && row.hasDeletion(ReadCommand.this.nowInSec())
@@ -1020,6 +1021,7 @@ public abstract class ReadCommand extends AbstractReadQuery
     /**
      *  A transformation used for simulating slow queries by tests.
      */
+    @VisibleForTesting
     private static class DelayInjector extends Transformation<UnfilteredRowIterator>
     {
         @Override
@@ -1091,7 +1093,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             {
                 super(nowInSec(), cfs.gcBefore(nowInSec()), controller.oldestUnrepairedTombstone(),
                       cfs.onlyPurgeRepairedTombstones(),
-                      iterator.metadata().enforceStrictLiveness());
+                      iterator.metadata().rowPurger());
             }
 
             protected LongPredicate getPurgeEvaluator()
@@ -1425,7 +1427,11 @@ public abstract class ReadCommand extends AbstractReadQuery
                                                           metadata, nowInSec, columnFilter, rowFilter, limits, indexQueryPlan);
         }
 
-        private @Nullable IndexMetadata deserializeIndexMetadata(DataInputPlus in, int version, TableMetadata metadata) throws IOException
+        /**
+         * @return the index the command was built with, or {@code null} if this node does not know that index yet
+         */
+        @Nullable
+        private IndexMetadata deserializeIndexMetadata(DataInputPlus in, int version, TableMetadata metadata) throws IOException
         {
             try
             {

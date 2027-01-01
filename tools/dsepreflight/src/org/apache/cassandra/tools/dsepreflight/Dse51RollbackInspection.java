@@ -36,6 +36,7 @@ import java.util.regex.Pattern;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Sets;
 
 import org.apache.cassandra.auth.CassandraAuthorizer;
 import org.apache.cassandra.db.Directories;
@@ -60,6 +61,7 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.service.DseStartupChecks;
 import org.apache.cassandra.service.DseUpgradeMarker;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
@@ -102,18 +104,14 @@ final class Dse51RollbackInspection
      * tool does not load {@code SystemKeyspace}).
      */
     @VisibleForTesting
-    static final Set<String> OWN_SYSTEM_TABLES = Set.of(SystemKeyspace.PAXOS_REPAIR_HISTORY,
-                                                        SystemKeyspace.PAXOS_REPAIR_STATE, SystemKeyspace.PEERS_V2,
-                                                        SystemKeyspace.PEER_EVENTS_V2,
-                                                        SystemKeyspace.SSTABLE_ACTIVITY_V2,
-                                                        SystemKeyspace.TABLE_ESTIMATES,
-                                                        SystemKeyspace.AVAILABLE_RANGES_V2,
-                                                        SystemKeyspace.TRANSFERRED_RANGES_V2,
-                                                        SystemKeyspace.VIEW_BUILDS_IN_PROGRESS,
-                                                        SystemKeyspace.REPAIRS, SystemKeyspace.TOP_PARTITIONS);
+    static final Set<String> OWN_SYSTEM_TABLES = Sets.union(DseStartupChecks.SYSTEM_TABLES_DSE_LACKS,
+                                                            // DSE 6 has these
+                                                            Set.of(SystemKeyspace.VIEW_BUILDS_IN_PROGRESS,
+                                                                   SystemKeyspace.REPAIRS));
     /** This software's tables of {@code system_schema}, which DSE 5.1 does not have. */
     @VisibleForTesting
-    static final Set<String> OWN_SCHEMA_TABLES = Set.of(SchemaKeyspaceTables.COLUMN_MASKS);
+    static final Set<String> OWN_SCHEMA_TABLES = Set.of(SchemaKeyspaceTables.COLUMN_MASKS,
+                                                        SchemaKeyspaceTables.HIDDEN_COLUMNS);
     /** The keyspaces whose tables DSE 5.1 defines in its code, and writes the definitions of to system_schema. */
     private static final List<String> LOCAL_KEYSPACES = List.of(SchemaConstants.SYSTEM_KEYSPACE_NAME,
                                                                 SchemaConstants.SCHEMA_KEYSPACE_NAME);
@@ -126,7 +124,6 @@ final class Dse51RollbackInspection
     private static final Pattern TRANSACTION_LOG = Pattern.compile(".*_txn_.*\\.log");
     /** An SAI component: {@code SAI+} in its name, or {@code SAI_} for version aa. */
     private static final Pattern SAI_COMPONENT = Pattern.compile(".*-SAI[+_][^-]*");
-    static final Path DEFAULT_SAVED_CACHES = NodeLayout.DSE_STORAGE_DIR.resolve("saved_caches");
     /**
      * The tables of {@code system} that a start of HCD 2.0 refused after the drain writes to, so that such a start
      * does not block the rollback: the restore replaces them, or DSE 5.1 does not have them. In place, the removal of
@@ -252,7 +249,7 @@ final class Dse51RollbackInspection
                                                       ", so the directories are DSE's defaults or those given"));
         List<String> assumed = new ArrayList<>(layout.defaultsAssumed);
         if (savedCachesOption == null && configuredSavedCaches() == null)
-            assumed.add("saved_caches_directory: " + DEFAULT_SAVED_CACHES);
+            assumed.add("saved_caches_directory: " + layout.storageDirectory.resolve("saved_caches"));
         if (!assumed.isEmpty())
             findings.add(info("DEFAULTS_ASSUMED", "DSE's cassandra.yaml does not set these directories, DSE's " +
                                                   "defaults are assumed: " + list(assumed)));
@@ -263,7 +260,7 @@ final class Dse51RollbackInspection
         if (savedCachesOption != null)
             return savedCachesOption;
         String configured = configuredSavedCaches();
-        return new File(configured == null ? DEFAULT_SAVED_CACHES : Path.of(configured));
+        return new File(configured == null ? layout.storageDirectory.resolve("saved_caches") : Path.of(configured));
     }
 
     /** The {@code saved_caches_directory} of DSE's cassandra.yaml, null when unset or empty. */

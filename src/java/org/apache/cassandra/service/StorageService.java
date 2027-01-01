@@ -86,6 +86,10 @@ import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.RateLimiter;
 import com.google.common.util.concurrent.Uninterruptibles;
+
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
+import org.apache.cassandra.repair.autorepair.AutoRepair;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -110,7 +114,6 @@ import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DseCompatibilityConfig;
 import org.apache.cassandra.config.DurationSpec;
-import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
@@ -121,10 +124,12 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.guardrails.GuardrailsConfig;
 import org.apache.cassandra.db.guardrails.GuardrailsConfigProvider;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.dht.IPartitioner;
@@ -188,6 +193,7 @@ import org.apache.cassandra.repair.RepairCoordinator;
 import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.nodes.Dse6TruncationRecords;
 import org.apache.cassandra.nodes.Nodes;
+import org.apache.cassandra.repair.autorepair.AutoRepairUtils;
 import org.apache.cassandra.repair.messages.RepairOption;
 import org.apache.cassandra.schema.CompactionParams.TombstoneOption;
 import org.apache.cassandra.schema.DseSystemKeyspaces;
@@ -224,7 +230,6 @@ import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MBeanWrapper;
-import org.apache.cassandra.utils.MD5Digest;
 import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.Throwables;
@@ -276,11 +281,13 @@ import static org.apache.cassandra.index.SecondaryIndexManager.isIndexColumnFami
 import static org.apache.cassandra.io.util.FileUtils.ONE_MIB;
 import static org.apache.cassandra.net.NoPayload.noPayload;
 import static org.apache.cassandra.net.Verb.REPLICATION_DONE_REQ;
+import static org.apache.cassandra.locator.InetAddressAndPort.stringify;
 import static org.apache.cassandra.service.ActiveRepairService.ParentRepairStatus;
 import static org.apache.cassandra.service.ActiveRepairService.repairCommandExecutor;
 import static org.apache.cassandra.service.StorageService.Mode.DECOMMISSIONED;
 import static org.apache.cassandra.service.StorageService.Mode.DECOMMISSION_FAILED;
 import static org.apache.cassandra.service.StorageService.Mode.JOINING_FAILED;
+import static org.apache.cassandra.service.StorageService.Mode.NORMAL;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
@@ -411,7 +418,12 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public RangesAtEndpoint getReplicas(String keyspaceName, InetAddressAndPort endpoint)
     {
-        return Keyspace.open(keyspaceName).getReplicationStrategy().getAddressReplicas(endpoint);
+        return getReplicas(Keyspace.open(keyspaceName).getReplicationStrategy(), endpoint);
+    }
+
+    public RangesAtEndpoint getReplicas(AbstractReplicationStrategy replicationStrategy, InetAddressAndPort endpoint)
+    {
+        return replicationStrategy.getAddressReplicas(endpoint);
     }
 
     public List<Range<Token>> getLocalRanges(String ks)
@@ -485,7 +497,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     /* Used for tracking drain progress */
     private volatile int totalCFs, remainingCFs;
 
-    private static final AtomicInteger nextRepairCommand = new AtomicInteger();
+    public static final AtomicInteger nextRepairCommand = new AtomicInteger();
 
     private final List<IEndpointLifecycleSubscriber> lifecycleSubscribers = new CopyOnWriteArrayList<>();
 
@@ -632,6 +644,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             Gossiper.instance.forceNewerGeneration();
             Gossiper.instance.start((int) (currentTimeMillis() / 1000));
             gossipActive = true;
+
+            // Publish any index status changes made while gossip was disabled
+            IndexStatusManager.instance.republishLocalIndexStatus();
         }
     }
 
@@ -1400,6 +1415,14 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             if (dataAvailable)
             {
                 finishJoiningRing(shouldBootstrap, bootstrapTokens);
+                AutoRepairConfig repairConfig = DatabaseDescriptor.getAutoRepairConfig();
+                // this node might have just bootstrapped; check if we should run repair immediately
+                if (shouldBootstrap && repairConfig.isAutoRepairSchedulingEnabled())
+                {
+                    for (AutoRepairConfig.RepairType rType : AutoRepairConfig.RepairType.values())
+                        if (repairConfig.isAutoRepairEnabled(rType) && repairConfig.getForceRepairNewNode(rType))
+                            AutoRepairUtils.setForceRepairNewNode(rType);
+                }
                 // remove the existing info about the replaced node.
                 if (!current.isEmpty())
                 {
@@ -1506,6 +1529,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         setTokens(tokens);
 
         assert getTokenMetadata().sortedTokens().size() > 0;
+
+        doAutoRepairSetup();
     }
 
     @VisibleForTesting
@@ -1529,6 +1554,24 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             authSetupComplete = true;
         }
     }
+
+    public void doAutoRepairSetup()
+    {
+        if (!CassandraRelevantProperties.AUTOREPAIR_ENABLE.getBoolean())
+        {
+            logger.info("Auto-repair service is disabled via JVM property, skipping setup");
+            return;
+        }
+
+        AutoRepairService.setup();
+        if (DatabaseDescriptor.getAutoRepairConfig().isAutoRepairSchedulingEnabled())
+        {
+            logger.info("Enabling auto-repair scheduling");
+            AutoRepair.instance.setup();
+            logger.info("AutoRepair setup complete!");
+        }
+    }
+
 
     public boolean isAuthSetupComplete()
     {
@@ -3211,6 +3254,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     {
         Set<Token> tokensToUpdateInMetadata = new HashSet<>();
         Set<Token> tokensToUpdateInSystemKeyspace = new HashSet<>();
+        Multimap<InetAddressAndPort, Token> epToTokenCopy = null;
 
         for (final Token token : tokens)
         {
@@ -3237,7 +3281,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
                 // currentOwner is no longer current, endpoint is.  Keep track of these moves, because when
                 // a host no longer has any tokens, we'll want to remove it.
-                Multimap<InetAddressAndPort, Token> epToTokenCopy = getTokenMetadata().getEndpointToTokenMapForReading();
+                if (epToTokenCopy == null)
+                    epToTokenCopy = getTokenMetadata().getEndpointToTokenMapForReading();
                 epToTokenCopy.get(currentOwner).remove(token);
                 if (epToTokenCopy.get(currentOwner).isEmpty())
                     endpointsToRemove.add(currentOwner);
@@ -4154,16 +4199,6 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         return FileUtils.getCanonicalPath(DatabaseDescriptor.getSavedCachesLocation());
     }
 
-    private List<String> stringify(Iterable<InetAddressAndPort> endpoints, boolean withPort)
-    {
-        List<String> stringEndpoints = new ArrayList<>();
-        for (InetAddressAndPort ep : endpoints)
-        {
-            stringEndpoints.add(ep.getHostAddress(withPort));
-        }
-        return stringEndpoints;
-    }
-
     public int getCurrentGenerationNumber()
     {
         return Gossiper.instance.getCurrentGenerationNumber(FBUtilities.getBroadcastAddressAndPort());
@@ -4318,14 +4353,6 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         return status.statusCode;
     }
 
-    public List<Pair<String, String>> getPreparedStatements()
-    {
-        List<Pair<String, String>> statements = new ArrayList<>();
-        for (Entry<MD5Digest, QueryHandler.Prepared> e : QueryProcessor.instance.getPreparedStatements().entrySet())
-            statements.add(Pair.create(e.getKey().toString(), e.getValue().statement.getRawCQLStatement()));
-        return statements;
-    }
-
     @Override
     public void dropPreparedStatements(boolean memoryOnly)
     {
@@ -4361,7 +4388,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         for (ColumnFamilyStore cfs : getValidColumnFamilies(false, false, keyspaceName, tableNames))
         {
             CompactionManager.AllSSTableOpStatus oneStatus = cfs.relocateSSTables(jobs);
-            if (oneStatus != CompactionManager.AllSSTableOpStatus.SUCCESSFUL)
+            if (oneStatus.statusCode > status.statusCode)
                 status = oneStatus;
         }
         logger.info("Completed {} with status {}", OperationType.RELOCATE, status);
@@ -5420,7 +5447,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             // So checking tokenMetadata.isLeaving in addition means that on step 5 we now fail the isLeaving check
             // (cleared by the restart in step 2, and step 4 never reached startLeaving) and truncate transferred ranges
             boolean resumingInFlightDecommission = getTokenMetadata().isLeaving(FBUtilities.getBroadcastAddressAndPort())
-                                                   && operationMode != Mode.NORMAL;
+                                                   && operationMode != NORMAL;
 
             // We reset transferred ranges upon starting a new decommission so that we fully stream
             // anything written since a previous attempt, which may not have been persisted to a pending endpoint.
@@ -6297,6 +6324,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             CommitLog.instance.shutdownBlocking();
 
+            AutoRepair.instance.shutdownBlocking();
+
             // wait for miscellaneous tasks like sstable and commitlog segment deletion
             ColumnFamilyStore.shutdownPostFlushExecutor();
 
@@ -6598,6 +6627,50 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public Map<String, String> getViewBuildStatusesWithPort(String keyspace, String view)
     {
         return getViewBuildStatuses(keyspace, view, true);
+    }
+
+    @Override
+    public String rebuildMaterializedView(String keyspace, String table, List<String> views)
+    {
+        DseUpgradeGuards.refuseWhileUpgrading("rebuild_view");
+        if (views == null)
+            views = Collections.emptyList();
+        if (!isJoined())
+            throw new IllegalStateException("rebuild_view needs the node to have joined the ring");
+
+        TableMetadata metadata = Schema.instance.getTableMetadata(keyspace, table);
+        if (metadata == null)
+            throw new IllegalArgumentException(String.format("Unknown table %s.%s", keyspace, table));
+        if (metadata.isView())
+            throw new IllegalArgumentException("Expected table name, but got materialized view: " + table);
+
+        List<View> rebuilt = new ArrayList<>();
+        for (View view : Keyspace.open(keyspace).viewManager.forTable(metadata.id))
+        {
+            if (views.isEmpty() || views.contains(view.name))
+                rebuilt.add(view);
+        }
+        for (String name : views)
+        {
+            boolean found = false;
+            for (View view : rebuilt)
+                found |= view.name.equals(name);
+            if (!found)
+                throw new IllegalArgumentException(String.format("%s.%s doesn't have materialized view %s",
+                                                                 keyspace, table, name));
+        }
+        if (rebuilt.isEmpty())
+            throw new IllegalArgumentException("No views to rebuild.");
+
+        List<String> names = new ArrayList<>(rebuilt.size());
+        for (View view : rebuilt)
+        {
+            view.forceRebuild();
+            names.add(keyspace + '.' + view.name);
+        }
+        String started = String.format("Start rebuilding %d materialized views: %s", rebuilt.size(), names);
+        logger.info(started);
+        return started;
     }
 
     public void setDynamicUpdateInterval(int dynamicUpdateInterval)
@@ -7977,6 +8050,20 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     }
 
     @Override
+    public long getNativeTransportAuthTimeoutMillis()
+    {
+        return DatabaseDescriptor.nativeTransportAuthTimeout();
+    }
+
+    @Override
+    public void setNativeTransportAuthTimeoutMillis(long timeoutMillis)
+    {
+        long previous = DatabaseDescriptor.nativeTransportAuthTimeout();
+        DatabaseDescriptor.setNativeTransportAuthTimeout(timeoutMillis);
+        logger.info("Changed native_transport_auth_timeout from {}ms to {}ms", previous, timeoutMillis);
+    }
+
+    @Override
     public boolean getEnforceNativeDeadlineForHints()
     {
         return DatabaseDescriptor.getEnforceNativeDeadlineForHints();
@@ -8013,6 +8100,29 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     }
 
     @Override
+    public String getNewFeaturePeerVersionCheck()
+    {
+        return DatabaseDescriptor.getNewFeaturePeerVersionCheck().name();
+    }
+
+    @Override
+    public void setNewFeaturePeerVersionCheck(String value)
+    {
+        Config.NewFeaturePeerVersionCheck check;
+        try
+        {
+            check = Config.NewFeaturePeerVersionCheck.valueOf(value);
+        }
+        catch (IllegalArgumentException | NullPointerException e)
+        {
+            throw new IllegalArgumentException("Invalid new_feature_peer_version_check " + value + ", expected one of " +
+                                               Arrays.toString(Config.NewFeaturePeerVersionCheck.values()));
+        }
+        DatabaseDescriptor.setNewFeaturePeerVersionCheck(check);
+        logger.info("new_feature_peer_version_check set to {}", check);
+    }
+
+    @Override
     public void setPaxosRepairRaceWait(boolean paxosRepairRaceWait)
     {
         DatabaseDescriptor.setPaxosRepairRaceWait(paxosRepairRaceWait);
@@ -8022,5 +8132,44 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public boolean getPaxosRepairRaceWait()
     {
         return DatabaseDescriptor.getPaxosRepairRaceWait();
+    }
+
+    @Override
+    public List<String> getTablesForKeyspace(String keyspace)
+    {
+        return Keyspace.open(keyspace).getColumnFamilyStores().stream().map(cfs -> cfs.name).collect(Collectors.toList());
+    }
+
+    @Override
+    public List<String> mutateSSTableRepairedState(boolean repaired, boolean preview, String keyspace, List<String> tableNames)
+    {
+        Map<String, ColumnFamilyStore> tables =  Keyspace.open(keyspace).getColumnFamilyStores()
+                                                         .stream().collect(Collectors.toMap(c -> c.name, c -> c));
+        for (String tableName : tableNames)
+        {
+            if (!tables.containsKey(tableName))
+                throw new RuntimeException("Table " + tableName + " does not exist in keyspace " + keyspace);
+        }
+
+        // only select SSTables that are unrepaired when repaired is true and vice versa
+        Predicate<SSTableReader> predicate = sst -> repaired != sst.isRepaired();
+
+        // mutate SSTables
+        long repairedAt = !repaired ? 0 : currentTimeMillis();
+        List<String> sstablesTouched = new ArrayList<>();
+        for (String tableName : tableNames)
+        {
+            ColumnFamilyStore table = tables.get(tableName);
+            Set<SSTableReader> result = table.runWithCompactionsDisabled(() -> {
+                Set<SSTableReader> sstables = table.getLiveSSTables().stream().filter(predicate).collect(Collectors.toSet());
+                if (!preview)
+                    table.mutateRepairedWithLock(sstables, repairedAt, null, false);
+                return sstables;
+            }, predicate, OperationType.ANTICOMPACTION, true, false, true, TableOperation.StopTrigger.ANTICOMPACTION);
+            if (result == null)
+                throw new RuntimeException("Unable to cancel in-progress compactions for " + keyspace + '.' + tableName + ". Usually retrying will work.");
+            sstablesTouched.addAll(result.stream().map(sst -> sst.descriptor.baseFile().name()).collect(Collectors.toList()));
+        }
+        return sstablesTouched;
     }
 }

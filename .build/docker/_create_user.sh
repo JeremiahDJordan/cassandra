@@ -44,12 +44,28 @@ if grep "^ID=" /etc/os-release | grep -q 'debian\|ubuntu' ; then
    gpasswd -a ${username} sudo >/dev/null
 else
    adduser --no-create-home --uid $uid ${username}
+   # /etc/shadow has mode 0000 here, and an AppArmor profile of the host can keep sudo's account check from reading it
+   chmod u+r /etc/shadow
 fi
 
 # sudo priviledges
 echo "${username} ALL=(root) NOPASSWD:ALL" > /etc/sudoers.d/${username}
 chmod 0440 /etc/sudoers.d/${username}
 mkdir -p ${BUILD_HOME}/docker ${DIST_DIR} ${BUILD_HOME}/.ssh
+
+# rsync in cached maven dependencies
+# MAVEN_REPOSITORY_READY says that the mounted repository has them already, owned by the user
+if [ "${MAVEN_REPOSITORY_READY}" != "yes" ] ; then
+   echo "Syncing maven dependencies"
+   rsync -a /home/image-cache/.m2/repository/ ${BUILD_HOME}/.m2/repository/
+   chown -R ${username}:${username} ${BUILD_HOME}/.m2
+fi
+# only the accord submodule is built with gradle
+if [ -f ${CASSANDRA_DIR}/.build/build-accord.xml ] ; then
+   echo "Copying gradle wrapper"
+   cp -a /home/image-cache/.gradle ${BUILD_HOME}/
+   chown -R ${username}:${username} ${BUILD_HOME}/.gradle
+fi
 
 # we need to make SSH less strict to prevent various dtests from failing when they attempt to
 # git clone a given commit/tag/etc

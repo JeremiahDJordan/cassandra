@@ -456,11 +456,16 @@ public class StatementRestrictions
                     if (!forView)
                         throw invalidRequest("Unsupported restriction: %s", relation);
 
-                    notNullColumnsBuilder.addAll(relation.toRestriction(table, boundNames, indexHints).getColumnDefs());
+                    notNullColumnsBuilder.addAll(relation.toRestriction(table, boundNames, indexRegistry, indexHints)
+                                                         .getColumnDefs());
                 }
                 else
                 {
-                    Restriction restriction = relation.toRestriction(table, boundNames, indexHints);
+                    Restriction restriction = relation.toRestriction(table, boundNames, indexRegistry, indexHints);
+
+                    // a view's filter is prepared without indexes, which LIKE and : need
+                    if (forView && (relation.isLIKE() || relation.operator() == Operator.ANALYZER_MATCHES))
+                        throw invalidRequest("%s is not supported in the filter of a materialized view", relation);
 
                     if (relation.isLIKE() && (!type.allowUseOfSecondaryIndices() || !restriction.hasSupportingIndex(indexRegistry, indexHints)))
                     {
@@ -697,7 +702,11 @@ public class StatementRestrictions
                     if (vectorColumn.isPresent())
                     {
                         var vc = vectorColumn.get();
-                        var hasIndex = indexRegistry.listNotExcludedIndexes(indexHints).stream().anyMatch(i -> i.dependsOn(vc));
+                        // a view's filter is prepared without indexes
+                        var hasIndex = indexRegistry != null
+                                       && indexRegistry.listNotExcludedIndexes(indexHints)
+                                                       .stream()
+                                                       .anyMatch(i -> i.dependsOn(vc));
                         var isBoundedANN = nonPrimaryKeyRestrictions.restrictions().stream().anyMatch(SingleRestriction::isBoundedAnn);
                         var isIndexBasedOrdering = nonPrimaryKeyRestrictions.restrictions().stream().anyMatch(SingleRestriction::isIndexBasedOrdering);
                         if (hasIndex)
@@ -723,7 +732,10 @@ public class StatementRestrictions
                 filterRestrictionsBuilder.add(nonPrimaryKeyRestrictions);
             }
 
-            if (usesSecondaryIndexing)
+            // An index query can't read a set of partitions given by an IN on the partition key. That doesn't apply
+            // when the partition key restrictions are only part of the row filter of a key range query (a partially
+            // restricted partition key, or a disjunction), e.g. an SAI index serving "pk_component IN (...)".
+            if (usesSecondaryIndexing && !isKeyRange)
                 checkFalse(partitionKeyRestrictions.hasIN(), INDEX_WITH_IN_ON_PK_MESSAGE);
 
             ImmutableList.Builder<StatementRestrictions> children = ImmutableList.builder();

@@ -33,7 +33,7 @@
     <property name="debuglevel" value="source,lines,vars"/>
 
     <!-- default version and SCM information -->
-    <property name="base.version" value="5.0.7.0"/>
+    <property name="base.version" value="5.0.10.0"/>
     <property name="scm.connection" value="scm:git:ssh://git@github.com:datastax/cassandra.git"/>
     <property name="scm.developerConnection" value="scm:git:ssh://git@github.com:datastax/cassandra.git"/>
     <property name="scm.url" value="scm:git:ssh://git@github.com:datastax/cassandra.git"/>
@@ -704,22 +704,207 @@
         </javac>
     </target>
 
+    <!--
+        With -Dbuild.parallel=true the main classes are compiled in parts at the same time, in one JVM, and then the test
+        classes, with the tools and the main jar made next to them. A part writes the classes of its own packages only, and
+        finds the others through the source path. The targets that make them otherwise run afterwards and find them up to
+        date.
+
+        A package belongs to one part: javac finds the classes that share a source file with another one, and duplicate
+        classes, only among the files it is given. Each last part takes the packages that no other part names.
+    -->
+    <property name="main.part.1" value="org/apache/cassandra/db/**"/>
+    <property name="main.part.2" value="org/apache/cassandra/cql3/**,org/apache/cassandra/schema/**,org/apache/cassandra/service/**"/>
+    <property name="main.part.3" value="org/apache/cassandra/index/**,org/apache/cassandra/io/**,org/apache/cassandra/net/**,org/apache/cassandra/transport/**"/>
+    <!-- every benchmark, as JMH writes one list of them -->
+    <property name="test.part.jmh" value="**/org/apache/cassandra/test/microbench/**,**/org/apache/cassandra/db/tries/**"/>
+    <property name="test.part.1" value="org/apache/cassandra/db/**"/>
+    <property name="test.part.2" value="org/apache/cassandra/cql3/**,org/apache/cassandra/tools/**"/>
+    <property name="test.part.3" value="org/apache/cassandra/index/**"/>
+    <property name="test.part.4" value="org/apache/cassandra/distributed/**,org/apache/cassandra/simulator/**"/>
+    <property name="test.part.5" value="org/apache/cassandra/io/**,org/apache/cassandra/net/**,org/apache/cassandra/repair/**,org/apache/cassandra/service/**,org/apache/cassandra/transport/**"/>
+
+    <!-- the annotation processors that javac finds on the class path of the main and of the test classes -->
+    <property name="compiler.hints.processor" value="net.nicoulaj.compilecommand.CompileCommandProcessor"/>
+    <property name="jmh.processor" value="org.openjdk.jmh.generators.BenchmarkProcessor"/>
+
+    <macrodef name="javac-part">
+        <attribute name="name"/>
+        <attribute name="destdir"/>
+        <attribute name="srcs"/>
+        <attribute name="includes" default="**"/>
+        <attribute name="excludes" default=""/>
+        <attribute name="sourcepath" default="@{srcs}"/>
+        <attribute name="classpath" default="parallel.classpath"/>
+        <attribute name="antruntime" default="false"/>
+        <attribute name="processor" default="${compiler.hints.processor}"/>
+        <sequential>
+            <!-- not the classes in destdir: another part may be writing them -->
+            <javac debug="true" debuglevel="${debuglevel}" encoding="utf-8" destdir="@{destdir}" includeDestClasses="false"
+                   includeantruntime="@{antruntime}" source="${ant.java.version}" target="${ant.java.version}"
+                   includes="@{includes}" excludes="@{excludes}" sourcepathref="@{sourcepath}">
+                <src refid="@{srcs}"/>
+                <classpath refid="@{classpath}"/>
+                <compilerarg value="-implicit:none"/>
+                <compilerarg value="-XDignore.symbol.file"/>
+                <compilerarg line="${jdk11plus-javac-exports}"/>
+                <compilerarg value="-processor"/>
+                <compilerarg value="@{processor}"/>
+                <compilerarg value="-Acompile.command.file.output.path=META-INF/hotspot_compiler.@{name}"/>
+            </javac>
+        </sequential>
+    </macrodef>
+
+    <!-- the compiler hints of the parts in one sorted file, as the processor writes it for a compile in one part -->
+    <macrodef name="merge-compiler-hints">
+        <attribute name="dir"/>
+        <sequential>
+            <concat destfile="@{dir}/META-INF/hotspot_compiler">
+                <fileset dir="@{dir}/META-INF" includes="hotspot_compiler.*"/>
+                <filterchain>
+                    <sortfilter/>
+                    <uniqfilter/>
+                </filterchain>
+            </concat>
+            <delete>
+                <fileset dir="@{dir}/META-INF" includes="hotspot_compiler.*"/>
+            </delete>
+        </sequential>
+    </macrodef>
+
+    <target name="_main-resources" depends="_createVersionPropFile">
+        <copy todir="${build.classes.main}">
+            <fileset dir="${build.src.resources}" />
+        </copy>
+    </target>
+
+    <target name="_build-parallel" if="${build.parallel}">
+        <path id="parallel.main.src">
+            <pathelement location="${build.src.java}"/>
+            <pathelement location="${build.src.gen-java}"/>
+        </path>
+        <path id="parallel.test.src">
+            <pathelement location="${test.anttasks.src}"/>
+            <pathelement location="${test.unit.src}"/>
+            <pathelement location="${test.long.src}"/>
+            <pathelement location="${test.burn.src}"/>
+            <pathelement location="${test.memory.src}"/>
+            <pathelement location="${test.microbench.src}"/>
+            <pathelement location="${test.distributed.src}"/>
+            <pathelement location="${test.simulator.src}"/>
+            <pathelement location="${test.simulator-asm.src}"/>
+            <pathelement location="${test.simulator-bootstrap.src}"/>
+            <pathelement location="${test.simulator-test.src}"/>
+        </path>
+        <path id="parallel.test.sourcepath">
+            <path refid="parallel.test.src"/>
+            <pathelement location="${fqltool.build.src}"/>
+            <pathelement location="${dsepreflight.build.src}"/>
+        </path>
+        <!-- without the directory that the parts write to -->
+        <path id="parallel.classpath">
+            <fileset dir="${build.dir.lib}" includes="**/*.jar"/>
+        </path>
+        <path id="parallel.test.classpath">
+            <pathelement location="${build.classes.main}"/>
+            <path refid="parallel.classpath"/>
+            <fileset dir="${test.lib}/jars" includes="**/*.jar" excludes="**/ant-*.jar"/>
+        </path>
+        <parallel>
+            <javac-part name="1" destdir="${build.classes.main}" srcs="parallel.main.src" includes="${main.part.1}"/>
+            <javac-part name="2" destdir="${build.classes.main}" srcs="parallel.main.src" includes="${main.part.2}"/>
+            <javac-part name="3" destdir="${build.classes.main}" srcs="parallel.main.src" includes="${main.part.3}"/>
+            <javac-part name="4" destdir="${build.classes.main}" srcs="parallel.main.src"
+                        excludes="${main.part.1},${main.part.2},${main.part.3}"/>
+            <antcall target="_simulator-asm_build"/>
+            <antcall target="_simulator-bootstrap_build"/>
+            <sequential>
+                <fail message="A benchmark outside the packages of test.part.jmh in build.xml: add its package there">
+                    <condition>
+                        <resourcecount when="greater" count="0">
+                            <union>
+                                <fileset dir="${test.dir}" includes="**/*Bench.java" excludes="${test.part.jmh}"/>
+                                <fileset dir="${test.dir}" includes="**/*.java" excludes="${test.part.jmh}">
+                                    <contains text="org.openjdk.jmh.annotations."/>
+                                </fileset>
+                            </union>
+                        </resourcecount>
+                    </condition>
+                </fail>
+                <concat destfile="${build.dir}/other-processors.txt" force="true">
+                    <restrict>
+                        <union>
+                            <archives>
+                                <zips>
+                                    <fileset dir="${build.dir.lib}" includes="**/*.jar"/>
+                                    <fileset dir="${test.lib}/jars" includes="**/*.jar" excludes="**/ant-*.jar"/>
+                                </zips>
+                            </archives>
+                            <fileset dir="${build.src.resources}"/>
+                        </union>
+                        <name name="META-INF/services/javax.annotation.processing.Processor" xmlns="antlib:org.apache.tools.ant.types.resources.selectors"/>
+                    </restrict>
+                    <filterchain>
+                        <striplinecomments>
+                            <comment value="#"/>
+                        </striplinecomments>
+                        <linecontains negate="true">
+                            <contains value="${compiler.hints.processor}"/>
+                        </linecontains>
+                        <linecontains negate="true">
+                            <contains value="${jmh.processor}"/>
+                        </linecontains>
+                        <ignoreblank/>
+                    </filterchain>
+                </concat>
+                <loadfile property="other.processors" srcfile="${build.dir}/other-processors.txt" failonerror="false"/>
+                <fail if="other.processors" message="An annotation processor on the class path that the javac-part calls in build.xml don't name: add it there. ${other.processors}"/>
+            </sequential>
+        </parallel>
+        <merge-compiler-hints dir="${build.classes.main}"/>
+        <antcall target="_main-resources"/>
+
+        <parallel>
+            <antcall target="_assemble-main-jar"/>
+            <antcall target="_stress_build"/>
+            <antcall target="_fqltool_build"/>
+            <antcall target="_dsepreflight_build"/>
+            <javac-part name="jmh" destdir="${test.classes}" srcs="parallel.test.src" includes="${test.part.jmh}"
+                        sourcepath="parallel.test.sourcepath" classpath="parallel.test.classpath" antruntime="true"
+                        processor="${jmh.processor},${compiler.hints.processor}"/>
+            <javac-part name="1" destdir="${test.classes}" srcs="parallel.test.src" includes="${test.part.1}" excludes="${test.part.jmh}"
+                        sourcepath="parallel.test.sourcepath" classpath="parallel.test.classpath" antruntime="true"/>
+            <javac-part name="2" destdir="${test.classes}" srcs="parallel.test.src" includes="${test.part.2}"
+                        sourcepath="parallel.test.sourcepath" classpath="parallel.test.classpath" antruntime="true"/>
+            <javac-part name="3" destdir="${test.classes}" srcs="parallel.test.src" includes="${test.part.3}"
+                        sourcepath="parallel.test.sourcepath" classpath="parallel.test.classpath" antruntime="true"/>
+            <javac-part name="4" destdir="${test.classes}" srcs="parallel.test.src" includes="${test.part.4}"
+                        sourcepath="parallel.test.sourcepath" classpath="parallel.test.classpath" antruntime="true"/>
+            <javac-part name="5" destdir="${test.classes}" srcs="parallel.test.src" includes="${test.part.5}"
+                        sourcepath="parallel.test.sourcepath" classpath="parallel.test.classpath" antruntime="true"/>
+            <javac-part name="6" destdir="${test.classes}" srcs="parallel.test.src"
+                        excludes="${test.part.jmh},${test.part.1},${test.part.2},${test.part.3},${test.part.4},${test.part.5},**/ValidateJacocoExecTask.java"
+                        sourcepath="parallel.test.sourcepath" classpath="parallel.test.classpath" antruntime="true"/>
+        </parallel>
+        <merge-compiler-hints dir="${test.classes}"/>
+    </target>
+
     <target depends="init,gen-cql3-grammar,generate-cql-html,generate-snyk-file"
             name="build-project">
         <echo message="${ant.project.name}: ${ant.file}"/>
         <!-- Order matters! -->
+        <antcall target="_build-parallel"/>
         <antcall target="_build_java"/>
-        <antcall target="_createVersionPropFile"/>
-        <copy todir="${build.classes.main}">
-            <fileset dir="${build.src.resources}" />
-        </copy>
+        <antcall target="_main-resources" unless:true="${build.parallel}"/>
         <copy todir="${basedir}/conf" file="${build.classes.main}/META-INF/hotspot_compiler"/>
     </target>
 
-    <target name="check" depends="_main-jar,build-test,gen-doc" description="Verifies the source code and dependencies. This task is intended to run on pre-commit and locally. It should verify mostly modified files compared to the upstream base branch." unless="check.skip">
-        <antcall target="rat-check" inheritrefs="true"/>
-        <antcall target="checkstyle" inheritrefs="true"/>
-        <antcall target="checkstyle-test" inheritrefs="true"/>
+    <target name="check" depends="_main-jar,build-test,gen-doc,_build_ratinclude,init-checkstyle" description="Verifies the source code and dependencies. This task is intended to run on pre-commit and locally. It should verify mostly modified files compared to the upstream base branch." unless="check.skip">
+        <parallel>
+            <antcall target="_rat-check" inheritrefs="true"/>
+            <antcall target="_checkstyle" inheritrefs="true"/>
+            <antcall target="_checkstyle-test" inheritrefs="true"/>
+        </parallel>
     </target>
 
     <!-- Stress build file -->
@@ -935,6 +1120,10 @@
     <target name="_main-jar"
             depends="build"
             description="Assemble DSE DB JAR files">
+      <antcall target="_assemble-main-jar"/>
+    </target>
+
+    <target name="_assemble-main-jar">
       <mkdir dir="${build.classes.main}/META-INF" />
       <copy file="LICENSE.txt"
             tofile="${build.classes.main}/META-INF/LICENSE.txt"/>
@@ -942,6 +1131,8 @@
             tofile="${build.classes.main}/META-INF/NOTICE.txt"/>
 
       <!-- Main Jar -->
+      <!-- its version.properties: git.sha is only set in the antcall that wrote it -->
+      <property file="${build.classes.main}/org/apache/cassandra/config/version.properties" prefix="built"/>
       <jar jarfile="${build.dir}/${final.name}.jar">
         <fileset dir="${build.classes.main}">
         </fileset>
@@ -951,7 +1142,7 @@
           <attribute name="Implementation-Title" value="DSE DB"/>
           <attribute name="Implementation-Version" value="${version}"/>
           <attribute name="Implementation-Vendor" value="DataStax"/>
-          <attribute name="Implementation-Git-SHA" value="${git.sha}"/>
+          <attribute name="Implementation-Git-SHA" value="${built.GitSHA}"/>
         <!-- </section> -->
         </manifest>
       </jar>
@@ -1049,7 +1240,10 @@
         The javadoc-jar target makes cassandra-javadoc.jar output required for publishing to Maven central repository.
     -->
     <target name="javadoc-jar" depends="javadoc" unless="no-javadoc" description="Assemble DSE DB JavaDoc JAR file">
-      <jar jarfile="${build.dir}/${final.name}-javadoc.jar" basedir="${javadoc.dir}"/>
+      <jar jarfile="${build.dir}/${final.name}-javadoc.jar" basedir="${javadoc.dir}">
+        <zipfileset file="LICENSE.txt" fullpath="META-INF/LICENSE.txt"/>
+        <zipfileset file="NOTICE.txt" fullpath="META-INF/NOTICE.txt"/>
+      </jar>
       <!-- javadoc task always rebuilds so might as well remove the generated docs to prevent
            being pulled into the distribution by accident -->
       <delete quiet="true" dir="${javadoc.dir}"/>
@@ -1066,6 +1260,8 @@
         <fileset dir="${build.src.gen-java}" defaultexcludes="yes">
           <include name="org/apache/**/*.java"/>
         </fileset>
+        <zipfileset file="LICENSE.txt" fullpath="META-INF/LICENSE.txt"/>
+        <zipfileset file="NOTICE.txt" fullpath="META-INF/NOTICE.txt"/>
       </jar>
     </target>
 
@@ -1195,7 +1391,7 @@
           <include name="tools/bin/*"/>
           <exclude name="tools/bin/*.in.sh" />
           <include name=".build/**/*.sh"/>
-          <include name="doc/scripts/process-native-protocol-specs-in-docker.sh"/>
+          <include name="doc/scripts/gen-native-protocol-docs.sh"/>
         </tarfileset>
       </tar>
 
@@ -1383,8 +1579,8 @@
   </target>
 
     <macrodef name="check-test-names">
-        <attribute name="annotationName"/>
-        <attribute name="regex"/>
+        <!-- pairs of an annotation and the regular expression its classes match -->
+        <element name="checks"/>
         <attribute name="scanClassPath" default="${test.classes}:${fqltool.test.classes}:${stress.test.classes}"/>
         <attribute name="packageName" default="org.apache.cassandra"/>
         <attribute name="expand" default="true"/>
@@ -1405,18 +1601,26 @@
                 <jvmarg line="${java-jvmargs}"/>
                 <jvmarg value="-DscanClassPath=@{scanClassPath}"/>
                 <jvmarg value="-DpackageName=@{packageName}"/>
-                <jvmarg value="-DannotationName=@{annotationName}"/>
                 <jvmarg value="-Dexpand=@{expand}"/>
                 <jvmarg value="-Dnormalize=@{normalize}"/>
                 <jvmarg value="-Dverbose=@{verbose}"/>
-                <jvmarg value="-Dregex=@{regex}"/>
+                <!-- the check is over before C2 code pays off -->
+                <jvmarg value="-XX:TieredStopAtLevel=1"/>
+                <checks/>
             </java>
         </sequential>
     </macrodef>
 
-  <target name="_check-test-names">
-      <check-test-names annotationName="org.junit.Test" regex=".*Test$"/>
-      <check-test-names annotationName="org.openjdk.jmh.annotations.Benchmark" regex=".*(Bench|_jmhType.*)$"/>
+  <!-- -Dno-check-test-names=true leaves the check to another build of the same tree, such as the one of "ant check" -->
+  <target name="_check-test-names" unless="no-check-test-names">
+      <check-test-names>
+          <checks>
+              <arg value="org.junit.Test"/>
+              <arg value=".*Test$"/>
+              <arg value="org.openjdk.jmh.annotations.Benchmark"/>
+              <arg value=".*(Bench|_jmhType.*)$"/>
+          </checks>
+      </check-test-names>
   </target>
 
   <!-- Run tests separately and report errors after and generate a junit report -->
@@ -1483,6 +1687,9 @@
       <junit-timeout fork="on" forkmode="@{forkmode}" failureproperty="testfailed" maxmemory="1024m" timeout="@{timeout}" showoutput="@{showoutput}">
         <formatter classname="org.apache.cassandra.CassandraXMLJUnitResultFormatter" extension=".xml" usefile="true"/>
         <formatter classname="org.apache.cassandra.CassandraBriefJUnitResultFormatter" usefile="false"/>
+        <!-- Same as cassandra-env.sh: glibc otherwise creates up to 8 arenas per host core, and the native memory they
+             retain (netty/direct buffer chunks) can push a test JVM past the CI container memory limit -->
+        <env key="MALLOC_ARENA_MAX" value="4"/>
         <jvmarg value="-Dstorage-config=${test.conf}"/>
         <jvmarg value="-Djava.awt.headless=true"/>
         <!-- Cassandra 3.0+ needs <jvmarg line="... ${additionalagent}" /> here! (not value=) -->
@@ -1674,7 +1881,7 @@
         </sequential>
     </macrodef>
 
-    <macrodef name="testlist-oa">
+    <macrodef name="testlist-scm-none">
     <attribute name="test.file.list"/>
     <attribute name="test.name" default="${test.name}"/>
     <sequential>
@@ -1684,7 +1891,7 @@
           <fileset file="${test.conf}/storage_compatibility_mode_none.yaml"/>
         </concat>
       <testmacrohelper inputdir="${test.dir}/${test.classlistprefix}" filelist="@{test.file.list}" testname="@{test.name}"
-                       exclude="**/*.java" timeout="${test.timeout}" testtag="oa">
+                       exclude="**/*.java" timeout="${test.timeout}" testtag="scm_none">
         <jvmarg value="-Dlegacy-sstable-root=${test.data}/legacy-sstables"/>
         <jvmarg value="-Dinvalid-legacy-sstable-root=${test.data}/invalid-legacy-sstables"/>
         <jvmarg value="-Dcassandra.ring_delay_ms=1000"/>
@@ -1693,6 +1900,28 @@
         <jvmarg value="-Dcassandra.test.storage_compatibility_mode=NONE"/>
         <jvmarg value="-Dcassandra.skip_sync=true" />
 
+        <jvmarg value="-Dlogback.configurationFile=file://${test.logback.configurationFile}"/>
+      </testmacrohelper>
+    </sequential>
+  </macrodef>
+
+  <macrodef name="testlist-bigtable">
+    <attribute name="test.file.list"/>
+    <attribute name="test.name" default="${test.name}"/>
+    <sequential>
+      <property name="bigtable_yaml" value="${build.test.dir}/cassandra.bigtable.yaml"/>
+      <concat destfile="${bigtable_yaml}">
+        <fileset file="${test.conf}/cassandra.yaml"/>
+        <fileset file="${test.conf}/bigtable.yaml"/>
+      </concat>
+      <testmacrohelper inputdir="${test.dir}/${test.classlistprefix}" filelist="@{test.file.list}" testname="@{test.name}"
+                       exclude="**/*.java" timeout="${test.timeout}" testtag="bigtable">
+        <jvmarg value="-Dlegacy-sstable-root=${test.data}/legacy-sstables"/>
+        <jvmarg value="-Dinvalid-legacy-sstable-root=${test.data}/invalid-legacy-sstables"/>
+        <jvmarg value="-Dcassandra.ring_delay_ms=1000"/>
+        <jvmarg value="-Dcassandra.tolerate_sstable_size=true"/>
+        <jvmarg value="-Dcassandra.skip_sync=true" />
+        <jvmarg value="-Dcassandra.config=file:///${bigtable_yaml}"/>
         <jvmarg value="-Dlogback.configurationFile=file://${test.logback.configurationFile}"/>
       </testmacrohelper>
     </sequential>
@@ -1860,12 +2089,12 @@
     <testhelper testdelegate="testlist-latest" />
   </target>
 
-  <target name="test-oa" depends="maybe-build-test" description="Test Runner for the oa sstable format">
+  <target name="test-scm-none" depends="maybe-build-test" description="Execute unit tests with storage_compatibility_mode NONE">
     <path id="all-test-classes-path">
       <fileset dir="${test.unit.src}" includes="**/${test.name}.java" excludes="**/distributed/test/UpgradeTest*.java" />
     </path>
     <property name="all-test-classes" refid="all-test-classes-path"/>
-    <testhelper testdelegate="testlist-oa"/>
+    <testhelper testdelegate="testlist-scm-none"/>
   </target>
 
   <target name="test-bigtable" depends="maybe-build-test" description="Execute unit tests with using legacy sstable format and sequential sstable identifiers">
@@ -2192,12 +2421,12 @@
     <property name="all-test-classes" refid="all-test-classes-path"/>
     <testhelper testdelegate="testlist"/>
   </target>
-  <target name="testclasslist-oa" depends="maybe-build-test" description="Run tests given in file -Dtest.classlistfile (one-class-per-line, e.g. org/apache/cassandra/db/SomeTest.java)">
+  <target name="testclasslist-scm-none" depends="maybe-build-test" description="Run tests given in file -Dtest.classlistfile (one-class-per-line, e.g. org/apache/cassandra/db/SomeTest.java)">
     <path id="all-test-classes-path">
       <fileset dir="${test.dir}/${test.classlistprefix}" includesfile="${test.classlistfile}"/>
     </path>
     <property name="all-test-classes" refid="all-test-classes-path"/>
-    <testhelper testdelegate="testlist-oa"/>
+    <testhelper testdelegate="testlist-scm-none"/>
   </target>
   <target name="testclasslist-compression" depends="maybe-build-test" description="Run tests given in file -Dtest.classlistfile (one-class-per-line, e.g. org/apache/cassandra/db/SomeTest.java)">
       <path id="all-test-classes-path">
@@ -2256,7 +2485,7 @@
       </jar>
   </target>
 
-  <target name="dtest-jar" depends="build-test, build" description="Create dtest-compatible jar, including all dependencies">
+  <target name="dtest-jar" depends="maybe-build-test, build" description="Create dtest-compatible jar, including all dependencies">
     <delete dir="${build.dir}/dtest/**" quiet="true"/>
 
     <copy todir="${build.dir}/dtest" quiet="true" overwrite="false">
@@ -2581,6 +2810,7 @@
   <classpathentry kind="src" output="${test.classes}" path="test/distributed"/>
   <classpathentry kind="src" output="${test.classes}" path="test/simulator/asm"/>
   <classpathentry kind="src" output="${test.classes}" path="test/simulator/main"/>
+  <classpathentry kind="src" output="${test.classes}" path="test/simulator/test"/>
   <classpathentry kind="src" output="${test.classes}" path="test/resources" />
   <classpathentry kind="src" path="tools/stress/src"/>
   <classpathentry kind="src" path="tools/fqltool/src"/>
@@ -2589,8 +2819,8 @@
   <classpathentry kind="src" output="build/test/fqltool-classes" path="tools/fqltool/test/unit" />
   <classpathentry kind="con" path="org.eclipse.jdt.launching.JRE_CONTAINER"/>
   <classpathentry kind="output" path="build/classes/eclipse"/>
+  <classpathentry kind="lib" path="${build.classes.main}"/>
   <classpathentry kind="lib" path="test/conf"/>
-  <classpathentry kind="lib" path="${java.home}/../lib/tools.jar"/>
   ${eclipse-libs-list}
 </classpath>
 ]]>

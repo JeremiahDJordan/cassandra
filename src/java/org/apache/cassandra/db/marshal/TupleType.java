@@ -31,6 +31,8 @@ import org.apache.cassandra.cql3.Constants;
 import org.apache.cassandra.cql3.Term;
 import org.apache.cassandra.cql3.Tuples;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.serializers.CollectionSerializer;
@@ -113,6 +115,22 @@ public class TupleType extends MultiCellCapableType<ByteBuffer>
         return subTypes.get(i);
     }
 
+    /**
+     * Validates a cell of a column of this type: for a non-frozen tuple (a non-frozen UDT, or the type of a dropped
+     * non-frozen UDT column), a cell holds the field its path names.
+     */
+    public <V> void validateCell(Cell<V> cell) throws MarshalException
+    {
+        if (isMultiCell())
+        {
+            type(fieldPosition(cell.path())).validate(cell.value(), cell.accessor());
+        }
+        else
+        {
+            validate(cell.value(), cell.accessor());
+        }
+    }
+
     public int size()
     {
         return subTypes.size();
@@ -121,6 +139,22 @@ public class TupleType extends MultiCellCapableType<ByteBuffer>
     public boolean isTuple()
     {
         return true;
+    }
+
+    /**
+     * The field index that the path of a cell of a column of this multi-cell type holds.
+     */
+    public short fieldPosition(CellPath path) throws MarshalException
+    {
+        if (path == null)
+            throw new MarshalException("A cell of " + asCQL3Type() + " should have a path");
+        ByteBuffer position = path.get(0);
+        nameComparator().validate(position);
+        short fieldPosition = nameComparator().getSerializer().deserialize(position);
+        if (fieldPosition < 0 || fieldPosition >= size())
+            throw new MarshalException(String.format("Field position %d is out of range for %s",
+                                                     fieldPosition, asCQL3Type()));
+        return fieldPosition;
     }
 
     public <VL, VR> int compareCustom(VL left, ValueAccessor<VL> accessorL, VR right, ValueAccessor<VR> accessorR)

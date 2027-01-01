@@ -164,6 +164,8 @@ public class RowFilter
     public final FilterElement root;
     public final IndexHints indexHints;
     public final OptimizerOptions optimizerOptions;
+    // computed on first use, as reads ask for it for each partition
+    private Boolean hasStaticExpression;
     private final boolean needsReconciliation;
 
     protected RowFilter(FilterElement root, boolean needsReconciliation, IndexHints indexHints, OptimizerOptions optimizerOptions)
@@ -273,8 +275,9 @@ public class RowFilter
     }
 
     /**
-     * @return true if this filter contains an intersection on either any static column or two regular mutable columns.
-     *         The branches of a disjunction aren't intersected.
+     * @return true if this filter contains an intersection on either any static column, two regular mutable
+     *         columns, or multiple expressions against the same multi-cell collection column. The branches of a
+     *         disjunction aren't intersected.
      */
     public boolean isMutableIntersection()
     {
@@ -303,6 +306,7 @@ public class RowFilter
         for (List<Expression> part : parts)
         {
             boolean mutable = false;
+            Set<ColumnMetadata> partColumns = new HashSet<>();
             for (Expression e : part)
             {
                 if (e.column.isStatic() && parts.size() > 1)
@@ -310,7 +314,9 @@ public class RowFilter
 
                 if (!e.column.isPrimaryKeyColumn())
                 {
-                    columns.add(e.column);
+                    // A frozen collection is a single cell, so this doesn't apply to it.
+                    if (partColumns.add(e.column) && !columns.add(e.column) && e.column.type.isMultiCell())
+                        return true;
                     mutable = true;
                 }
             }
@@ -356,7 +362,7 @@ public class RowFilter
                 staticRow = partition.staticRow();
                 if (!needsReconciliation())
                 {
-                    staticRow = staticRow.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.enforceStrictLiveness());
+                    staticRow = staticRow.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.rowPurger());
                     if (staticRow == null)
                         staticRow = Rows.EMPTY_STATIC_ROW;
                 }
@@ -393,7 +399,7 @@ public class RowFilter
             {
                 // If we purge deletions when reconciliation is required, we hide information replica filtering
                 // protection would require to filter rows that are no longer matches are the coordinator.
-                Row purged = needsReconciliation() ? row : row.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.enforceStrictLiveness());
+                Row purged = needsReconciliation() ? row : row.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.rowPurger());
 
                 if (purged == null)
                     return null;
@@ -449,7 +455,7 @@ public class RowFilter
                         @Override
                         protected Row applyToRow(Row row)
                         {
-                            return row.hasLiveData(nowInSec, metadata.enforceStrictLiveness()) ? row : null;
+                            return row.hasLiveData(nowInSec, metadata.rowPurger()) ? row : null;
                         }
 
                         @Override
@@ -469,7 +475,7 @@ public class RowFilter
                 {
                     Unfiltered unfiltered = partition.next();
                     head.add(unfiltered);
-                    if (unfiltered.isRow() && ((Row) unfiltered).hasLiveData(nowInSec, metadata.enforceStrictLiveness()))
+                    if (unfiltered.isRow() && ((Row) unfiltered).hasLiveData(nowInSec, metadata.rowPurger()))
                         return new PrependingUnfilteredRowIterator(head, partition);
                 }
                 partition.close();
@@ -516,7 +522,7 @@ public class RowFilter
     public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
     {
         // We purge all tombstones as the expressions isSatisfiedBy methods expects it
-        Row purged = row.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.enforceStrictLiveness());
+        Row purged = row.purge(DeletionPurger.PURGE_ALL, nowInSec, metadata.rowPurger());
         if (purged == null)
             return root.isEmpty();
 
@@ -599,6 +605,14 @@ public class RowFilter
     }
 
     public boolean hasStaticExpression()
+    {
+        Boolean cached = hasStaticExpression;
+        if (cached == null)
+            hasStaticExpression = cached = computeHasStaticExpression();
+        return cached;
+    }
+
+    private boolean computeHasStaticExpression()
     {
         for (Expression e : expressions())
             if (e.column().isStatic())
@@ -2165,9 +2179,9 @@ public class RowFilter
 
         private boolean contains(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
-            assert column.type.isCollection();
+            assert column.type.unwrap().isCollection();
 
-            CollectionType<?> type = (CollectionType<?>) column.type;
+            CollectionType<?> type = (CollectionType<?>) column.type.unwrap();
 
             if (column.isComplex())
             {
@@ -2208,8 +2222,8 @@ public class RowFilter
 
         private boolean containsKey(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
-            assert column.type.isCollection() && column.type instanceof MapType;
-            MapType<?, ?> mapType = (MapType<?, ?>) column.type;
+            assert column.type.unwrap() instanceof MapType;
+            MapType<?, ?> mapType = (MapType<?, ?>) column.type.unwrap();
             if (column.isComplex())
             {
                 if (analyzer != null)
@@ -2247,14 +2261,14 @@ public class RowFilter
             {
                 case CONTAINS:
                 case NOT_CONTAINS:
-                    assert type instanceof CollectionType;
-                    CollectionType<?> ct = (CollectionType<?>)type;
+                    assert type.unwrap() instanceof CollectionType;
+                    CollectionType<?> ct = (CollectionType<?>)type.unwrap();
                     type = ct.kind == CollectionType.Kind.SET ? ct.nameComparator() : ct.valueComparator();
                     break;
                 case CONTAINS_KEY:
                 case NOT_CONTAINS_KEY:
-                    assert type instanceof MapType;
-                    type = ((MapType<?, ?>)type).nameComparator();
+                    assert type.unwrap() instanceof MapType;
+                    type = ((MapType<?, ?>)type.unwrap()).nameComparator();
                     break;
                 case IN:
                 case NOT_IN:

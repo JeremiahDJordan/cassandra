@@ -164,9 +164,11 @@ public class CacheService implements CacheServiceMBean
                                         ? DatabaseDescriptor.getRowCacheClassName() : "org.apache.cassandra.cache.NopCacheProvider";
         try
         {
-            Class<CacheProvider<RowCacheKey, IRowCacheEntry>> cacheProviderClass =
-                (Class<CacheProvider<RowCacheKey, IRowCacheEntry>>) Class.forName(cacheProviderClassName);
-            cacheProvider = cacheProviderClass.newInstance();
+            Class<? extends CacheProvider> cacheProviderClass =
+                FBUtilities.classForNameWithoutInitialization(cacheProviderClassName, "row cache provider", CacheProvider.class);
+            @SuppressWarnings("unchecked")
+            CacheProvider<RowCacheKey, IRowCacheEntry> typedCacheProvider = cacheProviderClass.newInstance();
+            cacheProvider = typedCacheProvider;
         }
         catch (Exception e)
         {
@@ -316,7 +318,7 @@ public class CacheService implements CacheServiceMBean
         {
             RowCacheKey key = rowCacheIterator.next();
             if (key.sameTable(tableMetadata))
-                rowCacheIterator.remove();
+                rowCache.remove(key);
         }
     }
 
@@ -343,6 +345,10 @@ public class CacheService implements CacheServiceMBean
     {
         if (capacity < 0)
             throw new RuntimeException("capacity should not be negative.");
+
+        // Writes don't invalidate cached partitions while the capacity is 0
+        if (rowCache.getCapacity() == 0)
+            rowCache.clear();
 
         rowCache.setCapacity(capacity * 1024 * 1024);
     }
@@ -432,7 +438,7 @@ public class CacheService implements CacheServiceMBean
                 SinglePartitionReadCommand cmd = SinglePartitionReadCommand.fullPartitionRead(cfs.metadata(), nowInSec, key);
                 try (ReadExecutionController controller = cmd.executionController(); UnfilteredRowIterator iter = cmd.queryMemtableAndDisk(cfs, controller))
                 {
-                    CachedPartition toCache = CachedBTreePartition.create(DataLimits.cqlLimits(rowsToCache).filter(iter, nowInSec, true), nowInSec);
+                    CachedPartition toCache = CachedBTreePartition.create(DataLimits.cqlLimits(rowsToCache).filter(iter, nowInSec, true), rowsToCache, nowInSec);
                     return Pair.create(new RowCacheKey(cfs.metadata(), key), toCache);
                 }
             });

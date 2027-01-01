@@ -44,6 +44,7 @@ public enum RequestFailureReason
     NODE_DOWN                (5),
     INDEX_NOT_AVAILABLE      (6),
     READ_TOO_MANY_INDEXES    (7),
+    TRUNCATE_FAILED          (12),
     // The following codes are not present in Apache Cassandra's RequestFailureReason
     // We should add new codes in HCD (which do not exist in Apache Cassandra) only with big numbers, to avoid conflicts
     UNKNOWN_COLUMN           (500),
@@ -94,6 +95,7 @@ public enum RequestFailureReason
         exceptionToReasonMap.put(UnknownTableException.class, UNKNOWN_TABLE);
         exceptionToReasonMap.put(IndexBuildInProgressException.class, INDEX_BUILD_IN_PROGRESS);
         exceptionToReasonMap.put(FeatureNeedsIndexRebuildException.class, FEATURE_NEEDS_INDEX_REBUILD);
+        exceptionToReasonMap.put(TruncateException.class, TRUNCATE_FAILED);
 
         if (exceptionToReasonMap.size() != reasons.length-5)
             throw new RuntimeException("A new RequestFailureReasons was probably added and you may need to update the exceptionToReasonMap");
@@ -129,12 +131,32 @@ public enum RequestFailureReason
         return reason.code <= MAX_PRE40_CODE ? reason.code : UNKNOWN.code;
     }
 
+    /**
+     * The reason of a code DSE 6 sends below 4.0, from its own table, which it uses at 12
+     * ({@link DseCompat#pre40HandshakeVersion}): 1 too many tombstones, 2 index not available, 5 unknown table and
+     * 7 unknown column are reasons here too, 6 unknown keyspace is reported here as an incompatible schema; its other
+     * codes (3 CDC segment full, 4 counter forwarding failure, its own from 256) are not.
+     */
+    private static RequestFailureReason fromDse6Code(int code)
+    {
+        switch (code)
+        {
+            case 1: return READ_TOO_MANY_TOMBSTONES;
+            case 2: return INDEX_NOT_AVAILABLE;
+            case 5: return UNKNOWN_TABLE;
+            case 6: return INCOMPATIBLE_SCHEMA;
+            case 7: return UNKNOWN_COLUMN;
+            default: return UNKNOWN;
+        }
+    }
+
     public static final class Serializer implements IVersionedSerializer<RequestFailureReason>
     {
         private Serializer()
         {
         }
 
+        @Override
         public void serialize(RequestFailureReason reason, DataOutputPlus out, int version) throws IOException
         {
             boolean pre40 = DseCompat.isPre40Layout(version);
@@ -145,18 +167,22 @@ public enum RequestFailureReason
                 out.writeUnsignedVInt32(reason.code);
         }
 
+        @Override
         public RequestFailureReason deserialize(DataInputPlus in, int version) throws IOException
         {
             boolean pre40 = DseCompat.isPre40Layout(version);
             assert pre40 || version >= VERSION_40;
+            if (pre40 && DseCompat.isDse6())
+                return fromDse6Code(in.readUnsignedShort());
             return fromCode(pre40 ? in.readUnsignedShort() : in.readUnsignedVInt32());
         }
 
+        @Override
         public long serializedSize(RequestFailureReason reason, int version)
         {
             boolean pre40 = DseCompat.isPre40Layout(version);
             assert pre40 || version >= VERSION_40;
-            return pre40 ? 2 : VIntCoding.computeVIntSize(reason.code);
+            return pre40 ? 2 : VIntCoding.computeUnsignedVIntSize(reason.code);
         }
     }
 }

@@ -23,8 +23,10 @@ import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -48,6 +50,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.DseCompatibilityConfig;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.FloatType;
@@ -317,8 +320,8 @@ public class Dse51PreflightTest
         assertThat(run.messages("PENDING_HINTS"))
         .contains(Dse51Fixtures.HOST_IDS.get(2) + " (127.0.51.13, DSE): 1 file(s)");
         assertThat(report.inputs.get("commitlog_segments_by_version")).isEqualTo(Map.of("6", 1));
-        assertThat(run.messages("SSTABLES_ONLY")).startsWith("system.local, system.peers, system_schema and " +
-                                                             "system_auth are read");
+        assertThat(run.messages("SSTABLES_ONLY")).startsWith("system.local, system.peers, system_schema, system_auth " +
+                                                             "and system.built_views are read");
         // system and system_schema, which DSE 5.1 lists in its schema, are left out
         List<Object> keyspaceNames = new ArrayList<>((List<?>) schemaSummary(run, "keyspace_names"));
         assertThat(keyspaceNames).doesNotContain("system", "system_schema").contains("system_auth", "test_ks");
@@ -336,9 +339,15 @@ public class Dse51PreflightTest
         {
             assertReady(run(thriftOff()));
             LifecycleTransaction.waitForDeletions();
-            assertThat(appender.list).filteredOn(e -> e.getLevel().isGreaterOrEqual(Level.ERROR))
-                                     .extracting(ILoggingEvent::getFormattedMessage)
-                                     .isEmpty();
+            // every thread logs to the root logger: read the events under the appender's lock
+            List<ILoggingEvent> events;
+            synchronized (appender)
+            {
+                events = new ArrayList<>(appender.list);
+            }
+            assertThat(events).filteredOn(e -> e.getLevel().isGreaterOrEqual(Level.ERROR))
+                              .extracting(ILoggingEvent::getFormattedMessage)
+                              .isEmpty();
         }
         finally
         {
@@ -775,6 +784,23 @@ public class Dse51PreflightTest
         assertBlocked(tde, "DSEFS");
     }
 
+    /**
+     * Without advanced_replication_directory, DSE 5.1's Advanced Replication directory is advrep next to its
+     * cdc_raw_directory, which DSE 5.1 sets with cdc_enabled: false too, as on the node.
+     */
+    @Test
+    public void theDefaultAdvancedReplicationDirectoryIsNextToTheCdcDirectoryWithCdcOff() throws IOException
+    {
+        Dse51NodeFixture node = thriftOff();
+        node.replace(NodeLayout.CASSANDRA_YAML, "cdc_raw_directory: " + node.root.resolve("var/cdc_raw"),
+                     "cdc_raw_directory: " + node.root.resolve("cdc/raw"));
+        Path advrep = Files.createDirectories(node.root.resolve("cdc/advrep"));
+        assertReady(run(node));
+        Files.write(advrep.resolve("channel.log"), new byte[]{ 1 });
+        assertThat(assertBlocked(run(node), "ADVANCED_REPLICATION").messages("ADVANCED_REPLICATION"))
+        .isEqualTo("the DSE Advanced Replication directory " + advrep + " holds files");
+    }
+
     @Test
     public void theIdentityOfTheNodeIsChecked() throws IOException
     {
@@ -845,9 +871,21 @@ public class Dse51PreflightTest
         assertThat(assertBlocked(run, "NON_DSE_HINTS").messages("NON_DSE_HINTS"))
         .isEqualTo("hints files DSE did not write: " + node3 + "-1793958749200-2.hints");
         assertThat(run.messages("HINTS_UNREADABLE")).contains(node3 + "-1793958749300-1.hints (");
+        assertThat(run.findings("HINTS_UNREADABLE")).extracting(f -> f.severity)
+                                                    .containsExactly(Finding.Severity.WARNING);
         assertThat(run.messages("PENDING_HINTS"))
         .contains("DSE hints files for host ids neither in system.local nor in system.peers: " + unknown +
                   ": 1 file(s)");
+
+        // HCD 2.0, as DSE 5.1, fails at its start on a descriptor whose checksum does not match
+        byte[] header = hintsHeader(node3, 1793958749500L, Map.of());
+        header[5] ^= 1; // the timestamp
+        String failing = node3 + "-1793958749500-1.hints";
+        Files.write(node.hints.resolve(failing), header);
+        DsePreflightTest.Run checksum = assertBlocked(run(node), "HINTS_UNREADABLE");
+        assertThat(checksum.findings("HINTS_UNREADABLE")).extracting(f -> f.message)
+        .contains("DSE hints files whose descriptor fails its checksum, on which HCD 2.0 fails at its start: " +
+                  failing + " (the checksum of its header does not match)");
     }
 
     @Test
@@ -1035,6 +1073,76 @@ public class Dse51PreflightTest
         }
     }
 
+    /**
+     * An sstable whose serialization header names a non-frozen UDT column dropped on DSE 5.1 blocks: HCD 2.0 cannot
+     * rewrite it in the DSE 5.1 mode. The header's type decides, whatever type the drop recorded last; a column of
+     * that name added again is the table's. Once DSE 5.1 has rewritten the table, without the column, it doesn't block.
+     */
+    @Test
+    public void anSSTableNamingADroppedNonFrozenUdtColumnBlocks() throws IOException
+    {
+        Dse51NodeFixture node = thriftOff();
+        Path source = DseFixtures.dse51().tableDirectory(DseFixtures.dse51().userSSTables().resolve("test_ks"), "t");
+        Path table = node.data.resolve("test_ks").resolve(source.getFileName().toString());
+        Dse51NodeFixture.copyTree(source, table);
+        List<String> columnsKey = List.of("table_name", "column_name");
+        // as DSE 5.1 drops u addr and tp frozen<tuple<int, text>>: their column rows deleted, the drops recorded with
+        // their types as a non-frozen tuple and a frozen one, which DSE 5.1 names in sstable headers without FrozenType
+        node.deleteRows(SCHEMA, "columns", KEYSPACES_KEY, columnsKey,
+                        row("test_ks", "t", "u"), row("test_ks", "t", "tp"));
+        node.writeRows(SCHEMA, "dropped_columns", KEYSPACES_KEY, columnsKey,
+                       row("test_ks", "t", "u").with("dropped_time", new Date()).with("type", "tuple<text, int>"),
+                       row("test_ks", "t", "tp").with("dropped_time", new Date())
+                                                .with("type", "frozen<tuple<int, text>>"));
+        String message = "sstables whose serialization header names a dropped column of a type the DSE 5.1 mode does " +
+                         "not write, a non-frozen UDT or a custom type, which HCD 2.0 cannot compact in that mode: " +
+                         "test_ks.t: " + table.resolve("me-1-big-Data.db") + " (u)";
+        assertThat(assertBlocked(run(node), "DROPPED_COLUMN_TYPE").messages("DROPPED_COLUMN_TYPE")).isEqualTo(message);
+        // a header the tool may not read, unless the tests run as root
+        Path statistics = table.resolve("me-1-big-Statistics.db");
+        Files.setPosixFilePermissions(statistics, PosixFilePermissions.fromString("---------"));
+        try
+        {
+            if (!Files.isReadable(statistics))
+                assertThat(assertBlocked(run(node), "DROPPED_COLUMN_TYPE").messages("DROPPED_COLUMN_TYPE"))
+                .startsWith(message.substring(0, message.length() - " (u)".length()) +
+                            " (its serialization header cannot be read: AccessDeniedException: ");
+        }
+        finally
+        {
+            Files.setPosixFilePermissions(statistics, PosixFilePermissions.fromString("rw-r--r--"));
+        }
+
+        // as recorded by releases that write a dropped non-frozen UDT as a frozen tuple
+        node.writeRows(SCHEMA, "dropped_columns", KEYSPACES_KEY, columnsKey,
+                       row("test_ks", "t", "u").with("dropped_time", new Date())
+                                               .with("type", "frozen<tuple<text, int>>"));
+        assertThat(assertBlocked(run(node), "DROPPED_COLUMN_TYPE").messages("DROPPED_COLUMN_TYPE")).isEqualTo(message);
+        // u added again as a blob, then dropped again: the drop records blob
+        node.writeRows(SCHEMA, "dropped_columns", KEYSPACES_KEY, columnsKey,
+                       row("test_ks", "t", "u").with("dropped_time", new Date()).with("type", "blob"));
+        assertThat(assertBlocked(run(node), "DROPPED_COLUMN_TYPE").messages("DROPPED_COLUMN_TYPE")).isEqualTo(message);
+        // u added again as it was
+        writeColumn(node, "t", "u", "addr");
+        assertThat(run(node).findings("DROPPED_COLUMN_TYPE")).isEmpty();
+
+        // u dropped, and the table rewritten by DSE 5.1 without it (here an sstable of v only)
+        node.deleteRows(SCHEMA, "columns", KEYSPACES_KEY, columnsKey, row("test_ks", "t", "u"));
+        node.writeRows(m -> m.unbuild()
+                             .removeRegularOrStaticColumn(ColumnIdentifier.getInterned("u", false))
+                             .removeRegularOrStaticColumn(ColumnIdentifier.getInterned("tp", false))
+                             .build(),
+                       "test_ks", "t", List.of("id"), List.of("ck"), row(1, "rewritten").with("v", "x"));
+        assertThat(assertBlocked(run(node), "DROPPED_COLUMN_TYPE").messages("DROPPED_COLUMN_TYPE")).isEqualTo(message);
+        try (Stream<Path> files = Files.list(table))
+        {
+            for (Path file : files.collect(Collectors.toList()))
+                if (file.getFileName().toString().startsWith("me-1-big-"))
+                    Files.delete(file);
+        }
+        assertThat(run(node).findings("DROPPED_COLUMN_TYPE")).isEmpty();
+    }
+
     /** A system.paxos sstable still encrypted by system_info_encryption blocks while the setting is off. */
     @Test
     public void systemInfoEncryptedSSTablesBlockWithTheSettingOff() throws IOException
@@ -1074,19 +1182,20 @@ public class Dse51PreflightTest
     }
 
     /**
-     * Node 1's schema as DSE 5.1.51 left it: its two compact tables, its SASI index, its table restricted to rows, its
-     * two views and the row of system_schema.tables a failed UNRESTRICT ROWS on a view left there, each blocking.
+     * Node 1's schema as DSE 5.1.51 left it: its two compact tables, its SASI index, its table and view restricted to
+     * rows, its two views without their built markers (system.built_views was not captured) and the row of
+     * system_schema.tables a failed UNRESTRICT ROWS on a view left there, each blocking.
      */
     @Test
     public void theSchemaAsDseLeftItBlocks() throws IOException
     {
         Dse51NodeFixture node = schemaAsCaptured();
         Map<String, String> before = node.fingerprint();
-        DsePreflightTest.Run run = assertBlocked(run(node), SchemaInspector.MATERIALIZED_VIEW);
+        DsePreflightTest.Run run = assertBlocked(run(node), SchemaInspector.VIEW_BUILD);
         assertThat(node.fingerprint()).isEqualTo(before);
         assertThat(run.codes(Finding.Severity.BLOCKING))
         .containsExactlyInAnyOrder("COMPACT_STORAGE", "UNLOADABLE_CLASS", "ROW_LEVEL_ACCESS",
-                                   SchemaInspector.MATERIALIZED_VIEW, "VIEW_TABLE_ROW");
+                                   SchemaInspector.VIEW_BUILD, "VIEW_TABLE_ROW");
         // DSE's own compact tables of the system keyspace are left out
         assertThat(run.messages("COMPACT_STORAGE"))
         .isEqualTo("tables with COMPACT STORAGE: test_ks.compact_dense (flags [dense]), test_ks.compact_static " +
@@ -1096,11 +1205,11 @@ public class Dse51PreflightTest
         assertThat(run.report.findings).filteredOn(f -> f.code.equals("ROW_LEVEL_ACCESS") &&
                                                         f.severity == Finding.Severity.BLOCKING)
                                        .extracting(f -> f.message)
-                                       .containsExactly("tables restricted to rows by DSE row-level access control " +
-                                                        "(DSE_RLACA): test_ks.rlac");
-        assertThat(run.messages(SchemaInspector.MATERIALIZED_VIEW))
-        .isEqualTo("materialized views: test_ks.rlac_by_v (base table test_ks.rlac), test_ks.wide_by_v (base table " +
-                   "test_ks.wide)");
+                                       .containsExactly("tables and views restricted to rows by DSE row-level access " +
+                                                        "control (DSE_RLACA): test_ks.rlac, test_ks.rlac_by_v");
+        assertThat(run.messages(SchemaInspector.VIEW_BUILD))
+        .isEqualTo("materialized views not built on this node: test_ks.rlac_by_v (base table test_ks.rlac), " +
+                   "test_ks.wide_by_v (base table test_ks.wide)");
         assertThat(run.messages("VIEW_TABLE_ROW"))
         .isEqualTo("rows of system_schema.tables of a materialized view: test_ks.rlac_by_v (view test_ks.rlac_by_v)");
         // the row is not counted nor checked as a table
@@ -1131,8 +1240,8 @@ public class Dse51PreflightTest
         assertThat(run.report.findings).filteredOn(f -> f.code.equals("ROW_LEVEL_ACCESS") &&
                                                         f.severity == Finding.Severity.BLOCKING)
                                        .extracting(f -> f.message)
-                                       .containsExactly("tables restricted to rows by DSE row-level access control " +
-                                                        "(DSE_RLACA): test_ks.rlac");
+                                       .containsExactly("tables and views restricted to rows by DSE row-level access " +
+                                                        "control (DSE_RLACA): test_ks.rlac, test_ks.rlac_by_v");
         assertThat(schemaSummary(run, "tables")).isEqualTo(userTableRows(node) - 1);
     }
 

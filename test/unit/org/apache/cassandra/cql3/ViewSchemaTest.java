@@ -31,16 +31,22 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import com.datastax.driver.core.exceptions.InvalidQueryException;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SchemaCQLHelper;
+import org.apache.cassandra.db.SystemKeyspace;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.schema.ViewMetadata;
 import org.apache.cassandra.serializers.SimpleDateSerializer;
 import org.apache.cassandra.serializers.TimeSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.assertj.core.api.Assertions;
 
 import static org.junit.Assert.assertTrue;
@@ -140,6 +146,73 @@ public class ViewSchemaTest extends ViewAbstractTest
         Assert.assertNotNull(metadata.getColumn(ByteBufferUtil.bytes("bar")));
     }
 
+
+    /**
+     * A view of every column built again after its base table gets a column has that column's cells, also those older
+     * than the row's other cells.
+     */
+    @Test
+    public void testBuildAfterAddColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                                 "WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k)");
+        execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 1) USING TIMESTAMP 10");
+        alterTable("ALTER TABLE %s ADD n int");
+        execute("UPDATE %s USING TIMESTAMP 5 SET n = 2 WHERE k = 1 AND c = 1");
+
+        Keyspace.open(keyspace()).getColumnFamilyStore(view).truncateBlocking();
+        SystemKeyspace.setViewRemoved(keyspace(), view);
+        Keyspace.open(keyspace()).viewManager.getByName(view).build();
+        waitForViewBuild(view);
+        assertRows(execute("SELECT k, c, v, n FROM " + keyspace() + '.' + view), row(1, 1, 1, 2));
+    }
+
+    /**
+     * A view's filter with LIKE or :, which need an index, is refused at CREATE MATERIALIZED VIEW, and when the view
+     * comes from the schema base writes fail with that error.
+     */
+    @Test
+    public void testViewFilterNeedingAnIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v text, PRIMARY KEY (k, c))");
+        for (String filter : new String[]{ "v LIKE 'a%%'", "v : 'a'" })
+            assertInvalidMessage("is not supported in the filter of a materialized view",
+                                 "CREATE MATERIALIZED VIEW " + keyspace() + ".filtered AS SELECT k, c, v FROM %s " +
+                                 "WHERE k IS NOT NULL AND c IS NOT NULL AND " + filter + " PRIMARY KEY (c, k)");
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT k, c, v FROM %s " +
+                                 "WHERE k IS NOT NULL AND c IS NOT NULL AND v IS NOT NULL PRIMARY KEY (c, k)");
+        WhereClause like = WhereClause.parse("k IS NOT NULL AND c IS NOT NULL AND v LIKE 'a%'");
+        Schema.instance.transform(schema -> {
+            KeyspaceMetadata keyspace = schema.getNullable(keyspace());
+            ViewMetadata current = keyspace.views.getNullable(view);
+            ViewMetadata liked = new ViewMetadata(current.baseTableId, current.baseTableName, false, like,
+                                                  current.metadata);
+            return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.views.withSwapped(liked)));
+        });
+        Assertions.assertThatThrownBy(() -> execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 'abc')"))
+                  .isInstanceOf(InvalidRequestException.class)
+                  .hasMessageContaining("v LIKE 'a%' is not supported in the filter of a materialized view");
+    }
+
+    /**
+     * A base write made while the node applies a RENAME of a key column of the base table, when the view's definition
+     * changed after its last write, updates the view.
+     */
+    @Test
+    public void testWriteDuringRenameOfKeyColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT k, c, v FROM %s " +
+                                 "WHERE k IS NOT NULL AND c IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k, c)");
+        execute("INSERT INTO %s (k, c, v) VALUES (1, 1, 1)");
+        schemaChange("ALTER MATERIALIZED VIEW " + keyspace() + '.' + view + " WITH comment = 'before the rename'");
+
+        writeDuringAlteration("ALTER TABLE %s RENAME k TO k2",
+                              "INSERT INTO " + keyspace() + '.' + currentTable() + " (k2, c, v) VALUES (2, 2, 2)");
+        waitForViewMutations();
+        assertRows(execute("SELECT v, k2, c FROM " + keyspace() + '.' + view), row(1, 1, 1), row(2, 2, 2));
+    }
 
     @Test
     public void testTwoTablesOneView() throws Throwable
@@ -864,5 +937,36 @@ public class ViewSchemaTest extends ViewAbstractTest
                                                             keyspace(),
                                                             base,
                                                             mv.metadata().id)));
+    }
+
+    @Test
+    public void testAutoSnapshotAndIncrementalBackupsRefusedInHCD1() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k)");
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
+            for (String option : new String[]{ "allow_auto_snapshot", "incremental_backups" })
+            {
+                String message = option + " = false is not supported while storage_compatibility_mode is HCD_1";
+                assertInvalidThrowMessage(message, ConfigurationException.class,
+                                          "CREATE TABLE " + KEYSPACE + ".refused (k int PRIMARY KEY) WITH " + option + " = false");
+                assertInvalidThrowMessage(message, ConfigurationException.class,
+                                          "ALTER TABLE %s WITH " + option + " = false");
+                assertInvalidThrowMessage(message, ConfigurationException.class,
+                                          "CREATE MATERIALIZED VIEW " + KEYSPACE + ".refused AS SELECT * FROM %s " +
+                                          "WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k) WITH " + option + " = false");
+                assertInvalidThrowMessage(message, ConfigurationException.class,
+                                          "ALTER MATERIALIZED VIEW " + KEYSPACE + '.' + view + " WITH " + option + " = false");
+                execute("ALTER TABLE %s WITH " + option + " = true");
+                execute("ALTER MATERIALIZED VIEW " + KEYSPACE + '.' + view + " WITH " + option + " = true");
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 }

@@ -638,6 +638,12 @@ public interface StorageServiceMBean extends NotificationEmitter
     public Map<String, String> getViewBuildStatusesWithPort(String keyspace, String view);
 
     /**
+     * Builds the given materialized views of a table, or all of them, again from this node's base data, without
+     * removing their rows; returns what it started.
+     */
+    public String rebuildMaterializedView(String keyspace, String table, List<String> views);
+
+    /**
      * Change endpointsnitch class and dynamic-ness (and dynamic attributes) at runtime.
      *
      * This method is used to change the snitch implementation and/or dynamic snitch parameters.
@@ -1306,6 +1312,19 @@ public interface StorageServiceMBean extends NotificationEmitter
     long getNativeTransportTimeoutMillis();
     void setNativeTransportTimeoutMillis(long deadlineMillis);
 
+    /**
+     * @return the time in milliseconds a native transport connection has to finish authentication, 0 if disabled
+     */
+    long getNativeTransportAuthTimeoutMillis();
+
+    /**
+     * Sets the time a native transport connection has to finish authentication. Applies to connections established
+     * after the change, the timeout of already established connections is not changed.
+     *
+     * @param timeoutMillis timeout in milliseconds, 0 to disable
+     */
+    void setNativeTransportAuthTimeoutMillis(long timeoutMillis);
+
     boolean getEnforceNativeDeadlineForHints();
     void setEnforceNativeDeadlineForHints(boolean value);
 
@@ -1333,9 +1352,20 @@ public interface StorageServiceMBean extends NotificationEmitter
     boolean getForceOptimizedIndexStatusFormat();
     void setForceOptimizedIndexStatusFormat(boolean value);
 
+    /** @see org.apache.cassandra.config.Config.NewFeaturePeerVersionCheck */
+    String getNewFeaturePeerVersionCheck();
+    /** @param value {@code messaging} or {@code none}, see {@link org.apache.cassandra.config.Config.NewFeaturePeerVersionCheck} */
+    void setNewFeaturePeerVersionCheck(String value);
+
     void setPaxosRepairRaceWait(boolean paxosRepairCoordinatorWait);
 
     boolean getPaxosRepairRaceWait();
 
     public void dropPreparedStatements(boolean memoryOnly);
+
+    /** Gets the names of all tables for the given keyspace */
+    public List<String> getTablesForKeyspace(String keyspace);
+
+    /** Mutates the repaired state of all SSTables for the given SSTables */
+    public List<String> mutateSSTableRepairedState(boolean repaired, boolean preview, String keyspace, List<String> tables);
 }

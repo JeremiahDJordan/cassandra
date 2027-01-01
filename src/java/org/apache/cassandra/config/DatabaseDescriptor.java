@@ -30,6 +30,7 @@ import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Enumeration;
@@ -60,6 +61,7 @@ import com.google.common.collect.Sets;
 import com.google.common.primitives.Ints;
 import com.google.common.primitives.Longs;
 import com.google.common.util.concurrent.RateLimiter;
+import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
 import org.apache.cassandra.utils.Pair;
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -133,6 +135,9 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.REPLACE_NO
 import static org.apache.cassandra.config.CassandraRelevantProperties.REPLACE_TOKEN;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SEARCH_CONCURRENCY_FACTOR;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SSL_STORAGE_PORT;
+import static org.apache.cassandra.config.CassandraRelevantProperties.STARTUP_CLIENT_OPTION_KEY_MAX_LENGTH;
+import static org.apache.cassandra.config.CassandraRelevantProperties.STARTUP_CLIENT_OPTION_MAX_COUNT;
+import static org.apache.cassandra.config.CassandraRelevantProperties.STARTUP_CLIENT_OPTION_VALUE_MAX_LENGTH;
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_DIR;
 import static org.apache.cassandra.config.CassandraRelevantProperties.STORAGE_PORT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SUN_ARCH_DATA_MODEL;
@@ -473,7 +478,7 @@ public class DatabaseDescriptor
         String loaderClass = CONFIG_LOADER.getString();
         ConfigurationLoader loader = loaderClass == null
                                      ? new YamlConfigurationLoader()
-                                     : FBUtilities.construct(loaderClass, "configuration loading");
+                                     : FBUtilities.construct(loaderClass, "configuration loading", ConfigurationLoader.class);
             config = loader.loadConfig();
         }
 
@@ -701,6 +706,8 @@ public class DatabaseDescriptor
                                                            valueInBytes),
                                              false);
         }
+
+        validateStartupClientOptionLimits();
 
         if (conf.column_index_size != null)
             checkValidForByteConversion(conf.column_index_size, "column_index_size");
@@ -1093,6 +1100,9 @@ public class DatabaseDescriptor
 
         logInitializationOutcome(logger);
 
+        if (conf.new_feature_peer_version_check == null)
+            throw new ConfigurationException("new_feature_peer_version_check must be messaging or none", false);
+
         if (conf.max_space_usable_for_compactions_in_percentage < 0 || conf.max_space_usable_for_compactions_in_percentage > 1)
             throw new ConfigurationException("max_space_usable_for_compactions_in_percentage must be between 0 and 1", false);
 
@@ -1447,8 +1457,9 @@ public class DatabaseDescriptor
         }
         try
         {
-            Class<?> seedProviderClass = Class.forName(conf.seed_provider.class_name);
-            seedProvider = (SeedProvider)seedProviderClass.getConstructor(Map.class).newInstance(conf.seed_provider.parameters);
+            Class<? extends SeedProvider> seedProviderClass =
+                FBUtilities.classForNameWithoutInitialization(conf.seed_provider.class_name, "seed provider", SeedProvider.class);
+            seedProvider = seedProviderClass.getConstructor(Map.class).newInstance(conf.seed_provider.parameters);
         }
         // there are about 5 checked exceptions that could be thrown here.
         catch (Exception e)
@@ -1785,7 +1796,7 @@ public class DatabaseDescriptor
     {
         if (!snitchClassName.contains("."))
             snitchClassName = "org.apache.cassandra.locator." + snitchClassName;
-        IEndpointSnitch snitch = FBUtilities.construct(snitchClassName, "snitch");
+        IEndpointSnitch snitch = FBUtilities.construct(snitchClassName, "snitch", IEndpointSnitch.class);
         return dynamic ? new DynamicEndpointSnitch(snitch) : snitch;
     }
 
@@ -1793,7 +1804,7 @@ public class DatabaseDescriptor
     {
         if (!detectorClassName.contains("."))
             detectorClassName = "org.apache.cassandra.gms." + detectorClassName;
-        IFailureDetector detector = FBUtilities.construct(detectorClassName, "failure detector");
+        IFailureDetector detector = FBUtilities.construct(detectorClassName, "failure detector", IFailureDetector.class);
         return detector;
     }
 
@@ -2328,6 +2339,16 @@ public class DatabaseDescriptor
         conf.native_transport_idle_timeout = new DurationSpec.LongMillisecondsBound(nativeTransportTimeout);
     }
 
+    public static long nativeTransportAuthTimeout()
+    {
+        return conf.native_transport_auth_timeout.toMilliseconds();
+    }
+
+    public static void setNativeTransportAuthTimeout(long nativeTransportAuthTimeout)
+    {
+        conf.native_transport_auth_timeout = new DurationSpec.LongMillisecondsBound(nativeTransportAuthTimeout);
+    }
+
     public static long getRpcTimeout(TimeUnit unit)
     {
         return conf.request_timeout.to(unit);
@@ -2517,17 +2538,8 @@ public class DatabaseDescriptor
         conf.native_transport_max_backoff_on_queue_overload = new DurationSpec.LongMillisecondsBound(maxBackoffMillis, timeUnit);
     }
 
-    private static long native_transport_timeout_nanos_cached = -1;
-
     public static long getNativeTransportTimeout(TimeUnit timeUnit)
     {
-        if (timeUnit == TimeUnit.NANOSECONDS)
-        {
-            if (native_transport_timeout_nanos_cached == -1)
-                native_transport_timeout_nanos_cached = conf.native_transport_timeout.to(TimeUnit.NANOSECONDS);
-
-            return native_transport_timeout_nanos_cached;
-        }
         return conf.native_transport_timeout.to(timeUnit);
     }
 
@@ -4295,6 +4307,16 @@ public class DatabaseDescriptor
         return conf.stream_entire_sstables = value;
     }
 
+    public static boolean getEntireSSTableStreamDigestValidationEnabled()
+    {
+        return conf.entire_sstable_stream_digest_validation_enabled;
+    }
+
+    public static void setEntireSSTableStreamDigestValidationEnabled(boolean value)
+    {
+        conf.entire_sstable_stream_digest_validation_enabled = value;
+    }
+
     public static DurationSpec.LongMillisecondsBound getStreamTransferTaskTimeout()
     {
         return conf.stream_transfer_task_timeout;
@@ -4517,6 +4539,16 @@ public class DatabaseDescriptor
     public static void setMaterializedViewsEnabled(boolean enableMaterializedViews)
     {
         conf.materialized_views_enabled = enableMaterializedViews;
+    }
+
+    public static boolean isMaterializedViewsOnRepairEnabled()
+    {
+        return conf.materialized_views_on_repair_enabled;
+    }
+
+    public static void setMaterializedViewsOnRepairEnabled(boolean val)
+    {
+        conf.materialized_views_on_repair_enabled = val;
     }
 
     @Deprecated(since = "CC5") // SASI has been removed altogether, StartupChecks fail if this is true
@@ -5581,6 +5613,16 @@ public class DatabaseDescriptor
         conf.force_optimized_index_status_format = value;
     }
 
+    public static Config.NewFeaturePeerVersionCheck getNewFeaturePeerVersionCheck()
+    {
+        return conf.new_feature_peer_version_check;
+    }
+
+    public static void setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck value)
+    {
+        conf.new_feature_peer_version_check = Objects.requireNonNull(value);
+    }
+
     public static RepairRetrySpec getRepairRetrySpec()
     {
         return conf == null ? new RepairRetrySpec() : conf.repair.retries;
@@ -5691,5 +5733,47 @@ public class DatabaseDescriptor
         Preconditions.checkArgument(factor > 0.0, "ANN brute force expense factor must be greater than zero");
         Preconditions.checkArgument(factor <= StorageAttachedIndexOptions.MAXIMUM_ANN_BRUTE_FORCE_FACTOR, "ANN brute force expense factor must be at most " + StorageAttachedIndexOptions.MAXIMUM_ANN_BRUTE_FORCE_FACTOR);
         conf.sai_options.ann_brute_force_factor = factor;
+    }
+
+    public static AutoRepairConfig getAutoRepairConfig()
+    {
+        return conf.auto_repair;
+    }
+
+    public static double getRepairDiskHeadroomRejectRatio()
+    {
+        return conf.repair_disk_headroom_reject_ratio;
+    }
+
+    public static void setRepairDiskHeadroomRejectRatio(double value)
+    {
+        if (value < 0.0 || value > 1.0)
+        {
+            throw new IllegalArgumentException("Value must be >= 0 and <= 1 for repair_disk_headroom_reject_ratio");
+        }
+        conf.repair_disk_headroom_reject_ratio = value;
+    }
+
+    /**
+     * The limits on STARTUP options are system properties that StartupMessage parses on every new connection and on
+     * every STARTUP. Parse them here as well, so that a malformed value fails startup instead of failing every client
+     * connection once the node has reported itself as up.
+     */
+    @VisibleForTesting
+    static void validateStartupClientOptionLimits()
+    {
+        for (CassandraRelevantProperties limit : Arrays.asList(STARTUP_CLIENT_OPTION_MAX_COUNT,
+                                                               STARTUP_CLIENT_OPTION_KEY_MAX_LENGTH,
+                                                               STARTUP_CLIENT_OPTION_VALUE_MAX_LENGTH))
+        {
+            try
+            {
+                limit.getInt();
+            }
+            catch (ConfigurationException e)
+            {
+                throw new ConfigurationException(limit.getKey() + ": " + e.getMessage(), false);
+            }
+        }
     }
 }

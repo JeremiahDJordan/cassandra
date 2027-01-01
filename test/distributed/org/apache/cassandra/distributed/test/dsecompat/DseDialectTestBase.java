@@ -126,8 +126,8 @@ public abstract class DseDialectTestBase extends UpgradeTestBase
 
     /**
      * The native-library classes are shared between the instance class loaders of this build (one JNA registration
-     * for the JVM), but HCD 1.2's {@code NativeLibrary} facade expects the 4.0-line shape of that interface: each
-     * instance loads its own copies here.
+     * for the JVM), but HCD 1.2's {@code NativeLibrary} facade expects the 4.0-line shape of that interface: the
+     * HCD 1.2 nodes load their own copies here.
      */
     private static final Set<String> ISOLATED_CLASSES =
         ImmutableSet.of("org.apache.cassandra.utils.NativeLibraryWrapper",

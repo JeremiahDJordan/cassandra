@@ -67,6 +67,10 @@ install: build
 	dh_install $(BUILD_DIR)/tools/lib/fqltool.jar \
 		usr/share/cassandra
 
+	# Copy dsepreflight jars
+	dh_install $(BUILD_DIR)/tools/lib/dsepreflight.jar \
+		usr/share/cassandra
+
 	dh_link usr/share/cassandra/db-all-$(VERSION).jar \
 		usr/share/cassandra/db-all.jar
 

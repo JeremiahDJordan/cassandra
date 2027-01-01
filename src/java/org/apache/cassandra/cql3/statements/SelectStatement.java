@@ -128,10 +128,13 @@ import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
+import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
@@ -183,6 +186,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                                 "/ LOCAL_ONE / NODE_LOCAL. Consistency level %s was requested. " +
                                                                 "Downgrading the consistency level to %s.";
     public static final String TOPK_OFFSET_ERROR = "Top-K queries cannot be run with an offset. Offset was set to %d.";
+    public static final String GROUP_BY_FUNCTION_PEER_VERSION_ERROR = "GROUP BY functions aren't supported while the query can contact nodes on a " +
+                                                                      "messaging version before 5.0: nodes %s may run DataStax 4.0, which can't read them";
 
     private static final int NO_OFFSET = -1; // sentinel value meaning no offset has been explicitly requested
 
@@ -473,7 +478,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         {
             // getQuery(...) validates the query it builds before returning it; do the same for the supplied one.
             query = externalQuery;
-            query.validateSelectOptions(selectOptions, state.getClientState());
+            query.validateSelectOptions(selectOptions, state.getClientState(), options.getConsistency());
+            checkGroupByFunctionPeers(query, options.getConsistency());
             query.maybeValidateIndexes();
         }
 
@@ -527,7 +533,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
      * this runs the very same code as {@link #execute(QueryState, QueryOptions, Dispatcher.RequestTime)} — both
      * delegate to {@link #execute(QueryState, QueryOptions, ReadQuery, Dispatcher.RequestTime)}: consistency
      * validation, guardrails ({@link #validateQueryOptions}, {@code pageSize.guard}), the per-query validation
-     * {@code getQuery} applies to the query it builds ({@link ReadQuery#validateSelectOptions(SelectOptions, ClientState)},
+     * {@code getQuery} applies to the query it builds ({@link ReadQuery#validateSelectOptions(SelectOptions, ClientState, ConsistencyLevel)},
      * {@link ReadQuery#maybeValidateIndexes()}), read-threshold tracking
      * ({@link ReadQuery#trackWarnings()}), selection/projection, user {@code LIMIT}/{@code OFFSET}, aggregation,
      * dynamic-data masking, the single-shot fast path when paging can be skipped, read metrics/sensors, and page
@@ -637,12 +643,28 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         else
             query = getSliceCommands(options, state, columnFilter, rowFilter, dataLimits, nowInSec);
 
-        query.validateSelectOptions(selectOptions, state);
+        query.validateSelectOptions(selectOptions, state, options.getConsistency());
+        checkGroupByFunctionPeers(query, options.getConsistency());
 
         // If there's a secondary index that the command can use, have it validate the request parameters.
         query.maybeValidateIndexes();
 
         return query;
+    }
+
+    /**
+     * Refuses a query with a GROUP BY function while it can contact a node on a messaging version before 5.0, as
+     * DataStax 4.0 nodes can't deserialize one, see {@link DataStaxFeatureSupport#nodesNotSupporting}.
+     */
+    private void checkGroupByFunctionPeers(ReadQuery query, ConsistencyLevel consistency)
+    {
+        AggregationSpecification groupBy = query.limits().groupBySpecification();
+        if (groupBy == null || groupBy.kind() != AggregationSpecification.Kind.AGGREGATE_BY_PK_PREFIX_WITH_SELECTOR)
+            return;
+
+        Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupporting(table.keyspace, consistency, MessagingService::isVersion50OrLater);
+        if (!unsupported.isEmpty())
+            throw invalidRequest(GROUP_BY_FUNCTION_PEER_VERSION_ERROR, unsupported);
     }
 
     private ResultMessage.Rows execute(ReadQuery query,
@@ -1072,16 +1094,38 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     /**
      * Returns a read command that can be used internally to query all the rows queried by this SELECT for a
-     * give key (used for materialized views).
+     * give key (used for materialized views). It reads without indexes.
+     *
+     * @param allColumns whether the read fetches and queries every column of the table rather than those this SELECT
+     * selects
      */
-    public SinglePartitionReadCommand internalReadForView(DecoratedKey key, long nowInSec)
+    public SinglePartitionReadCommand internalReadForView(DecoratedKey key, long nowInSec, boolean allColumns)
+    {
+        QueryOptions options = QueryOptions.forInternalCalls(Collections.emptyList());
+        ClientState state = ClientState.forInternalCalls();
+        ColumnFilter columnFilter = allColumns
+                                    ? ColumnFilter.all(table)
+                                    : selection.newSelectors(options).getColumnFilter();
+        ClusteringIndexFilter filter = makeClusteringIndexFilter(options, state, columnFilter);
+        RowFilter rowFilter = getRowFilter(options, state, IndexRegistry.EMPTY);
+        return SinglePartitionReadCommand.create(table, nowInSec, columnFilter, rowFilter, DataLimits.NONE, key, filter, null);
+    }
+
+    /**
+     * Returns the query that materialized views use to select keys and clusterings. Like
+     * {@link #rowFilterForInternalCalls}, its filter uses no index analyzer.
+     */
+    public ReadQuery queryForView(long nowInSec)
     {
         QueryOptions options = QueryOptions.forInternalCalls(Collections.emptyList());
         ClientState state = ClientState.forInternalCalls();
         ColumnFilter columnFilter = selection.newSelectors(options).getColumnFilter();
-        ClusteringIndexFilter filter = makeClusteringIndexFilter(options, state, columnFilter);
         RowFilter rowFilter = getRowFilter(options, state, IndexRegistry.EMPTY);
-        return SinglePartitionReadCommand.create(table, nowInSec, columnFilter, rowFilter, DataLimits.NONE, key, filter);
+        if (rowFilter.isUnsatisfiable())
+            return ReadQuery.empty(table, DataLimits.NONE);
+        return restrictions.isKeyRange()
+               ? getRangeCommand(options, state, columnFilter, rowFilter, DataLimits.NONE, nowInSec)
+               : getSliceCommands(options, state, columnFilter, rowFilter, DataLimits.NONE, nowInSec);
     }
 
     /**
@@ -1616,7 +1660,17 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         public SelectStatement prepare(ClientState state, boolean forView, UnaryOperator<String> keyspaceMapper) throws InvalidRequestException
         {
             String ks = keyspaceMapper.apply(keyspace());
-            TableMetadata table = Schema.instance.validateTable(ks, name());
+            return prepare(state, Schema.instance.validateTable(ks, name()), forView);
+        }
+
+        /**
+         * Prepares this statement against {@code table}, the metadata of the table it names, rather than the table's
+         * current metadata in the schema.
+         */
+        public SelectStatement prepare(ClientState state, TableMetadata table, boolean forView)
+        throws InvalidRequestException
+        {
+            String ks = table.keyspace;
 
             // Besides actual restrictions (where clauses), prepareRestrictions will include the user-provided index hints,
             // which are needed to determine what indexes to use for the query and to validate whether filtering is needed.
@@ -1817,6 +1871,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                           boolean selectsOnlyStaticColumns,
                                                           boolean forView) throws InvalidRequestException
         {
+            // a view evaluates its filter without indexes
             return StatementRestrictions.create(state,
                                              StatementType.SELECT,
                                                 metadata,
@@ -1825,6 +1880,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                 orderings,
                                                 indexHints,
                                                 selectsOnlyStaticColumns,
+                                                !forView,
                                                 parameters.allowFiltering,
                                                 forView);
         }

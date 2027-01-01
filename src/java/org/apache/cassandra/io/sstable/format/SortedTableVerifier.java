@@ -547,7 +547,7 @@ public abstract class SortedTableVerifier<R extends SSTableReaderWithFilter> imp
                                              dataFile.getFilePointer(),
                                              dataFile.length(),
                                              verificationCompactionId,
-                                             ImmutableSet.of(sstable));
+                                             ImmutableSet.of(sstable)).withTotalCompressed(sstable.onDiskLength());
             }
             catch (Exception e)
             {

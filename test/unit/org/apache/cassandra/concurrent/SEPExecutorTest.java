@@ -28,11 +28,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -288,20 +290,27 @@ public class SEPExecutorTest
     }
 
     @Test
-    public void testMaybeExecuteImmediatelyRunsInlineAndCountsCompletion() throws Exception
+    public void testMaybeExecuteImmediatelyCountsCompletedTask() throws InterruptedException, TimeoutException
     {
-        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool");
+        // without a spinning worker the queued task stays unclaimed, so maybeExecuteImmediately runs on the calling thread
+        SharedExecutorPool sharedPool = new SharedExecutorPool("TestPool")
+        {
+            @Override
+            void maybeStartSpinningWorker()
+            {
+            }
+        };
         try
         {
             LocalAwareExecutorPlus executor = sharedPool.newExecutor(1, "TEST", "TEST");
-            Thread caller = Thread.currentThread();
-            AtomicBoolean ranOnCaller = new AtomicBoolean();
-            long before = executor.getCompletedTaskCount();
-
-            executor.maybeExecuteImmediately(() -> ranOnCaller.set(Thread.currentThread() == caller));
-
-            Assert.assertTrue("Task was not run on the calling thread", ranOnCaller.get());
-            Assert.assertEquals("Inline task was not counted as completed", before + 1, executor.getCompletedTaskCount());
+            CountDownLatch queuedTaskRan = new CountDownLatch(1);
+            executor.execute(queuedTaskRan::countDown);
+            AtomicReference<Thread> ranOn = new AtomicReference<>();
+            executor.maybeExecuteImmediately(() -> ranOn.set(Thread.currentThread()));
+            assertThat(ranOn.get()).isSameAs(Thread.currentThread());
+            assertThat(queuedTaskRan.await(10, TimeUnit.SECONDS)).isTrue();
+            Util.spinAssertEquals(0, executor::getActiveTaskCount, 10);
+            assertThat(executor.getCompletedTaskCount()).isEqualTo(2);
         }
         finally
         {

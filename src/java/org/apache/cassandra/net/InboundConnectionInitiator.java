@@ -21,12 +21,16 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.net.UnknownHostException;
 import java.security.cert.Certificate;
+import java.util.HashSet;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
@@ -53,9 +57,16 @@ import io.netty.handler.ssl.SslHandler;
 import org.apache.cassandra.auth.IInternodeAuthenticator;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.EncryptionOptions;
+import org.apache.cassandra.config.EncryptionOptions.ServerEncryptionOptions.InternodeEncryption;
 import org.apache.cassandra.exceptions.ConfigurationException;
+import org.apache.cassandra.gms.ApplicationState;
+import org.apache.cassandra.gms.EndpointState;
+import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.OutboundConnectionSettings.Framing;
+import org.apache.cassandra.nodes.IPeerInfo;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.security.ISslContextFactory;
 import org.apache.cassandra.security.SSLFactory;
 import org.apache.cassandra.streaming.StreamDeserializingTask;
@@ -311,10 +322,10 @@ public class InboundConnectionInitiator
                     return;
                 }
                 if (DseCompat.enabled() && initiate.isPre40()
-                    && (initiate.requestMessagingVersion == DseCompat.NET_VERSION_PUBLISHED
-                        || initiate.requestMessagingVersion == DseCompat.DSE_VERSION_BYTE))
+                    && isDseRequestAnsweredOtherwise(initiate.requestMessagingVersion))
                 {
-                    // a DSE node may give up such a socket without a third message and reconnect at 11 on a new one
+                    // a DSE node may give up such a socket without a third message and reconnect at our answer on a
+                    // new one
                     logger.debug("no third pre-4.0 handshake message from {} (requested version {}) within {} ms " +
                                  "(on {}); closing the socket",
                                  remote, initiate.requestMessagingVersion, HandshakeProtocol.TIMEOUT_MILLIS,
@@ -401,8 +412,10 @@ public class InboundConnectionInitiator
         }
 
         /**
-         * A pre-4.0 first message (DSE mode): refused unanswered for streaming, a version below 3.0 or encryption
-         * ({@link #pre40EncryptionCheckAddress}); otherwise answered with the dialect, awaiting the third message.
+         * A pre-4.0 first message (DSE mode): refused unanswered for streaming, a version below 3.0 or encryption,
+         * which a DSE-flagged one is checked for on its source address ({@link #isPre40EncryptionRequired}) and a plain
+         * one only when every peer must encrypt; otherwise answered with {@link DseCompat#pre40HandshakeVersion},
+         * awaiting the third message, which is checked on the broadcast address it names.
          */
         private void initiatePre40(ChannelHandlerContext ctx)
         {
@@ -427,14 +440,16 @@ public class InboundConnectionInitiator
                 return;
             }
 
-            if (isEncryptionRequired(pre40EncryptionCheckAddress(remote)) && !isChannelEncrypted(ctx))
+            // DSE 5.1 does not bind its sockets: a plain first message can come from any address of the peer's host
+            if (!isChannelEncrypted(ctx)
+                && (initiate.announcesDse() ? isPre40EncryptionRequired(remote) : isEncryptionRequiredForEveryPeer()))
             {
                 logger.warn("peer {} attempted to establish an unencrypted pre-4.0 connection", remote);
                 failHandshake(ctx);
                 return;
             }
 
-            // draining: a DSE peer would store the dialect of the answer as this node's version
+            // draining: a DSE peer would store the version of the answer as this node's version
             // (DsePeers#sendDseVersionBeforeShutdown)
             if (DsePeers.refusingPre40Handshakes())
             {
@@ -447,8 +462,9 @@ public class InboundConnectionInitiator
             // on another event loop: remember first who it said it is
             if (initiate.announcesDse())
                 AnnouncedDsePeers.record(remote.getAddress(), initiate.dseMessagingVersion);
-            logger.debug("peer {} sent a pre-4.0 handshake (requested version {}); answering {}", remote, requested, DseCompat.DSE_DIALECT);
-            ByteBuf response = HandshakeProtocol.Accept.respondPre40(DseCompat.DSE_DIALECT, ctx.alloc());
+            int answer = DseCompat.pre40HandshakeVersion(DseCompat.DSE_DIALECT);
+            logger.debug("peer {} sent a pre-4.0 handshake (requested version {}); answering {}", remote, requested, answer);
+            ByteBuf response = HandshakeProtocol.Accept.respondPre40(answer, ctx.alloc());
             AsyncChannelPromise.writeAndFlush(ctx, response, (ChannelFutureListener) future -> {
                 if (!future.isSuccess())
                     exceptionCaught(future.channel(), future.cause());
@@ -458,19 +474,93 @@ public class InboundConnectionInitiator
         }
 
         /**
-         * The address the encryption requirement of a pre-4.0 first message is evaluated on: the socket's source port is
-         * ephemeral, so the peer is looked up by IP address with the default storage port, as the snitch knows it
-         * ({@code internode_encryption: dc} or {@code rack}).
+         * Whether a pre-4.0 first message requests a version DSE requests (its own first message, 11 or 12) other than
+         * the one we answer ({@link DseCompat#pre40HandshakeVersion}).
          */
-        @VisibleForTesting
-        static InetAddressAndPort pre40EncryptionCheckAddress(InetSocketAddress remote)
+        private static boolean isDseRequestAnsweredOtherwise(int requested)
         {
-            return InetAddressAndPort.getByAddress(remote.getAddress());
+            boolean dseRequest = requested == DseCompat.DSE_VERSION_BYTE || requested == DseCompat.DSE_DIALECT
+                                 || requested == DseCompat.NET_VERSION_PUBLISHED;
+            return dseRequest && requested != DseCompat.pre40HandshakeVersion(DseCompat.DSE_DIALECT);
         }
 
         /**
-         * The third (and last) message of the pre-4.0 handshake: the peer's version and address. Only the dialect we
-         * answered with is accepted.
+         * Whether a DSE-flagged first message must come encrypted: when it must for each of the addresses it is
+         * evaluated on ({@link #pre40EncryptionCheckAddresses}). A plain-text connection from an address that peers in
+         * several data centers have, such as a private address of the same VPC range in each region with
+         * Ec2MultiRegionSnitch, comes from the one that may connect in plain text; a third message that follows is
+         * checked on the broadcast address it names.
+         */
+        private boolean isPre40EncryptionRequired(InetSocketAddress remote)
+        {
+            for (InetAddressAndPort address : pre40EncryptionCheckAddresses(remote))
+            {
+                if (!isEncryptionRequired(address))
+                    return false;
+            }
+            return true;
+        }
+
+        private boolean isEncryptionRequiredForEveryPeer()
+        {
+            return !settings.encryption.isExplicitlyOptional()
+                   && settings.encryption.internode_encryption == InternodeEncryption.all;
+        }
+
+        /**
+         * The addresses the encryption requirement of a DSE-flagged first message is evaluated on, as the snitch knows
+         * the peers ({@code internode_encryption: dc} or {@code rack}): the broadcast addresses of the known peers
+         * whose address, the listen address they gossip ({@code INTERNAL_ADDRESS_AND_PORT}, else {@code INTERNAL_IP})
+         * or their saved preferred IP is the socket's source IP address. A DSE 6 node connects from its listen address,
+         * which can differ from its broadcast address (Ec2MultiRegionSnitch within a region,
+         * GossipingPropertyFileSnitch with {@code prefer_local}); after a restart, before any gossip, the preferred IP
+         * saved for it (imported from DSE's nodes file) is that address. For a source address of no known peer, that
+         * address, with the default storage port: the source port is ephemeral.
+         */
+        @VisibleForTesting
+        static Set<InetAddressAndPort> pre40EncryptionCheckAddresses(InetSocketAddress remote)
+        {
+            InetAddress source = remote.getAddress();
+            Set<InetAddressAndPort> peers = new HashSet<>();
+            for (InetAddressAndPort peer : Gossiper.instance.getEndpoints())
+            {
+                if (peer.getAddress().equals(source) || source.equals(gossipedListenAddress(peer)))
+                    peers.add(peer);
+            }
+            for (IPeerInfo peer : Nodes.peers().all())
+            {
+                InetAddressAndPort preferred = peer.getPreferredAddressAndPort();
+                if (peer.isExisting() && preferred != null && preferred.getAddress().equals(source))
+                    peers.add(peer.getPeerAddressAndPort());
+            }
+            return peers.isEmpty() ? Set.of(InetAddressAndPort.getByAddress(source)) : peers;
+        }
+
+        @Nullable
+        private static InetAddress gossipedListenAddress(InetAddressAndPort peer)
+        {
+            EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(peer);
+            if (state == null)
+                return null;
+            VersionedValue address = state.getApplicationState(ApplicationState.INTERNAL_ADDRESS_AND_PORT);
+            if (address == null)
+                address = state.getApplicationState(ApplicationState.INTERNAL_IP);
+            if (address == null)
+                return null;
+            try
+            {
+                // gossiped as a literal address, which needs no name lookup
+                return InetAddressAndPort.getByName(address.value).getAddress();
+            }
+            catch (UnknownHostException e)
+            {
+                return null;
+            }
+        }
+
+        /**
+         * The third (and last) message of the pre-4.0 handshake: the peer's version and address. Only the version we
+         * answered or the dialect is accepted: DSE 6.9 continues at the lower of its request and our answer.
          */
         @VisibleForTesting
         void confirmPre40(ChannelHandlerContext ctx, ByteBuf in)
@@ -490,10 +580,12 @@ public class InboundConnectionInitiator
                 return;
 
             logger.trace("Received third handshake message from peer {}, message = {}", ctx.channel().remoteAddress(), confirmOutboundPre40);
-            if (confirmOutboundPre40.maxMessagingVersion != DseCompat.DSE_DIALECT)
+            int confirmed = confirmOutboundPre40.maxMessagingVersion;
+            int answered = DseCompat.pre40HandshakeVersion(DseCompat.DSE_DIALECT);
+            if (confirmed != answered && confirmed != DseCompat.DSE_DIALECT)
             {
                 logger.warn("peer {} ({}) confirmed the pre-4.0 handshake with version {} instead of the {} we answered; closing",
-                            ctx.channel().remoteAddress(), confirmOutboundPre40.from, confirmOutboundPre40.maxMessagingVersion, DseCompat.DSE_DIALECT);
+                            ctx.channel().remoteAddress(), confirmOutboundPre40.from, confirmed, answered);
                 failHandshake(ctx);
                 return;
             }

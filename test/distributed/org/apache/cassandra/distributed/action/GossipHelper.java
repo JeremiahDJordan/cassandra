@@ -22,15 +22,23 @@ import java.io.IOException;
 import java.io.Serializable;
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+
+import com.google.common.util.concurrent.Uninterruptibles;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.dht.IPartitioner;
@@ -51,12 +59,27 @@ import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIP_SETTLE_MIN_WAIT_MS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIP_SETTLE_POLL_INTERVAL_MS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.GOSSIP_SETTLE_POLL_SUCCESSES_REQUIRED;
 import static org.apache.cassandra.distributed.impl.DistributedTestSnitch.toCassandraInetAddressAndPort;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.junit.Assert.assertTrue;
 
 public class GossipHelper
 {
+    private static final Logger logger = LoggerFactory.getLogger(GossipHelper.class);
+
+    // the states that change all the time, and those a node has of itself but drops from the states of its peers
+    // (EndpointState#removeMajorVersion3LegacyApplicationStates)
+    private static final Set<ApplicationState> STATES_NOT_COMPARED = EnumSet.of(ApplicationState.LOAD,
+                                                                                ApplicationState.SEVERITY,
+                                                                                ApplicationState.STATUS,
+                                                                                ApplicationState.INTERNAL_IP,
+                                                                                ApplicationState.RPC_ADDRESS);
+
     public static InstanceAction statusToBlank(IInvokableInstance newNode)
     {
         return (instance) -> changeGossipState(instance, newNode,Collections.emptyList());
@@ -458,6 +481,80 @@ public class GossipHelper
                 }
             });
         });
+    }
+
+    /**
+     * Waits until the nodes have the same schema and see each other up, each with the gossip state the others have of
+     * themselves. Gives up without failing after the time that {@link Gossiper#waitToSettle()} takes at least, as some
+     * tests start nodes that can't see each other.
+     */
+    public static void waitToSettle(Supplier<List<IInvokableInstance>> nodes)
+    {
+        long deadline = nanoTime() + MILLISECONDS.toNanos(GOSSIP_SETTLE_MIN_WAIT_MS.getInt() +
+                                                          (long) GOSSIP_SETTLE_POLL_SUCCESSES_REQUIRED.getInt() * GOSSIP_SETTLE_POLL_INTERVAL_MS.getInt());
+        while (!isSettled(nodes))
+        {
+            if (nanoTime() - deadline > 0)
+            {
+                logger.warn("The nodes still see different gossip states of each other");
+                return;
+            }
+            Uninterruptibles.sleepUninterruptibly(50, MILLISECONDS);
+        }
+    }
+
+    private static boolean isSettled(Supplier<List<IInvokableInstance>> nodes)
+    {
+        try
+        {
+            return isSettled(nodes.get());
+        }
+        catch (RuntimeException e)
+        {
+            // one of the nodes stops or restarts
+            return false;
+        }
+    }
+
+    private static boolean isSettled(List<IInvokableInstance> nodes)
+    {
+        Map<String, Map<String, String>> ownStates = new HashMap<>();
+        List<Map<String, Map<String, String>>> views = new ArrayList<>();
+        for (IInvokableInstance node : nodes)
+        {
+            Map<String, Map<String, String>> view = node.callOnInstance(GossipHelper::liveStates);
+            String address = node.callOnInstance(() -> FBUtilities.getBroadcastAddressAndPort().getHostAddressAndPort());
+            ownStates.put(address, view.get(address));
+            views.add(view);
+        }
+        return views.stream().allMatch(view -> view.entrySet().containsAll(ownStates.entrySet()))
+               && ownStates.values().stream().map(state -> state.get(ApplicationState.SCHEMA.name())).distinct().count() <= 1;
+    }
+
+    /**
+     * @return the gossip states of the live nodes by address, and whether the node has each of them in its ring
+     */
+    private static Map<String, Map<String, String>> liveStates()
+    {
+        Map<String, Map<String, String>> states = new HashMap<>();
+        for (InetAddressAndPort endpoint : Gossiper.instance.getLiveMembers())
+        {
+            EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(endpoint);
+            // a restarted node is live, but not alive until it has answered
+            if (state == null || !state.isAlive())
+                continue;
+
+            Map<String, String> values = new HashMap<>();
+            values.put("generation", String.valueOf(state.getHeartBeatState().getGeneration()));
+            for (Map.Entry<ApplicationState, VersionedValue> entry : state.states())
+            {
+                if (!STATES_NOT_COMPARED.contains(entry.getKey()))
+                    values.put(entry.getKey().name(), entry.getValue().value);
+            }
+            values.put("ring member", String.valueOf(StorageService.instance.getTokenMetadata().isMember(endpoint)));
+            states.put(endpoint.getHostAddressAndPort(), values);
+        }
+        return states;
     }
 
     private static int getOrDefaultMessagingVersion(IInvokableInstance target, IInstance peer)

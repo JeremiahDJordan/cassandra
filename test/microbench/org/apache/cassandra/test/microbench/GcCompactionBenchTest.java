@@ -42,6 +42,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.CompactionSSTable;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.RowPurger;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
@@ -52,6 +53,8 @@ import org.apache.cassandra.utils.FBUtilities;
 import static org.apache.cassandra.utils.Clock.Global.currentTimeMillis;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
+// FIXME – rewrite to jmh bench classes
+// https://issues.apache.org/jira/browse/CASSANDRA-17964?focusedCommentId=17680480&page=com.atlassian.jira.plugin.system.issuetabpanels:comment-tabpanel#comment-17680480
 public class GcCompactionBenchTest extends CQLTester
 {
     private static final String SIZE_TIERED_STRATEGY = "SizeTieredCompactionStrategy', 'min_sstable_size' : '0";
@@ -356,9 +359,9 @@ public class GcCompactionBenchTest extends CQLTester
 
     int countRows(ColumnFamilyStore cfs)
     {
-        boolean enforceStrictLiveness = cfs.metadata().enforceStrictLiveness();
+        RowPurger rowPurger = cfs.metadata().rowPurger();
         long nowInSec = FBUtilities.nowInSeconds();
-        return count(cfs, x -> x.isRow() && ((Row) x).hasLiveData(nowInSec, enforceStrictLiveness));
+        return count(cfs, x -> x.isRow() && ((Row) x).hasLiveData(nowInSec, rowPurger));
     }
 
     private int count(ColumnFamilyStore cfs, Predicate<Unfiltered> predicate)

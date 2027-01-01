@@ -468,6 +468,26 @@ public class DsePreflightTest
         assertThat(run.messages("GRAPH_KEYSPACE")).contains("people (graph_engine Core)").contains("classic_graph (rows in system_schema.vertices or system_schema.edges)");
     }
 
+    /**
+     * A DSE 6.8 Classic graph without graph_engine: the keyspaces g and g_system, the last with the graph's shared_data
+     * table. Keyspaces orders and orders_system, without that table, are no graph.
+     */
+    @Test
+    public void aClassicGraphWithoutGraphEngineBlocks() throws IOException
+    {
+        DseNodeFixture node = node();
+        node.writeRows("system_schema", "keyspaces", KEYSPACES_KEY, List.of(),
+                       row("g").with("durable_writes", true).with("replication", simpleStrategy()),
+                       row("g_system").with("durable_writes", true).with("replication", simpleStrategy()),
+                       row("orders").with("durable_writes", true).with("replication", simpleStrategy()),
+                       row("orders_system").with("durable_writes", true).with("replication", simpleStrategy()));
+        node.writeRows("system_schema", "tables", KEYSPACES_KEY, TABLES_KEY,
+                       withTableOptions(row("g_system", "shared_data"), stcs(), lz4()),
+                       withTableOptions(row("orders_system", "events"), stcs(), lz4()));
+        Run run = assertBlocked(run(node), "GRAPH_KEYSPACE");
+        assertThat(run.messages("GRAPH_KEYSPACE")).isEqualTo("DSE Graph keyspaces: g (with g_system.shared_data)");
+    }
+
     @Test
     public void analyticsDsefsAndAdvancedReplicationKeyspacesBlockEvenEmpty() throws IOException
     {
@@ -497,6 +517,135 @@ public class DsePreflightTest
         Run run = assertBlocked(run(node), "ADVANCED_REPLICATION");
         assertThat(run.findings("ADVANCED_REPLICATION")).hasSize(2);
         assertThat(run.codes(Finding.Severity.BLOCKING)).contains("DSEFS");
+    }
+
+    /**
+     * Without advanced_replication_directory, DSE's default, advrep next to the CDC directory with cdc_enabled, is
+     * checked.
+     */
+    @Test
+    public void theDefaultAdvancedReplicationDirectoryIsChecked() throws IOException
+    {
+        DseNodeFixture node = node();
+        node.editYaml("cassandra.yaml", yaml -> yaml.put("cdc_enabled", true));
+        Path advrep = Files.createDirectories(node.root.resolve("var/advrep"));
+        assertReady(run(node));
+        Files.write(advrep.resolve("channel.log"), new byte[]{ 1 });
+        assertThat(assertBlocked(run(node), "ADVANCED_REPLICATION").messages("ADVANCED_REPLICATION"))
+        .isEqualTo("the DSE Advanced Replication directory " + advrep + " holds files");
+    }
+
+    /** An empty dse.yaml leaves DSE's default Advanced Replication directory, which is checked. */
+    @Test
+    public void theDefaultAdvancedReplicationDirectoryIsCheckedWithAnEmptyDseYaml() throws IOException
+    {
+        DseNodeFixture node = node();
+        node.editYaml("cassandra.yaml", yaml -> yaml.put("cdc_enabled", true));
+        Files.write(node.conf.resolve("dse.yaml"), new byte[0]);
+        Path advrep = Files.createDirectories(node.root.resolve("var/advrep"));
+        Files.write(advrep.resolve("channel.log"), new byte[]{ 1 });
+        assertThat(assertBlocked(run(node), "ADVANCED_REPLICATION").messages("ADVANCED_REPLICATION"))
+        .isEqualTo("the DSE Advanced Replication directory " + advrep + " holds files");
+    }
+
+    /** An Advanced Replication directory that cannot be listed blocks. */
+    @Test
+    public void anAdvancedReplicationDirectoryThatCannotBeListedBlocks() throws IOException
+    {
+        DseNodeFixture node = node();
+        node.editYaml("cassandra.yaml", yaml -> yaml.put("cdc_enabled", true));
+        Path advrep = Files.write(node.root.resolve("var/advrep"), new byte[]{ 1 });
+        assertThat(assertBlocked(run(node), "INSPECTION_ERROR").messages("INSPECTION_ERROR"))
+        .startsWith("the inspection of the DSE Advanced Replication directory " + advrep + " failed: ");
+    }
+
+    /**
+     * The directories DSE's cassandra.yaml does not set default to {@code <dse home>/data} for a tarball installation,
+     * whose start script sets it, and to {@code /var/lib/cassandra} otherwise.
+     */
+    @Test
+    public void theDefaultDirectoriesOfATarballInstallationAreUnderItsHome() throws IOException
+    {
+        Path home = temporaryFolder.newFolder().toPath();
+        Path tarballConf = Files.createDirectories(home.resolve("resources/cassandra/conf"));
+        Files.write(tarballConf.resolve(NodeLayout.CASSANDRA_YAML), "cluster_name: c\n".getBytes(StandardCharsets.UTF_8));
+        NodeLayout.Options options = new NodeLayout.Options();
+        options.dseHome = home;
+        options.confDir = tarballConf;
+        options.dseYaml = home.resolve("resources/dse/conf/dse.yaml");
+        NodeLayout tarball = new NodeLayout(options);
+        assertThat(tarball.dataDirectories).containsExactly(new File(home.resolve("data/data")));
+        assertThat(tarball.commitLogDirectory).isEqualTo(new File(home.resolve("data/commitlog")));
+        // without cdc_enabled, DSE's constant
+        assertThat(tarball.defaultAdvancedReplicationDirectories(false))
+        .containsExactly(NodeLayout.DSE_STORAGE_DIR.resolve("advrep"));
+
+        Path otherConf = temporaryFolder.newFolder().toPath();
+        Files.write(otherConf.resolve(NodeLayout.CASSANDRA_YAML), "cluster_name: c\n".getBytes(StandardCharsets.UTF_8));
+        options.confDir = otherConf;
+        NodeLayout elsewhere = new NodeLayout(options);
+        assertThat(elsewhere.commitLogDirectory).isEqualTo(new File(NodeLayout.DSE_STORAGE_DIR.resolve("commitlog")));
+        assertThat(elsewhere.defaultAdvancedReplicationDirectories(false))
+        .containsExactly(NodeLayout.DSE_STORAGE_DIR.resolve("advrep"));
+    }
+
+    /**
+     * Without advanced_replication_directory, DSE's advrep is next to the CDC directory, the default one under the
+     * storage directory, which DSE 5.1 sets whatever cdc_enabled says and DSE 6 only with cdc_enabled: true; DSE's
+     * constant /var/lib/cassandra/advrep otherwise, and for the root as CDC directory. A relative CDC directory, which
+     * DSE resolves against its working directory, has both checked, as an assumption.
+     */
+    @Test
+    public void theDefaultAdvancedReplicationDirectoryFollowsTheCdcSettings() throws IOException
+    {
+        Path home = temporaryFolder.newFolder().toPath();
+        Path conf = Files.createDirectories(home.resolve("resources/cassandra/conf"));
+        NodeLayout.Options options = new NodeLayout.Options();
+        options.dseHome = home;
+        options.confDir = conf;
+        options.dseYaml = home.resolve("resources/dse/conf/dse.yaml");
+        Path constant = NodeLayout.DSE_STORAGE_DIR.resolve("advrep");
+
+        NodeLayout cdcOff = layout(options, "cdc_enabled: false\ncdc_raw_directory: /x/cdc\n");
+        assertThat(cdcOff.defaultAdvancedReplicationDirectories(false)).containsExactly(constant);
+        assertThat(cdcOff.defaultAdvancedReplicationDirectories(true)).containsExactly(Path.of("/x/advrep"));
+        assertThat(layout(options, "").defaultAdvancedReplicationDirectories(true))
+        .containsExactly(home.resolve("data/advrep"));
+        assertThat(layout(options, "cdc_enabled: true\n").defaultAdvancedReplicationDirectories(false))
+        .containsExactly(home.resolve("data/advrep"));
+        assertThat(layout(options, "cdc_enabled: true\ncdc_raw_directory: /x/cdc\n").defaultAdvancedReplicationDirectories(false))
+        .containsExactly(Path.of("/x/advrep"));
+        assertThat(layout(options, "cdc_enabled: true\ncdc_raw_directory: /\n").defaultAdvancedReplicationDirectories(false))
+        .containsExactly(constant);
+
+        NodeLayout relative = layout(options, "cdc_enabled: true\ncdc_raw_directory: cdc/raw\n");
+        assertThat(relative.defaultAdvancedReplicationDirectories(false))
+        .containsExactly(home.resolve("data/cdc/advrep"), constant);
+        DseNodeFixture node = node();
+        node.editYaml("cassandra.yaml", yaml -> {
+            yaml.put("cdc_enabled", true);
+            yaml.put("cdc_raw_directory", "cdc/raw");
+        });
+        assertThat(run(node).messages("DEFAULTS_ASSUMED"))
+        .contains("advanced_replication_directory (relative cdc_raw_directory cdc/raw): ", " or " + constant);
+        // resolved under /var/lib/cassandra, both are DSE's constant
+        node.editYaml("cassandra.yaml", yaml -> yaml.put("cdc_raw_directory", "cdc_raw"));
+        assertThat(run(node).messages("DEFAULTS_ASSUMED"))
+        .contains("advanced_replication_directory (relative cdc_raw_directory cdc_raw): " + constant);
+
+        // dse.yaml names the directory: no default
+        Files.createDirectories(options.dseYaml.getParent());
+        Files.write(options.dseYaml, "advanced_replication_options:\n  advanced_replication_directory: /y/advrep\n"
+                                     .getBytes(StandardCharsets.UTF_8));
+        NodeLayout named = layout(options, "cdc_enabled: true\ncdc_raw_directory: cdc/raw\n");
+        assertThat(named.defaultAdvancedReplicationDirectories(true)).isEmpty();
+    }
+
+    private static NodeLayout layout(NodeLayout.Options options, String cassandraYaml) throws IOException
+    {
+        Files.write(options.confDir.resolve(NodeLayout.CASSANDRA_YAML),
+                    ("cluster_name: c\n" + cassandraYaml).getBytes(StandardCharsets.UTF_8));
+        return new NodeLayout(options);
     }
 
     // ---- classes, types and table options ----
@@ -834,50 +983,167 @@ public class DsePreflightTest
     }
 
     @Test
-    public void aMaterializedViewBlocks() throws IOException
+    public void javaFunctionsWarn() throws IOException
+    {
+        DseNodeFixture node = node();
+        node.writeRows("system_schema", "functions", KEYSPACES_KEY, FUNCTIONS_KEY,
+                       function("lab", "java_ok", "java"), function("lab", "upper_ok", "Java"));
+        assertThat(assertReady(run(node)).messages("JAVA_UDF"))
+        .isEqualTo("user-defined functions written in Java, which HCD 2.0 runs only with " +
+                   "user_defined_functions_enabled: true: lab.java_ok(int), lab.upper_ok(int)");
+    }
+
+    /** A view blocks until this node has its built marker in system.built_views, and then passes. */
+    @Test
+    public void aViewBlocksUntilBuiltOnThisNode() throws IOException
     {
         DseNodeFixture node = DseNodeFixture.create(temporaryFolder.newFolder().toPath(), true);
-        Run run = assertBlocked(run(node), SchemaInspector.MATERIALIZED_VIEW);
-        assertThat(run.codes(Finding.Severity.BLOCKING)).containsExactly(SchemaInspector.MATERIALIZED_VIEW);
+        Run run = assertBlocked(run(node), SchemaInspector.VIEW_BUILD);
+        assertThat(run.codes(Finding.Severity.BLOCKING)).containsExactly(SchemaInspector.VIEW_BUILD);
+        assertThat(run.messages(SchemaInspector.VIEW_BUILD))
+            .isEqualTo("materialized views not built on this node: lab.wide_by_v (base table lab.wide)");
         @SuppressWarnings("unchecked")
         Map<String, Object> schema = (Map<String, Object>) run.report.inputs.get("schema");
         assertThat(schema).containsEntry("views", 1);
+
+        node.writeBuiltViews("lab", "wide_by_v");
+        assertReady(run(node));
     }
 
+    /** A node without views passes, whatever its system.built_views holds. */
     @Test
-    public void everyMaterializedViewIsListedOnceWhateverItsOptionsOrColumns() throws IOException
+    public void builtViewsAreNotReadWithoutViews() throws IOException
+    {
+        DseNodeFixture node = node();
+        node.writeBuiltViews("lab", "gone_view");
+        try (Stream<Path> files = Files.walk(node.data.resolve("system")))
+        {
+            for (Path file : (Iterable<Path>) files.filter(f -> f.toString().contains("built_views") &&
+                                                                (f.toString().endsWith("-Data.db") ||
+                                                                 f.toString().endsWith("-Statistics.db")))::iterator)
+                Files.write(file, new byte[]{ 1, 2, 3 });
+        }
+        assertThat(run(node).codes(Finding.Severity.BLOCKING)).doesNotContain(SchemaInspector.VIEW_BUILD);
+    }
+
+    /**
+     * The views an upgraded node refuses to start with block under MATERIALIZED_VIEW, those it cannot load under the
+     * findings of the tables; the views of the system keyspaces are no traces.
+     */
+    @Test
+    public void viewsAnUpgradedNodeRefusesBlock() throws IOException
     {
         DseNodeFixture node = DseNodeFixture.create(temporaryFolder.newFolder().toPath(), true);
-        // views HCD 2.0 could not load, on tiered storage, encrypted: listed under MATERIALIZED_VIEW only
+        node.writeBuiltViews("lab", "wide_by_v", "no_columns", "orphan", "tiered", "secret", "liked", "ored", "future",
+                             "dropped");
+        UUID wide = tableId(node, "lab", "wide");
         Map<String, String> tiered = Map.of("class", SchemaInspector.TIERED_COMPACTION_STRATEGY);
         Map<String, String> encrypted = Map.of("class", "org.apache.cassandra.io.compress.Encryptor",
                                                "cipher_algorithm", "AES/ECB/PKCS5Padding");
         node.writeRows("system_schema", "views", KEYSPACES_KEY, List.of("view_name"),
-                       view("lab", "no_columns", "wide"), view("lab", "orphan", "gone"),
-                       view("lab", "tiered", "wide").with("compaction", tiered),
-                       view("lab", "secret", "wide").with("compression", encrypted),
+                       view("lab", "no_columns", "wide").with("base_table_id", wide),
+                       view("lab", "orphan", "gone"),
+                       view("lab", "tiered", "wide").with("base_table_id", wide).with("compaction", tiered),
+                       view("lab", "secret", "wide").with("base_table_id", wide).with("compression", encrypted),
+                       view("lab", "liked", "wide").with("base_table_id", wide)
+                                                   .with("where_clause", "pk IS NOT NULL AND v LIKE 'a%'"),
+                       view("lab", "ored", "wide").with("base_table_id", wide)
+                                                  .with("where_clause", "pk IS NOT NULL AND (v = 'a' OR v = 'b')"),
+                       view("lab", "future", "wide").with("base_table_id", wide).with("version", 2),
+                       view("lab", "dropped", "wide").with("base_table_id", wide)
+                                                     .with("where_clause",
+                                                           "pk IS NOT NULL AND v IS NOT NULL AND gone IS NOT NULL"),
                        view("system_distributed", "not_a_trace", "view_build_status"));
+        List<DseNodeFixture.SchemaRow> columns = new ArrayList<>();
+        for (String view : new String[]{ "orphan", "tiered", "secret", "liked", "ored", "future", "dropped" })
+        {
+            columns.add(column("lab", view, "pk", "partition_key", 0, "int"));
+            columns.add(column("lab", view, "v", "clustering", 0, "text"));
+        }
         node.writeRows("system_schema", "columns", KEYSPACES_KEY, COLUMNS_KEY,
-                       column("lab", "orphan", "pk", "partition_key", 0, "int"),
-                       column("lab", "orphan", "v", "clustering", 0, "text"));
+                       columns.toArray(new DseNodeFixture.SchemaRow[0]));
+        Run run = assertBlocked(run(node), SchemaInspector.MATERIALIZED_VIEW);
+        assertThat(run.codes(Finding.Severity.BLOCKING)).containsExactlyInAnyOrder(SchemaInspector.MATERIALIZED_VIEW,
+                                                                                   "TIERED_STORAGE", "TDE_TABLE");
+        assertThat(run.messages(SchemaInspector.MATERIALIZED_VIEW))
+            .startsWith("materialized views HCD 2.0 does not maintain: ")
+            .contains("lab.future (base table lab.wide) has the format version 2, which HCD 2.0 does not know",
+                      "lab.liked (base table lab.wide) filters with LIKE",
+                      "lab.no_columns (base table lab.wide) has no column in system_schema.columns",
+                      "lab.orphan (base table lab.gone) has no base table of id ",
+                      "lab.ored (base table lab.wide) filters with OR",
+                      "lab.dropped (base table lab.wide) filters on column gone, which its base table doesn't have")
+            .doesNotContain("wide_by_v", "tiered", "secret", "not_a_trace");
+        assertThat(run.messages("TIERED_STORAGE")).contains("lab.tiered");
+        assertThat(run.messages("TDE_TABLE")).contains("lab.secret");
+    }
+
+    /**
+     * A legacy view with more than one regular base column in its primary key blocks, which DSE 6.8 and 6.9 can't
+     * maintain either; a view of DSE's 6.7 format with them doesn't when it has the hidden columns DSE derives for it,
+     * and blocks without them, as an upgraded node refuses it.
+     */
+    @Test
+    public void aLegacyViewWithTwoRegularKeyColumnsBlocks() throws IOException
+    {
+        DseNodeFixture node = DseNodeFixture.create(temporaryFolder.newFolder().toPath(), true);
+        node.writeBuiltViews("lab", "wide_by_v", "legacy_vw", "dse_vw", "dse_ok");
+        UUID two = UUID.randomUUID();
+        node.writeRows("system_schema", "tables", KEYSPACES_KEY, TABLES_KEY,
+                       withTableOptions(row("lab", "two"), stcs(), lz4()).with("flags", Set.of("compound"))
+                                                                         .with("id", two));
+        List<DseNodeFixture.SchemaRow> columns = new ArrayList<>();
+        columns.add(column("lab", "two", "pk", "partition_key", 0, "int"));
+        columns.add(column("lab", "two", "v", "regular", -1, "int"));
+        columns.add(column("lab", "two", "w", "regular", -1, "int"));
+        for (String view : new String[]{ "legacy_vw", "dse_vw", "dse_ok" })
+        {
+            columns.add(column("lab", view, "v", "partition_key", 0, "int"));
+            columns.add(column("lab", view, "w", "clustering", 0, "int"));
+            columns.add(column("lab", view, "pk", "clustering", 1, "int"));
+        }
+        node.writeRows("system_schema", "columns", KEYSPACES_KEY, COLUMNS_KEY,
+                       columns.toArray(new DseNodeFixture.SchemaRow[0]));
+        String where = "v IS NOT NULL AND w IS NOT NULL AND pk IS NOT NULL";
+        node.writeRows("system_schema", "views", KEYSPACES_KEY, List.of("view_name"),
+                       view("lab", "legacy_vw", "two").with("base_table_id", two).with("where_clause", where),
+                       view("lab", "dse_vw", "two").with("base_table_id", two).with("where_clause", where)
+                                                   .with("version", 1),
+                       view("lab", "dse_ok", "two").with("base_table_id", two).with("where_clause", where)
+                                                   .with("version", 1));
+        node.writeRows("system_schema", "hidden_columns", KEYSPACES_KEY, COLUMNS_KEY,
+                       column("lab", "dse_ok", ".v", "regular", -1, "int").with("required_for_liveness", true),
+                       column("lab", "dse_ok", ".w", "regular", -1, "int").with("required_for_liveness", true));
         Run run = assertBlocked(run(node), SchemaInspector.MATERIALIZED_VIEW);
         assertThat(run.codes(Finding.Severity.BLOCKING)).containsExactly(SchemaInspector.MATERIALIZED_VIEW);
         assertThat(run.messages(SchemaInspector.MATERIALIZED_VIEW))
-            .isEqualTo("materialized views: lab.no_columns (base table lab.wide), lab.orphan (base table lab.gone), " +
-                       "lab.secret (base table lab.wide), lab.tiered (base table lab.wide), " +
-                       "lab.wide_by_v (base table lab.wide)");
+            .isEqualTo("materialized views HCD 2.0 does not maintain: lab.dse_vw (base table lab.two) doesn't " +
+                       "have the columns DSE derives for it: [.v, .w], lab.legacy_vw (base table lab.two) has more " +
+                       "than one regular base column in its primary key");
     }
 
     @Test
     public void aViewRowWithoutItsBaseTableIsListedWithAQuestionMark() throws IOException
     {
         DseNodeFixture node = DseNodeFixture.create(temporaryFolder.newFolder().toPath(), true);
+        node.writeBuiltViews("lab", "wide_by_v", "partial");
         node.writeRows("system_schema", "views", KEYSPACES_KEY, List.of("view_name"),
                        withTableOptions(row("lab", "partial"), stcs(), lz4()));
         Run run = assertBlocked(run(node), SchemaInspector.MATERIALIZED_VIEW);
         assertThat(run.codes(Finding.Severity.BLOCKING)).containsExactly(SchemaInspector.MATERIALIZED_VIEW);
         assertThat(run.messages(SchemaInspector.MATERIALIZED_VIEW))
-            .isEqualTo("materialized views: lab.partial (base table lab.?), lab.wide_by_v (base table lab.wide)");
+            .isEqualTo("materialized views HCD 2.0 does not maintain: " +
+                       "lab.partial (base table lab.?) has no base table of id null");
+    }
+
+    private static UUID tableId(DseNodeFixture node, String keyspace, String table) throws IOException
+    {
+        DseTableReader.TableRows rows = DseTableReader.read(List.of(new File(node.data)), "system_schema", "tables",
+                                                            KEYSPACES_KEY, List.of("table_name"));
+        for (UntypedResultSet.Row row : rows.rows)
+            if (row.getString("keyspace_name").equals(keyspace) && row.getString("table_name").equals(table))
+                return row.getUUID("id");
+        throw new AssertionError("no table " + keyspace + '.' + table + " in the fixture");
     }
 
     /**
@@ -944,6 +1210,57 @@ public class DsePreflightTest
         enabled.editYaml("dse.yaml", yaml -> section(yaml, "system_info_encryption").put("enabled", true));
         assertThat(assertBlocked(run(enabled), "TDE_TABLE").messages("TDE_TABLE"))
         .isEqualTo("system_info_encryption.enabled is true in dse.yaml");
+    }
+
+    /**
+     * An sstable of another table that still names an encrypting compressor, as when the rewrite after the schema
+     * change was skipped or failed on this node, or whose CompressionInfo.db cannot be read, blocks.
+     */
+    @Test
+    public void encryptedSSTablesOfAnyTableBlock() throws IOException
+    {
+        DseNodeFixture node = node();
+        Path table = sstableOf(node, "ks", "t", TableId.generate(), "bb-1-bti",
+                               "org.apache.cassandra.io.compress.LZ4Compressor");
+        assertReady(run(node));
+
+        Path compressionInfo = table.resolve("bb-1-bti-CompressionInfo.db");
+        writeCompressionInfo(compressionInfo, ENCRYPTING_LZ4);
+        String encrypted = "sstables still encrypted, or with a CompressionInfo.db that cannot be read: ks.t: " +
+                           compressionInfo + " (EncryptingLZ4Compressor)";
+        assertThat(assertBlocked(run(node), "TDE_TABLE").messages("TDE_TABLE")).isEqualTo(encrypted);
+
+        // with system_info_encryption on, next to the finding of the setting
+        node.editYaml("dse.yaml", yaml -> section(yaml, "system_info_encryption").put("enabled", true));
+        assertThat(assertBlocked(run(node), "TDE_TABLE").findings("TDE_TABLE"))
+        .extracting(f -> f.message)
+        .containsExactlyInAnyOrder(SYSTEM_INFO_ENCRYPTION_MESSAGE, encrypted);
+        node.editYaml("dse.yaml", yaml -> section(yaml, "system_info_encryption").put("enabled", false));
+
+        Files.write(compressionInfo, new byte[]{ 0, 40, 'o' });
+        assertThat(assertBlocked(run(node), "TDE_TABLE").messages("TDE_TABLE"))
+        .isEqualTo("sstables still encrypted, or with a CompressionInfo.db that cannot be read: ks.t: " +
+                   compressionInfo + " (cannot be read: EOFException)");
+
+        // missing while the TOC.txt lists it, not an uncompressed sstable
+        Files.delete(compressionInfo);
+        Files.write(table.resolve("bb-1-bti-TOC.txt"), List.of("Data.db", "CompressionInfo.db", "TOC.txt"));
+        assertThat(assertBlocked(run(node), "TDE_TABLE").messages("TDE_TABLE"))
+        .isEqualTo("sstables still encrypted, or with a CompressionInfo.db that cannot be read: ks.t: " +
+                   compressionInfo + " (cannot be read: missing, listed in its TOC.txt)");
+        Files.write(table.resolve("bb-1-bti-TOC.txt"), List.of("Data.db", "TOC.txt"));
+        assertReady(run(node));
+    }
+
+    /** The encrypted sstables of a table the schema still encrypts are left to the finding of the schema. */
+    @Test
+    public void encryptedSSTablesOfATableTheSchemaEncryptsAreNotListedTwice() throws IOException
+    {
+        DseNodeFixture node = node();
+        addTable(node, "lab", "secret", stcs(), Map.of("class", ENCRYPTING_LZ4), Set.of("compound"), Map.of());
+        sstableOf(node, "lab", "secret", TableId.generate(), "bb-1-bti", ENCRYPTING_LZ4);
+        assertThat(assertBlocked(run(node), "TDE_TABLE").messages("TDE_TABLE"))
+        .isEqualTo("encrypted (TDE) tables: lab.secret (compression class " + ENCRYPTING_LZ4 + ')');
     }
 
     /** An encrypted sstable that a committed rewrite replaced, which DSE deletes in the background, is left out. */
@@ -1063,6 +1380,98 @@ public class DsePreflightTest
         Run run = assertBlocked(run(node), "AUTH_SCHEME");
         assertThat(run.messages("AUTH_SCHEME")).contains("[kerberos, ldap]").contains("role_management_options.mode is ldap");
         assertThat(run.codes(Finding.Severity.WARNING)).doesNotContain("AUTH_CONFIG_CHANGE");
+    }
+
+    /**
+     * DSE 6.9's OIDC, as a scheme or as the role mode, blocks as any scheme or role mode other than internal does,
+     * including a mode by authentication scheme; an internal one is a change only.
+     */
+    @Test
+    public void oidcAndExternalRolesByAuthenticationBlock() throws IOException
+    {
+        DseNodeFixture node = node();
+        node.editYaml("dse.yaml", yaml -> {
+            Map<String, Object> authentication = section(yaml, "authentication_options");
+            authentication.put("default_scheme", "oidc");
+            authentication.put("other_schemes", List.of("internal"));
+            Map<String, Object> roles = section(yaml, "role_management_options");
+            roles.put("mode", "oidc");
+            Map<String, Object> byAuthentication = new LinkedHashMap<>();
+            byAuthentication.put("internal", "ldap");
+            byAuthentication.put("ldap", null);
+            roles.put("mode_by_authentication", byAuthentication);
+        });
+        Run run = assertBlocked(run(node), "AUTH_SCHEME");
+        assertThat(run.messages("AUTH_SCHEME"))
+        .isEqualTo("DSE authentication or role management HCD 2.0 does not have: authentication_options in dse.yaml " +
+                   "uses the schemes [oidc] (default_scheme oidc, other_schemes [internal]), " +
+                   "role_management_options.mode is oidc in dse.yaml, " +
+                   "role_management_options.mode_by_authentication.internal is ldap in dse.yaml");
+
+        // a blank scheme is no scheme
+        node.editYaml("dse.yaml", yaml -> {
+            Map<String, Object> authentication = section(yaml, "authentication_options");
+            authentication.put("default_scheme", "internal");
+            authentication.put("other_schemes", List.of("", "INTERNAL"));
+            Map<String, Object> roles = section(yaml, "role_management_options");
+            roles.put("mode", "internal");
+            Map<String, Object> byAuthentication = new LinkedHashMap<>();
+            byAuthentication.put("internal", "internal");
+            byAuthentication.put("ldap", null);
+            roles.put("mode_by_authentication", byAuthentication);
+        });
+        Run internal = assertReady(run(node));
+        assertThat(internal.messages("AUTH_CONFIG_CHANGE"))
+        .contains("role_manager: CassandraRoleManager (was com.datastax.bdp.cassandra.auth.DseRoleManager in mode " +
+                  "internal)");
+
+        // OIDC only among the other schemes, the names in upper case
+        node.editYaml("dse.yaml", yaml -> {
+            Map<String, Object> authentication = section(yaml, "authentication_options");
+            authentication.put("default_scheme", "Internal");
+            authentication.put("other_schemes", List.of("OIDC"));
+        });
+        assertThat(assertBlocked(run(node), "AUTH_SCHEME").messages("AUTH_SCHEME"))
+        .isEqualTo("DSE authentication or role management HCD 2.0 does not have: authentication_options in dse.yaml " +
+                   "uses the schemes [oidc] (default_scheme Internal, other_schemes [OIDC])");
+
+        // authentication off: its schemes are not used
+        node.editYaml("dse.yaml", yaml -> section(yaml, "authentication_options").put("enabled", false));
+        assertThat(assertReady(run(node)).findings("AUTH_SCHEME")).isEmpty();
+    }
+
+    /** A non-DSE authorizer or role manager that HCD 2.0 does not have warns, as such an authenticator does. */
+    @Test
+    public void securityClassesHcdDoesNotHaveWarn() throws IOException
+    {
+        DseNodeFixture node = node();
+        node.editYaml("cassandra.yaml", yaml -> {
+            yaml.put("authorizer", "com.example.NoSuchAuthorizer");
+            yaml.put("role_manager", "com.example.NoSuchRoleManager");
+        });
+        assertThat(run(node).messages("UNSUPPORTED_AUTH_CLASS"))
+        .isEqualTo("the role manager com.example.NoSuchRoleManager is not in HCD 2.0\n" +
+                   "the authorizer com.example.NoSuchAuthorizer is not in HCD 2.0");
+
+        node.editYaml("cassandra.yaml", yaml -> {
+            yaml.put("authorizer", "CassandraAuthorizer");
+            yaml.put("role_manager", "org.apache.cassandra.auth.CassandraRoleManager");
+        });
+        assertThat(run(node).findings("UNSUPPORTED_AUTH_CLASS")).isEmpty();
+
+        // a class that is there is not initialised
+        node.editYaml("cassandra.yaml", yaml -> yaml.put("role_manager", FailsToInitialise.class.getName()));
+        assertThat(run(node).findings("UNSUPPORTED_AUTH_CLASS")).isEmpty();
+    }
+
+    /** A class whose initialisation fails. */
+    public static class FailsToInitialise
+    {
+        static
+        {
+            if (Boolean.TRUE)
+                throw new IllegalStateException("initialised");
+        }
     }
 
     @Test
@@ -1274,7 +1683,8 @@ public class DsePreflightTest
 
     /**
      * A version-1 hints file HCD 2.0 wrote in the DSE 6.9 mode is read to its end: one a crash cut warns that DSE drops
-     * the hints after the cut, one that cannot be read warns that DSE does not deliver it whole.
+     * the hints after the cut, one that cannot be read or holds a hint whose checksum does not match warns that DSE
+     * does not deliver it whole.
      */
     @Test
     public void hintsFilesOfHcdThatDseDeliversInPartWarn() throws IOException
@@ -1290,6 +1700,17 @@ public class DsePreflightTest
         assertThat(cut.messages("HINTS_TRUNCATED"))
         .startsWith("hints files of HCD 2.0 of which DSE drops some hints: " + name + " (a partial entry at byte ");
         assertThat(cut.codes(Finding.Severity.WARNING)).doesNotContain("HINTS_DAMAGED");
+
+        // DSE 6 decodes a hint of these files before checking its checksum: a damaged body can fail the whole file
+        byte[] body = whole.clone();
+        body[body.length - 5] ^= 1; // the last byte of the last hint
+        Files.write(file, body);
+        Run mismatch = assertReady(run(node));
+        assertThat(mismatch.messages("HINTS_DAMAGED"))
+        .startsWith("hints files of HCD 2.0 that cannot be read to their end, which DSE does not deliver whole: " +
+                    name + " (a hint whose checksum does not match, at byte ");
+        assertThat(mismatch.codes(Finding.Severity.WARNING)).doesNotContain("HINTS_TRUNCATED");
+        Files.write(file, whole);
 
         Path renamed = node.hints.resolve(name.replaceFirst("-\\d+-1\\.hints$", "-1-1.hints"));
         Files.move(file, renamed);
@@ -1502,6 +1923,20 @@ public class DsePreflightTest
         node.editYaml("cassandra.yaml",
                       yaml -> section(yaml, "server_encryption_options").put("internode_encryption", " all "));
         assertThat(run(node).report.node.internodeEncryption).isEqualTo("all");
+    }
+
+    /** DSE reads encryption_options, the old name of server_encryption_options, over it when set. */
+    @Test
+    public void theOldNameOfTheInternodeTlsSettingsIsRead() throws IOException
+    {
+        DseNodeFixture node = node();
+        node.editYaml("cassandra.yaml", yaml -> {
+            yaml.put("encryption_options", new LinkedHashMap<>(Map.of("internode_encryption", "dc")));
+            section(yaml, "server_encryption_options").put("internode_encryption", "none");
+        });
+        Run run = assertReady(run(node));
+        assertThat(run.report.node.internodeEncryption).isEqualTo("dc");
+        assertThat(run.messages("INTERNODE_TLS")).startsWith("internode_encryption: dc on DSE 6.8.65");
     }
 
     @Test
@@ -3240,7 +3675,8 @@ public class DsePreflightTest
     /** A row of {@code system_schema.views}: the view {@code keyspace.view} of {@code baseTable}, with DSE's table options. */
     private static DseNodeFixture.SchemaRow view(String keyspace, String view, String baseTable)
     {
-        return withTableOptions(row(keyspace, view), stcs(), lz4()).with("base_table_id", UUID.randomUUID())
+        return withTableOptions(row(keyspace, view), stcs(), lz4()).with("id", UUID.randomUUID())
+                                                                    .with("base_table_id", UUID.randomUUID())
                                                                     .with("base_table_name", baseTable)
                                                                     .with("include_all_columns", false)
                                                                     .with("where_clause", "v IS NOT NULL AND pk IS NOT NULL");

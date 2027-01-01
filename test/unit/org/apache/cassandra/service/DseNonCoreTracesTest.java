@@ -26,7 +26,6 @@ import java.util.function.Consumer;
 
 import org.junit.After;
 import org.junit.Before;
-import org.junit.BeforeClass;
 import org.junit.Test;
 
 import com.fasterxml.jackson.core.JsonGenerator;
@@ -44,9 +43,6 @@ import org.apache.cassandra.nodes.Dse6UpgradeNodesPersistence;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
-import org.apache.cassandra.schema.SchemaConstants;
-import org.apache.cassandra.schema.SchemaTestUtil;
-import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.msgpack.jackson.dataformat.MessagePackFactory;
@@ -72,14 +68,6 @@ public class DseNonCoreTracesTest extends CQLTester
     private StorageCompatibilityMode modeBefore;
     private File metadataBefore;
     private Path root;
-
-    @BeforeClass
-    public static void setUpSystemDistributed()
-    {
-        // the drop of a materialized view records it in system_distributed, which a test node has without the network
-        if (Schema.instance.getKeyspaceMetadata(SchemaConstants.DISTRIBUTED_KEYSPACE_NAME) == null)
-            SchemaTestUtil.addOrUpdateKeyspace(SystemDistributedKeyspace.metadata(), true);
-    }
 
     @Before
     public void setUp() throws Exception
@@ -203,6 +191,31 @@ public class DseNonCoreTracesTest extends CQLTester
         }
     }
 
+    /**
+     * A DSE 6.8 Classic graph without graph_engine refuses the start: the keyspaces g and g_system, the last with the
+     * graph's shared_data table. Keyspaces orders and orders_system, without that table, are no graph.
+     */
+    @Test
+    public void aClassicGraphWithoutGraphEngineRefusesTheStart() throws Throwable
+    {
+        List<String> keyspaces = List.of("g", "g_system", "orders", "orders_system");
+        for (String keyspace : keyspaces)
+            schemaChange("CREATE KEYSPACE " + keyspace + SIMPLE);
+        schemaChange("CREATE TABLE g_system.shared_data (dataspace text PRIMARY KEY)");
+        schemaChange("CREATE TABLE orders_system.events (k int PRIMARY KEY)");
+        try
+        {
+            dse6();
+            assertThat(refusal()).isEqualTo(REFUSAL + "[graph keyspace g]");
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
+            for (String keyspace : keyspaces)
+                schemaChange("DROP KEYSPACE " + keyspace);
+        }
+    }
+
     @Test
     public void aSearchIndexRefusesTheStart()
     {
@@ -240,21 +253,6 @@ public class DseNonCoreTracesTest extends CQLTester
         dse6();
         assertThatThrownBy(DseNonCoreTracesTest::refusal)
         .hasMessage("Failed to read the DSE workloads from the node metadata file " + nodes.resolve("local"));
-    }
-
-    @Test
-    public void aMaterializedViewRefusesTheStart() throws Throwable
-    {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
-        String view = createViewAsync("CREATE MATERIALIZED VIEW %s AS SELECT k, v FROM %s " +
-                                      "WHERE k IS NOT NULL AND v IS NOT NULL PRIMARY KEY (v, k)");
-        dse6();
-        assertThat(refusal()).isEqualTo(REFUSAL + "[materialized view " + KEYSPACE + '.' + view + ']');
-
-        DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
-        execute("DROP MATERIALIZED VIEW " + KEYSPACE + '.' + view);
-        dse6();
-        assertThat(refusal()).isNull();
     }
 
     @Test

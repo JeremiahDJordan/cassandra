@@ -57,6 +57,7 @@ import org.apache.cassandra.db.rows.Row.Deletion;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 @RunWith(Parameterized.class)
@@ -98,6 +99,8 @@ public class PartitionImplementationTest
     private static final int KEY_RANGE = ENTRIES * 5;
 
     private static final int TIMESTAMP = KEY_RANGE + 1;
+    // Newer than the range deletions and older than the data
+    private static final DeletionTime ROW_DELETION = DeletionTime.build(KEY_RANGE, KEY_RANGE);
 
     private static TableMetadata metadata;
     private Random rand = new Random(2);
@@ -154,16 +157,17 @@ public class PartitionImplementationTest
                 rk = rand.nextInt(KEY_RANGE);
             }
             while (!keysUsed.add(rk));
-            content.add(makeRow(clustering(rk), "Col" + rk));
+            content.add(makeRow(clustering(rk), "Col" + rk, rand.nextInt(4) == 0 ? ROW_DELETION : DeletionTime.LIVE));
         }
         return content; // not sorted
     }
 
-    Row makeRow(Clustering<?> clustering, String colValue)
+    Row makeRow(Clustering<?> clustering, String colValue, DeletionTime deletion)
     {
         ColumnMetadata defCol = metadata.getColumn(new ColumnIdentifier("col", true));
         Row.Builder row = implementation.factory.rowBuilder(metadata.regularAndStaticColumns().columns(clustering == Clustering.STATIC_CLUSTERING), false);
         row.newRow(clustering);
+        row.addRowDeletion(Deletion.regular(deletion));
         row.addCell(BufferCell.live(defCol, TIMESTAMP, ByteBufferUtil.bytes(colValue)));
         return row.build();
     }
@@ -595,7 +599,9 @@ public class PartitionImplementationTest
                 return;
             assertEquals(expected.clustering(), actual.clustering());
             assertEquals(expected.deletion(), actual.deletion());
-            assertArrayEquals(Iterables.toArray(expected.cells(), Cell.class), Iterables.toArray(expected.cells(), Cell.class));
+            long nowInSec = FBUtilities.nowInSeconds();
+            assertEquals(expected.hasDeletion(nowInSec), actual.hasDeletion(nowInSec));
+            assertArrayEquals(Iterables.toArray(expected.cells(), Cell.class), Iterables.toArray(actual.cells(), Cell.class));
         } catch (Throwable t)
         {
             throw new AssertionError(String.format("Row comparison failed, expected %s got %s", expected, actual), t);

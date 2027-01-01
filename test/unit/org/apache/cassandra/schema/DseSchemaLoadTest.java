@@ -415,7 +415,7 @@ public class DseSchemaLoadTest extends CQLTester
         StorageService.instance.setUpDistributedSystemKeyspaces();
         assertThat(tableNames(SchemaConstants.DISTRIBUTED_KEYSPACE_NAME))
         .contains("nodesync_status", "nodesync_user_validations", "backups", "backup_task_state", "restore_task_state")
-        .containsAll(SystemDistributedKeyspace.TABLE_NAMES);
+        .containsAll(SystemDistributedKeyspace.getTableNames());
         assertThat(tableNames(SchemaConstants.AUTH_KEYSPACE_NAME))
         .contains(AuthKeyspace.ROLES, AuthKeyspace.RESOURCE_ROLE_INDEX, AuthKeyspace.NETWORK_PERMISSIONS);
         assertThat(traceSessionsCoordinatorPort()).isNotNull();

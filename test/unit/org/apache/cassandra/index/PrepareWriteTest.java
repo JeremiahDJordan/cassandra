@@ -43,6 +43,7 @@ import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.index.transactions.IndexTransaction;
+import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.IndexMetadata;
 
 import static org.junit.Assert.assertEquals;
@@ -186,6 +187,9 @@ public class PrepareWriteTest extends CQLTester
         // Which index goes first is not specified, hence the shared countdown rather than a per-index switch.
         PreparingIndex.failAfter.set(1);
         Mutation mutation = Mutation.merge(Arrays.asList(mutation(t1, 1), mutation(t2, 1)));
+        // the schema version that is saved after the schema changes, or the marker of a later sync, would move the position
+        Nodes.getInstance().awaitInflightUpdateCompletion();
+        CommitLog.instance.sync(true);
         CommitLogPosition before = CommitLog.instance.getCurrentPosition();
         try
         {

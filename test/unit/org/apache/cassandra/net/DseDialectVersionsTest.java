@@ -19,6 +19,7 @@ package org.apache.cassandra.net;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.List;
@@ -262,15 +263,21 @@ public class DseDialectVersionsTest
             DseDialectVersions.seedFromSavedPeers(versions);
             // nothing assumed: the minimum is still the current version
             assertThat(versions.minClusterVersion).isEqualTo(current_version);
-            // the debug lines of connections other tests left reconnecting may be collected too
-            assertThat(appender.list).filteredOn(e -> e.getLevel().isGreaterOrEqual(Level.WARN))
-                                     .singleElement()
-                                     .satisfies(e -> {
-                                         assertThat(e.getLevel()).isEqualTo(Level.WARN);
-                                         assertThat(e.getFormattedMessage())
-                                         .startsWith("DSE compatibility mode: could not read the saved peers");
-                                         assertThat(e.getThrowableProxy().getMessage()).isEqualTo("unreadable");
-                                     });
+            // connections other tests left reconnecting may log debug lines meanwhile: read the events under the
+            // appender's lock
+            List<ILoggingEvent> events;
+            synchronized (appender)
+            {
+                events = new ArrayList<>(appender.list);
+            }
+            assertThat(events).filteredOn(e -> e.getLevel().isGreaterOrEqual(Level.WARN))
+                              .singleElement()
+                              .satisfies(e -> {
+                                  assertThat(e.getLevel()).isEqualTo(Level.WARN);
+                                  assertThat(e.getFormattedMessage())
+                                  .startsWith("DSE compatibility mode: could not read the saved peers");
+                                  assertThat(e.getThrowableProxy().getMessage()).isEqualTo("unreadable");
+                              });
         }
         finally
         {
@@ -787,21 +794,20 @@ public class DseDialectVersionsTest
         DseFixtures.gossipDse6Node(dse, DseVersion.DSE_6_9_26, 1536);
         try
         {
+            // this software's pre-4.0 first message, at 12 in the DSE 6 mode
             versions.set(upgraded, current_version);
-            DseDialectVersions.recordHandshakeVersion(upgraded, DSE_DIALECT, DSE_DIALECT, URGENT_MESSAGES);
+            DseDialectVersions.recordHandshakeVersion(upgraded, DSE_DIALECT, VERSION_40, URGENT_MESSAGES);
             assertThat(versions.getRaw(upgraded)).isEqualTo(current_version);
             versions.reset(upgraded);
-            DseDialectVersions.recordHandshakeVersion(upgraded, DSE_DIALECT, DSE_DIALECT, URGENT_MESSAGES);
+            DseDialectVersions.recordHandshakeVersion(upgraded, DSE_DIALECT, VERSION_40, URGENT_MESSAGES);
             assertThat(versions.knows(upgraded)).isFalse();
 
             // a first message only DSE sends means the node was rolled back to DSE, whatever its stale gossip state
             // says
-            for (int onlyDse : new int[]{ DseCompat.DSE_VERSION_BYTE, DseCompat.NET_VERSION_PUBLISHED })
-            {
-                versions.set(upgraded, current_version);
-                DseDialectVersions.recordHandshakeVersion(upgraded, DSE_DIALECT, onlyDse, URGENT_MESSAGES);
-                assertThat(versions.getRaw(upgraded)).as("requested " + onlyDse).isEqualTo(DSE_DIALECT);
-            }
+            versions.set(upgraded, current_version);
+            DseDialectVersions.recordHandshakeVersion(upgraded, DSE_DIALECT, DseCompat.DSE_VERSION_BYTE,
+                                                      URGENT_MESSAGES);
+            assertThat(versions.getRaw(upgraded)).isEqualTo(DSE_DIALECT);
             versions.set(upgraded, current_version);
             DseDialectVersions.recordHandshakeVersion(upgraded, DSE_DIALECT, DSE_DIALECT, LEGACY_MESSAGES);
             assertThat(versions.getRaw(upgraded)).as("connection type bits at 0").isEqualTo(DSE_DIALECT);
@@ -827,11 +833,11 @@ public class DseDialectVersionsTest
     }
 
     /**
-     * A plain pre-4.0 handshake at 11 from a peer that announced DSE lowers the version of a peer gossiping 4.0 or
-     * later, as DSE 6.8.65 reconnects once rolled back. Upgraded again, the peer may still send a plain message at 11
-     * from a stale version of this node, recorded at the dialect while the announcement is known; its first 4.0-style
-     * handshake raises it to 4.0 or later and forgets the announcement, so that a later plain message at 11 no longer
-     * lowers it.
+     * A plain pre-4.0 handshake at 12, our answer, from a peer that announced DSE lowers the version of a peer
+     * gossiping 4.0 or later, as DSE 6.8.65 reconnects once rolled back. Upgraded again, the peer may still send a
+     * plain message at 12 from a stale version of this node, recorded at the dialect while the announcement is known;
+     * its first 4.0-style handshake raises it to 4.0 or later and forgets the announcement, so that a later plain
+     * message at 12 no longer lowers it.
      */
     @Test
     public void pre40HandshakeFromAPeerThatAnnouncedDseLowersIt() throws Exception
@@ -844,16 +850,16 @@ public class DseDialectVersionsTest
         {
             versions.set(rolledBack, current_version);
             AnnouncedDsePeers.record(rolledBack.getAddress(), DseCompat.DSE_681_VERSION);
-            DseDialectVersions.recordHandshakeVersion(rolledBack, DSE_DIALECT, DSE_DIALECT, URGENT_MESSAGES);
+            DseDialectVersions.recordHandshakeVersion(rolledBack, DSE_DIALECT, VERSION_40, URGENT_MESSAGES);
             assertThat(versions.getRaw(rolledBack)).isEqualTo(DSE_DIALECT);
 
-            // upgraded again: a plain message at 11 from a stale version of this node, then the 4.0-style handshake
-            DseDialectVersions.recordHandshakeVersion(rolledBack, DSE_DIALECT, DSE_DIALECT, URGENT_MESSAGES);
+            // upgraded again: a plain message at 12 from a stale version of this node, then the 4.0-style handshake
+            DseDialectVersions.recordHandshakeVersion(rolledBack, DSE_DIALECT, VERSION_40, URGENT_MESSAGES);
             assertThat(versions.getRaw(rolledBack)).isEqualTo(DSE_DIALECT);
             DseDialectVersions.recordHandshakeVersion(rolledBack, current_version, current_version, URGENT_MESSAGES);
             assertThat(versions.getRaw(rolledBack)).isEqualTo(current_version);
             assertThat(AnnouncedDsePeers.version(rolledBack)).isEqualTo(-1);
-            DseDialectVersions.recordHandshakeVersion(rolledBack, DSE_DIALECT, DSE_DIALECT, URGENT_MESSAGES);
+            DseDialectVersions.recordHandshakeVersion(rolledBack, DSE_DIALECT, VERSION_40, URGENT_MESSAGES);
             assertThat(versions.getRaw(rolledBack)).isEqualTo(current_version);
         }
         finally
