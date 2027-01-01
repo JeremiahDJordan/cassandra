@@ -31,6 +31,7 @@ import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.UnorderedSearch;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.search.PageLimit;
+import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 
 /**
@@ -46,11 +47,12 @@ final class JsonMatches implements UnorderedSearch
     private final RowKey after;
     private final JsonIndexView view;
     private final boolean closesView;
-    private final boolean canCount;
+    private boolean canCount;
     private final ReadExecutionController controller;
     private final PageLimit work;
     @Nullable
     private UnfilteredPartitionIterator rows;
+    private OptionalLong countedFirst = OptionalLong.empty();
 
     /**
      * @param expression of the query, or one that finds the same rows
@@ -80,11 +82,24 @@ final class JsonMatches implements UnorderedSearch
     }
 
     @Override
-    public UnfilteredPartitionIterator rows() throws IOException
+    public UnfilteredPartitionIterator rows(@Nullable PageLimit ofCount) throws IOException
     {
         rows = isOfNothing() ? EmptyIterators.unfilteredPartition(query.metadata())
-                             : new JsonIndexSearcher(group.cfs, group, query, expression).searchIn(view, ranges, after, work, controller);
+                             : new JsonIndexSearcher(group.cfs, group, query, expression).searchIn(view, ranges, after, work, controller, filter -> conditions(filter, ofCount));
         return rows;
+    }
+
+    /**
+     * @return the conditions of the filter, or those of its rows if they were counted first
+     */
+    private List<SegmentCondition> conditions(FilterConditions filter, @Nullable PageLimit ofCount)
+    {
+        MarkedMatches marked = ofCount == null || !canCount ? null : MarkedMatches.countFirst(group, query, expression, ranges, ofCount, view, filter, work);
+        if (marked == null)
+            return filter.conditions;
+        countedFirst = marked.count();
+        canCount = countedFirst.isPresent();
+        return marked.condition() == null ? filter.conditions : List.of(marked.condition());
     }
 
     @Override
@@ -92,7 +107,11 @@ final class JsonMatches implements UnorderedSearch
     {
         if (isOfNothing())
             return OptionalLong.of(0);
-        return canCount ? JsonCount.countRanges(group, query.withUpdatedLimit(DataLimits.NONE), expression, ranges, work, view, null) : OptionalLong.empty();
+        if (countedFirst.isPresent())
+            return countedFirst;
+        OptionalLong count = canCount ? JsonCount.countRanges(group, query.withUpdatedLimit(DataLimits.NONE), expression, ranges, work, view, null) : OptionalLong.empty();
+        canCount = count.isPresent();
+        return count;
     }
 
     @Override

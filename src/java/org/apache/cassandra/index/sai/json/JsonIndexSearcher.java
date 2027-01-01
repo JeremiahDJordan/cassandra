@@ -27,6 +27,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 import javax.annotation.Nullable;
@@ -131,7 +132,7 @@ final class JsonIndexSearcher implements Index.Searcher
             // most of the work can be done before the first row is found
             SearchLimit work = limit.withCheck(executionController::checkForCancellation);
             view = group.view(ranges, true, work);
-            Rows rows = new Rows(view, ranges, null, limit, work, executionController, started, false);
+            Rows rows = new Rows(view, ranges, null, filter -> filter.conditions, limit, work, executionController, started, false);
             return Transformation.apply(rows, new MatchCounter(rows));
         }
         catch (IOException e)
@@ -150,11 +151,12 @@ final class JsonIndexSearcher implements Index.Searcher
      * The rows for another search, which has opened the view and closes it.
      *
      * @param after the key that they come after, {@code null} for all in the ranges
+     * @param lookedFor gives the conditions of a filter, or others that the same rows match
      */
     UnfilteredPartitionIterator searchIn(JsonIndexView view, List<AbstractBounds<PartitionPosition>> ranges, @Nullable RowKey after, PageLimit limit,
-                                         ReadExecutionController executionController) throws IOException
+                                         ReadExecutionController executionController, Function<FilterConditions, List<SegmentCondition>> lookedFor) throws IOException
     {
-        Rows rows = new Rows(view, ranges, after, limit, limit.withCheck(executionController::checkForCancellation), executionController, nanoTime(), true);
+        Rows rows = new Rows(view, ranges, after, lookedFor, limit, limit.withCheck(executionController::checkForCancellation), executionController, nanoTime(), true);
         return Transformation.apply(rows, new MatchCounter(rows));
     }
 
@@ -222,13 +224,13 @@ final class JsonIndexSearcher implements Index.Searcher
         private RowKey last;
         private boolean isClosed;
 
-        private Rows(JsonIndexView view, List<AbstractBounds<PartitionPosition>> ranges, @Nullable RowKey after, PageLimit limit, SearchLimit work,
-                     ReadExecutionController executionController, long started, boolean isPart) throws IOException
+        private Rows(JsonIndexView view, List<AbstractBounds<PartitionPosition>> ranges, @Nullable RowKey after,
+                     Function<FilterConditions, List<SegmentCondition>> lookedFor, PageLimit limit, SearchLimit work, ReadExecutionController executionController, long started, boolean isPart) throws IOException
         {
             super(cfs, command, executionController);
             this.view = view;
             filterConditions = group.index.conditions(filter, view, null, Collections.emptyList(), ConditionChoice.Read.IN_NO_ORDER, 0, work);
-            conditions = new ConditionChoice(view, filterConditions.conditions, command.limits().count(), ConditionChoice.Read.IN_NO_ORDER, work);
+            conditions = new ConditionChoice(view, lookedFor.apply(filterConditions), command.limits().count(), ConditionChoice.Read.IN_NO_ORDER, work);
             this.ranges = ranges;
             this.limit = limit;
             this.work = work;

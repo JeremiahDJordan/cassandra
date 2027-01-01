@@ -29,8 +29,6 @@ import java.util.Queue;
 
 import javax.annotation.Nullable;
 
-import com.google.common.annotations.VisibleForTesting;
-
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DeletionTime;
@@ -38,7 +36,6 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
-import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -52,7 +49,6 @@ import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
-import org.apache.cassandra.index.sai.disk.json.KeyLookups;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
@@ -73,10 +69,6 @@ abstract class BatchedEntries implements SortedEntries
     final List<AbstractBounds<PartitionPosition>> ranges;
     final Comparator<SortedPlace> order;
     final SearchLimit work;
-    /** A filter with so many keys is counted before the page is searched, if the number is wanted. */
-    @VisibleForTesting
-    static volatile int minKeysToCountFirst = KeyLookups.MAX_CHEAP_LOOKUPS + 1;
-
     /** The place that the next entries come after, that of the last one that was given or left out. */
     @Nullable
     SortedPlace after;
@@ -490,24 +482,16 @@ abstract class BatchedEntries implements SortedEntries
         return expression.rankedText() == null ? all : all.withFoundWords(expression.rankedText());
     }
 
-    /**
-     * A long list of values is looked up once for both. The other filters cost less, and a page of them often ends before all rows are found.
-     */
     @Override
     public OptionalLong countFirst(PartitionRangeReadCommand query, ReadExecutionController controller, PageLimit ofCount)
     {
-        // the candidates among the divided rows aren't marked
-        if (isOver || !documents.areMerged() || filter.divided() != null || KeyLookups.count(filter.conditions) < minKeysToCountFirst)
+        MarkedMatches marked = isOver ? null : MarkedMatches.countFirst(group, query, expressionOfAll(query), ranges, ofCount, view, filter, work);
+        if (marked == null)
             return OptionalLong.empty();
-        MarkedMatches marked = new MarkedMatches(work);
-        OptionalLong count = JsonCount.countRanges(group, query.withUpdatedLimit(DataLimits.NONE), expressionOfAll(query), ranges, ofCount, view, marked);
-        isCountRefused = count.isEmpty();
-        SegmentCondition isMarked = isCountRefused ? null : marked.asCondition();
-        if (isMarked == null)
-            marked.release();
-        else
-            conditions.replaceAll(isMarked);
-        return count;
+        isCountRefused = marked.count().isEmpty();
+        if (marked.condition() != null)
+            conditions.replaceAll(marked.condition());
+        return marked.count();
     }
 
     @Override
