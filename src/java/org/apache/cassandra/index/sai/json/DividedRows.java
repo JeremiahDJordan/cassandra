@@ -83,6 +83,7 @@ final class DividedRows
     @VisibleForTesting
     static volatile LookUpsOfOrder lookUps = LookUpsOfOrder.BY_PRICE;
     private static final int ROWS_BETWEEN_CHECKS = 1024;
+    static final long NOTHING_EXPIRES = -1;
     private static final int LOOKUPS_AT_ONCE = 1024;
     /** Of new rows in a shard, for the lists. The next search goes on from there. */
     private static final int MAX_LOOKUPS_FOR_LISTS = 1 << 14;
@@ -2598,13 +2599,14 @@ final class DividedRows
      * Counts the rows that match, each from its parts if these tell it. A row is there if a part has a row marker or a value and no other part deletes something. A
      * condition on columns of which only one part has something is decided by that part.
      *
-     * @param conditions those of the constructor, all of them exact
+     * @param conditions those of the constructor, all of them exact, but without the rows that only match if something has expired, which the constructor needs as well
      * @param columns the paths of all columns that can have values
+     * @param nowInSec the time of the query if something can have expired, or {@link #NOTHING_EXPIRES}
      * @param most how many rows can be read
      * @param rest gets a part of each row that only a read can decide
      * @return how many rows match for sure, or -1 if too many would have to be read
      */
-    long count(List<SegmentCondition> conditions, Collection<String> columns, long most, RowConsumer rest) throws IOException
+    long count(List<SegmentCondition> conditions, Collection<String> columns, long nowInSec, long most, RowConsumer rest) throws IOException
     {
         List<SegmentCondition> asked = new ArrayList<>(List.of(SegmentCondition.hasNoValue(), SegmentCondition.hasDeletion(columns)));
         Map<SegmentCondition, Value> values = new IdentityHashMap<>();
@@ -2617,6 +2619,15 @@ final class DividedRows
             asked.add(condition);
             asked.add(hasValue(ofCondition == null ? columns : ofCondition));
             asked.add(SegmentCondition.hasDeletion(ofCondition == null ? columns : ofCondition));
+        }
+        int expired = asked.size();
+        if (nowInSec != NOTHING_EXPIRES)
+        {
+            // the index doesn't know whether another part deletes what is left of a row after its marker has expired, if that column isn't indexed
+            List<String> ofRow = new ArrayList<>(columns);
+            ofRow.add(view.documents().pathOfMarker());
+            asked.add(SegmentCondition.canHaveExpired(ofRow, nowInSec, work));
+            asked.add(SegmentCondition.isGone(nowInSec, true, work));
         }
         // each condition is looked for once in a source
         int[][] rows = new int[sources.size()][];
@@ -2681,6 +2692,13 @@ final class DividedRows
                     }
                     if (deleted.get(i) && leaveOutDeleted(parts, i))
                         continue;
+                    if (nowInSec != NOTHING_EXPIRES && hasPart(matching[expired], parts, i))
+                    {
+                        // an expired value still hides an older one of another part
+                        if (!areAllIn(matching[expired + 1], parts, i))
+                            unread.set(i);
+                        continue;
+                    }
                     Boolean matches = notWhole.get(i) ? null : matches(conditions, values, matching, parts, i, deleted.get(i));
                     // what is left of a deleted row can have older values, too
                     if (matches == null || matches && deleted.get(i))
@@ -2725,6 +2743,26 @@ final class DividedRows
         RowIterator matching = shard.rows(List.of(isOneOfThem, condition), true, work).iterator();
         for (int row = matching.next(); row != RowIterator.END; row = matching.next())
             found.set(row);
+    }
+
+    private static boolean hasPart(BitSet[] matching, int[][] parts, int row)
+    {
+        for (int source = 0; source < parts.length; source++)
+        {
+            if (isIn(matching, parts, source, row))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean areAllIn(BitSet[] matching, int[][] parts, int row)
+    {
+        for (int source = 0; source < parts.length; source++)
+        {
+            if (parts[source][row] >= 0 && !isIn(matching, parts, source, row))
+                return false;
+        }
+        return true;
     }
 
     private static boolean isIn(BitSet[] matching, int[][] parts, int source, int row)
