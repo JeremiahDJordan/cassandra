@@ -32,6 +32,7 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.index.sai.disk.v10.TermsAhead;
 import org.apache.cassandra.index.sai.disk.vector.RerankFloor;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.plan.Orderer;
@@ -148,6 +149,9 @@ public class QueryContext
 
     @Nullable
     private Prefetches prefetches;
+
+    @Nullable
+    private TermsAhead termsAhead;
 
     // Determines the order of using indexes for filtering and sorting.
     // Null means the query execution order hasn't been decided yet.
@@ -416,6 +420,18 @@ public class QueryContext
         if (prefetches == null)
             prefetches = new Prefetches();
         return prefetches;
+    }
+
+    /**
+     * The look-ups of terms that the query does next, for which {@link TermsAhead} loads the pages.
+     */
+    public TermsAhead termsAhead()
+    {
+        checkThreadOwnership();
+
+        if (termsAhead == null)
+            termsAhead = new TermsAhead(this);
+        return termsAhead;
     }
 
     /**

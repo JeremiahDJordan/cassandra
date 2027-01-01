@@ -24,6 +24,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.LongSupplier;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Objects;
 
@@ -262,16 +264,16 @@ public class Segment implements Closeable
         return metadata.askForTermsDistribution(indexFiles, prefetches);
     }
 
-    public long estimateMatchingRowsCount(Expression predicate)
+    public long estimateMatchingRowsCount(Expression predicate, @Nullable QueryContext context)
     {
         if (predicate.getOp() == Expression.Op.GEO)
             return ((V10NumericIndexSearcher) getIndexSearcher()).estimatePlaces(predicate.getGeoPredicate());
-        LongSupplier indexCount = index instanceof V10CountingSearcher && predicate.phrase() == null ? () -> count(predicate) : null;
+        LongSupplier indexCount = index instanceof V10CountingSearcher && predicate.phrase() == null ? () -> count(predicate, context) : null;
         return metadata.estimateNumRowsMatching(predicate, metadata.readTermsDistribution(indexFiles), indexCount);
     }
 
     /**
-     * Estimates like {@link #estimateMatchingRowsCount(Expression)}, but the index counts the rare values together.
+     * Estimates like {@link #estimateMatchingRowsCount(Expression, QueryContext)}, but the index counts the rare values together.
      */
     public long[] estimateMatchingRowsCounts(List<Expression> values, QueryContext context) throws IOException
     {
@@ -295,12 +297,31 @@ public class Segment implements Closeable
         return counts;
     }
 
-    private long count(Expression predicate)
+    /**
+     * Adds the look-ups of the given equalities in the dictionary to {@link QueryContext#termsAhead}.
+     *
+     * @param onlyRare whether to leave out the values that the terms statistics know
+     */
+    public void addLookUps(List<Expression> equalities, boolean onlyRare, boolean withPostings, QueryContext context)
+    {
+        if (!(index instanceof V10CountingSearcher))
+            return;
+
+        TermsDistribution termsDistribution = onlyRare ? metadata.readTermsDistribution(indexFiles) : null;
+        for (int i = 0; i < equalities.size(); i++)
+        {
+            context.checkpointPeriodically(i);
+            Expression equality = equalities.get(i);
+            if (!onlyRare || metadata.estimateNumRowsMatching(equality, termsDistribution, () -> UNKNOWN_COUNT) == UNKNOWN_COUNT)
+                ((V10CountingSearcher) index).addLookUp(equality, withPostings, context.termsAhead());
+        }
+    }
+
+    private long count(Expression predicate, @Nullable QueryContext context)
     {
         try
         {
-            // without the context of the query, as the timeout is checked for each segment
-            return ((V10CountingSearcher) index).count(predicate, null);
+            return ((V10CountingSearcher) index).count(predicate, context);
         }
         catch (IOException e)
         {

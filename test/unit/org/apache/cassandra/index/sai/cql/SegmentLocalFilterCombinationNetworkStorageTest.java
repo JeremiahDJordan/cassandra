@@ -20,27 +20,41 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.cache.ChunksInUse;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.io.filesystem.NetworkFileSystem;
+import org.apache.cassandra.io.filesystem.StorageReads;
 import org.apache.cassandra.io.storage.NetworkStorageProvider;
+import org.apache.cassandra.io.util.LoadedPages;
+import org.apache.cassandra.io.util.PrefetchPoolUsage;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.index.sai.cql.TermsDistributionNetworkStorageTest.WithServer.slowReadsOf;
+import static org.apache.cassandra.inject.ActionBuilder.newActionBuilder;
+import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Verifies format JA per-segment union under {@link NetworkStorageProvider} (chunk cache, no mmap)
@@ -193,6 +207,149 @@ public class SegmentLocalFilterCombinationNetworkStorageTest
                 ChunkCache.instance.clear();
             CassandraRelevantProperties.SAI_SEGMENT_LOCAL_FILTER_COMBINATION.setBoolean(true);
             assertRowsIgnoringOrder(execute(rangeQuery), rangeBaseline);
+        }
+
+        @Test
+        public void testLookUpsOfSeveralValuesWaitTogether() throws Throwable
+        {
+            createTableWithRareValues(2);
+            int ofOneValue = waitsOfPlan("n = 700");
+            for (String filter : new String[]{ buildIntIn("n", 0, 3000, 50), buildIntIn("n", 10000, 10060, 1), "t = 't120' AND n = 120 AND u = 'u120'" })
+                assertThat(waitsOfPlan(filter)).as(filter).isLessThanOrEqualTo(ofOneValue + 2);
+            // these are left to the filter of the rows, as x has no index
+            assertThat(waitsOfPlan("n = 700 AND (" + buildIntIn("n", 0, 3000, 50) + " OR x = 1)")).isLessThanOrEqualTo(ofOneValue);
+            assertThat(readsOfPlan("n = 700 AND (" + buildIntIn("n", 0, 3000, 50) + " OR x = 1)").reads()).hasSameSizeAs(readsOfPlan("n = 700").reads());
+
+            // the statistics have these values, so the search is the first one to look them up
+            StorageReads.Recording reads = slowReadsOf(() -> execute("SELECT id FROM %s WHERE t IN ('big0', 'big1') LIMIT 1"));
+            List<StorageReads.Read> postings = reads.reads().stream().filter(read -> read.kind.equals("SAI PostingLists.db")).collect(Collectors.toList());
+            assertThat(postings.size()).as(reads.toString()).isGreaterThan(1);
+            assertThat(StorageReads.inSequence(postings)).as(reads.toString()).isEqualTo(1);
+        }
+
+        private int waitsOfPlan(String filter) throws Exception
+        {
+            return readsOfPlan(filter).inSequence();
+        }
+
+        private StorageReads.Recording readsOfPlan(String filter) throws Exception
+        {
+            return TermsDistributionNetworkStorageTest.WithServer.readsOfPlan(parseReadCommand("SELECT id FROM %s WHERE " + filter + " ALLOW FILTERING"));
+        }
+
+        @Test
+        public void testResultsOfSeveralValues() throws Throwable
+        {
+            String indexed = createTableWithRareValues(3);
+            execute("DELETE FROM %s WHERE id = 120");
+            execute("DELETE t, n FROM %s WHERE id = 121");
+            flush();
+            execute("UPDATE %s SET t = 't130', n = 130 WHERE id = 122");
+            Object[][] rows = getRows(execute("SELECT id, t, n, u, x FROM %s"));
+            String other = createTable("CREATE TABLE %s (id int PRIMARY KEY, t text, n int, u text, x int)");
+            for (Object[] row : rows)
+                execute("INSERT INTO %s (id, t, n, u, x) VALUES (?, ?, ?, ?, ?)", row);
+
+            String[] filters = { "t IN ('t120', 't120', 't121', 'none', 't130', 't5', 'big1')", "n IN (120, 121, -5, 130, 130, 5, 100000)",
+                                 // more look-ups than go on together
+                                 buildIntIn("n", 0, 1000, 1), buildTextIn("t", "t", 0, 200), buildTextIn("t", "none", 0, 200), "t IN ('big0', 'big1')",
+                                 "t = 't140' AND n = 140 AND u = 'u140'", "t = 't140' AND n = 141 AND u = 'u140'", "t = 'none' AND n = 140",
+                                 "u = 'u140' AND " + buildIntIn("n", 100, 200, 1), "t = 't120' OR n = 131 OR u = 'u132'",
+                                 "n != 140 AND " + buildTextIn("t", "t", 130, 150), "n = 140 AND (u = 'u140' OR x = 1)" };
+            for (String filter : filters)
+                assertSameResults(indexed, filter, other, filter);
+            // the index on u doesn't regard case
+            assertSameResults(indexed, "u IN ('U140', 'U141') AND n = 140", other, "u IN ('u140', 'u141') AND n = 140");
+
+            // nothing can be loaded ahead, as other requests load as much as all may together
+            Injections.inject(Injections.newCustom("refuse_ask")
+                                        .add(newInvokePoint().onClass(Prefetches.class).onMethod("ask"))
+                                        .add(newActionBuilder().actions().doReturn("$2"))
+                                        .build());
+            for (String filter : filters)
+                assertSameResults(indexed, filter, other, filter);
+        }
+
+        private void assertSameResults(String indexed, String filter, String other, String otherFilter) throws Throwable
+        {
+            Object[][] expected = getRows(execute("SELECT id FROM " + KEYSPACE + '.' + other + " WHERE " + otherFilter + " ALLOW FILTERING"));
+            for (boolean useTermStatistics : new boolean[]{ false, true })
+            {
+                ChunkCache.instance.clear();
+                assertRowsIgnoringOrder(execute("SELECT id FROM " + KEYSPACE + '.' + indexed + " WHERE " + filter +
+                                                " ALLOW FILTERING WITH optimizer_options = {'use_term_statistics': '" + useTermStatistics + "'}"), expected);
+            }
+        }
+
+        @Test
+        public void testFailedLookUps() throws Throwable
+        {
+            createTableWithRareValues(2);
+            expectEstimateFailures = true;
+            String query = "SELECT id FROM %s WHERE " + buildTextIn("u", "u", 0, 200);
+            Object[][] expected = getRows(execute(query));
+            NetworkFileSystem storage = NetworkStorageProvider.fileSystem();
+            AtomicInteger failures = new AtomicInteger();
+
+            ChunkCache.instance.clear();
+            storage.failReadsWhen((read, bytes) -> "SAI TermsData.db".equals(read) && failures.incrementAndGet() > 0);
+            try
+            {
+                ReadCommand command = parseReadCommand(query);
+                assertThatThrownBy(() -> Util.getAllUnfiltered(command)).hasMessageContaining("TermsData.db").hasRootCauseMessage("Storage read failed");
+            }
+            finally
+            {
+                storage.failReadsWhen(null);
+            }
+            // each of the 200 estimates in an sstable reads the page itself, loading ahead adds only a few reads
+            assertThat(failures.get()).isLessThan(2 * 200 + 20);
+            waitForAssert(() -> assertThat(PrefetchPoolUsage.inFlight()).isZero());
+            assertRowsIgnoringOrder(execute(query), expected);
+        }
+
+        @Test
+        public void testCancelledLookUps() throws Throwable
+        {
+            createTableWithRareValues(2);
+            String query = "SELECT id FROM %s WHERE " + buildIntIn("n", 0, 3000, 10);
+            Object[][] expected = getRows(execute(query));
+
+            // the query waits for the first page then, and has asked for more
+            AbortedQueryResourceCleanupTest.abortAtNextCheckpointAfter(newInvokePoint().onClass(LoadedPages.NotLoadedException.class).onMethod("load").atEntry());
+            assertThatThrownBy(() -> slowReadsOf(() -> execute(query)));
+            Injections.deleteAll();
+            waitForAssert(() -> assertThat(PrefetchPoolUsage.inFlight()).isZero());
+            assertRowsIgnoringOrder(execute(query), expected);
+        }
+
+        /**
+         * Each sstable has two segments, in which two values have so many rows that these are in the postings file.
+         */
+        private String createTableWithRareValues(int sstables) throws Throwable
+        {
+            String table = createTable("CREATE TABLE %s (id int PRIMARY KEY, t text, n int, u text, x int)");
+            disableCompaction();
+            int rows = 1500;
+            for (int sstable = 0; sstable < sstables; sstable++)
+            {
+                for (int i = sstable; i < sstables * rows; i += sstables)
+                    execute("INSERT INTO %s (id, t, n, u) VALUES (?, ?, ?, ?)", i, i < 200 ? "t" + i : "big" + i / 4 % 2, i, 'u' + Integer.toString(i));
+                flush();
+            }
+            SegmentBuilder.updateLastValidSegmentRowId(rows / 2);
+            createIndex("CREATE INDEX ON %s (t) USING 'sai'");
+            createIndex("CREATE INDEX ON %s (n) USING 'sai'");
+            createIndex("CREATE INDEX ON %s (u) USING 'sai' WITH OPTIONS = {'case_sensitive': 'false'}");
+            return table;
+        }
+
+        private static String buildIntIn(String col, int fromInclusive, int toExclusive, int step)
+        {
+            StringBuilder sb = new StringBuilder(col).append(" IN (").append(fromInclusive);
+            for (int i = fromInclusive + step; i < toExclusive; i += step)
+                sb.append(", ").append(i);
+            return sb.append(')').toString();
         }
 
         private static String buildContainsOr(String col, int fromInclusive, int toExclusive)

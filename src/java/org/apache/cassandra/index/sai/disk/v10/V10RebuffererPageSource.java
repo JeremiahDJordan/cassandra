@@ -21,6 +21,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageSource;
@@ -45,6 +46,9 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
     private final int scanBufferBytes;
     private FileHandle fileHandle;
     private Rebufferer rebufferer;
+    // loads more than the missing page before this waits for it
+    @Nullable
+    private TermsAhead ahead;
     private long fileLength;
     private String filePath;
 
@@ -103,6 +107,15 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
         this.filePath = fileHandle.path();
     }
 
+    /**
+     * @param ahead the other look-ups of the query that reads the file
+     */
+    public void attach(FileHandle fileHandle, @Nullable TermsAhead ahead)
+    {
+        attach(fileHandle);
+        this.ahead = ahead;
+    }
+
     public void releaseBuffer()
     {
         if (holder != Rebufferer.EMPTY)
@@ -124,6 +137,7 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
         finally
         {
             fileHandle = null;
+            ahead = null;
             fileLength = 0L;
             filePath = null;
         }
@@ -248,7 +262,13 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
         if (rebufferer == null)
             rebufferer = scanBufferBytes > 0 ? fileHandle.instantiateScanRebufferer(scanBufferBytes)
                                              : fileHandle.instantiateRebufferer(null, false, ReadPattern.RANDOM);
-        Rebufferer.BufferHolder next = rebufferer.rebuffer(targetPos);
+        Rebufferer.BufferHolder next = ahead == null ? null : rebufferer.rebufferIfLoaded(targetPos);
+        if (next == null)
+        {
+            if (ahead != null)
+                ahead.load();
+            next = rebufferer.rebuffer(targetPos);
+        }
         ByteBuffer buf = next.buffer();
         long start = next.offset();
         long end = start + buf.limit();
