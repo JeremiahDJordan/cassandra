@@ -1232,11 +1232,14 @@ public final class SortedSearch
             // a row with the same value can come first by its token
             if (next < waiting.size() && (queue.isEmpty() || compareValues(waiting.get(next).bound, queue.peek().bestValue) <= 0))
             {
-                List<Searched> together = waiting.subList(next, endOfNext(waiting, next, wanted, queue.peek()));
-                resolve(together);
-                if (together.isEmpty())
+                List<Searched> likely = waiting.subList(next, endOfNext(waiting, next, wanted, queue.peek()));
+                resolve(likely);
+                if (likely.isEmpty())
                     continue;
-                next += together.size();
+                // fewer can be enough by what each of them has itself
+                int end = Math.min(next + likely.size(), endOfNext(waiting, next, wanted, queue.peek()));
+                List<Searched> together = waiting.subList(next, end);
+                next = end;
                 wanted *= 2;
                 collect(together);
                 askForBest(together);
