@@ -4339,14 +4339,6 @@ public class RowFilter
             return false;
         }
 
-        /**
-         * @return whether the query is run at ONE or LOCAL_ONE when a higher consistency level is asked for, as a top-K query is
-         */
-        public boolean readsOneReplica()
-        {
-            return false;
-        }
-
         public boolean supportsSerialReads()
         {
             return true;
