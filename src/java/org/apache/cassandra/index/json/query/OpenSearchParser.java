@@ -95,6 +95,7 @@ final class OpenSearchParser extends SearchParser
     @Override
     ByteBuffer translate(ObjectValue root, List<String> conditions, String order, boolean hasOrdering)
     {
+        boolean tracksTotal = false;
         for (int i = 0; i < root.size(); i++)
         {
             String key = root.name(i);
@@ -116,8 +117,11 @@ final class OpenSearchParser extends SearchParser
                 case "aggs":
                 case "aggregations":
                     throw error(key, key + " is not supported. FACET in CQL counts the values of columns");
-                case "track_total_hits":
-                    throw error(key, "Use count(*) in CQL instead of track_total_hits");
+                case QueryExpressionParser.TRACK_TOTAL_HITS:
+                    if (root.get(key).kind() != Kind.BOOLEAN)
+                        throw error(key, "Use true for the exact number of all matches, or false. A limit for the number isn't supported");
+                    tracksTotal = bool(root.get(key), key);
+                    break;
                 default:
                     throw unsupported(key, key);
             }
@@ -140,7 +144,7 @@ final class OpenSearchParser extends SearchParser
             throw error(alternatives, "Only one query can rank, and these add to its score. Move them to filter, or add a sort");
         if (knn && !conditions.isEmpty())
             throw error("query", "Put the conditions into knn.filter");
-        return SearchWriter.expression(all.isEmpty() ? null : and(all), order == null ? sort : order);
+        return SearchWriter.expression(all.isEmpty() ? null : and(all), order == null ? sort : order, tracksTotal);
     }
 
     private String clause(JsonValue query, String at, int depth, Score score)

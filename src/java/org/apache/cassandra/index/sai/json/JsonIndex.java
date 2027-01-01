@@ -70,6 +70,7 @@ import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.SortedEntries;
+import org.apache.cassandra.index.json.UnorderedSearch;
 import org.apache.cassandra.index.json.model.ColumnValues;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
@@ -896,6 +897,13 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
         if (expression.query().sort().search() != null)
             return new JsonScoredEntries(baseCfs, group, expression, ranges, after, limit, new RepeatableWork(work));
         return new JsonSortedEntries(baseCfs, group, expression, ranges, after, limit, work);
+    }
+
+    @Override
+    public UnorderedSearch unorderedSearch(PartitionRangeReadCommand query, List<AbstractBounds<PartitionPosition>> ranges, @Nullable RowKey after,
+                                           ReadExecutionController controller, PageLimit work)
+    {
+        return new JsonMatches(group, query, expression(query), ranges, after, group.view(ranges, true, work), true, controller, work);
     }
 
     @Override

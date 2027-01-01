@@ -303,7 +303,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
     public Comparator<SortedPlace> order()
     {
         KeyColumns keys = keyColumns();
-        return keys == null ? SortedPlace.comparator(query().sort().isDescending()) : keys;
+        return keys == null ? SortedPlace.comparator(query().sort() != null && query().sort().isDescending()) : keys;
     }
 
     @Override
@@ -390,6 +390,12 @@ public final class JsonExpression extends RowFilter.CustomExpression
         return isOrdered() && query().sort().vector() == null;
     }
 
+    @Override
+    public boolean tracksTotal()
+    {
+        return query().tracksTotal();
+    }
+
     /**
      * Replicas can have different parts of a row, so their orders can't be put together.
      */
@@ -416,11 +422,11 @@ public final class JsonExpression extends RowFilter.CustomExpression
     @Override
     protected JsonExpression withoutOrder()
     {
-        if (!isOrdered())
+        if (!isOrdered() && !tracksTotal())
             return this;
         ObjectValue raw = query().rawFilter();
-        ByteBuffer filter = query().sort().search() == null ? SearchWriter.expression(raw == null ? null : SearchWriter.value(raw), null)
-                                                           : SearchWriter.withoutRank(getValue(), query().maxNumberLength());
+        ByteBuffer filter = !isOrdered() || query().sort().search() == null ? SearchWriter.expression(raw == null ? null : SearchWriter.value(raw), null)
+                                                                             : SearchWriter.withoutRank(getValue(), query().maxNumberLength());
         return new JsonExpression(table, getTargetIndex(), filter, column, documents, idType, textPaths);
     }
 
@@ -598,7 +604,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
     }
 
     /**
-     * @return where the document is in the order of a sorted query, whether it matches the filter or not, {@code null} if the
+     * @return where the document is in the order of a sorted query, whether it matches the filter or not, no bytes if the query has no order, {@code null} if the
      * text isn't valid or isn't found by the search that gives the order
      */
     @Nullable
@@ -617,6 +623,8 @@ public final class JsonExpression extends RowFilter.CustomExpression
     @Nullable
     private byte[] sortKey(@Nullable RowKey key, MatchedDocument document)
     {
+        if (query().sort() == null)
+            return ByteArrayUtil.EMPTY_BYTE_ARRAY;
         PathLookup[] paths = parsed().sortPaths;
         if (paths != null)
         {

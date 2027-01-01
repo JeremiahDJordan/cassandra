@@ -77,7 +77,7 @@ import org.apache.cassandra.utils.NonThrowingCloseable;
  */
 public abstract class SortedReadTester extends TestBaseImpl
 {
-    private static final String INJECTED = "Injected failure";
+    static final String INJECTED = "Injected failure";
     /** Of this node. */
     private static final Queue<Integer> requestedHits = new ConcurrentLinkedQueue<>();
     /** Of another node in milliseconds, as this one has counted them. */

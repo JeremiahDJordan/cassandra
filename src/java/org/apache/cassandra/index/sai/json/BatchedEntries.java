@@ -32,15 +32,20 @@ import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.DocumentSource;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.SortedEntries;
+import org.apache.cassandra.index.json.UnorderedSearch;
 import org.apache.cassandra.index.json.query.Filter;
+import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
@@ -69,6 +74,7 @@ abstract class BatchedEntries implements SortedEntries
 
     /** The readers of the memory of the view. */
     private final OpOrder.Group reading;
+    private final JsonIndexGroup group;
     final JsonIndexView view;
     final ConditionChoice conditions;
     final FilterConditions filter;
@@ -114,6 +120,7 @@ abstract class BatchedEntries implements SortedEntries
                    Comparator<SortedPlace> order, @Nullable SortedPlace after, int limit, ConditionChoice.Read read, SearchLimit work)
     {
         this.cfs = cfs;
+        this.group = group;
         this.documents = group.index.documents();
         this.expression = expression;
         this.ranges = ranges;
@@ -156,6 +163,7 @@ abstract class BatchedEntries implements SortedEntries
     BatchedEntries(BatchedEntries others, JsonExpression expression)
     {
         this.cfs = others.cfs;
+        this.group = others.group;
         this.documents = others.documents;
         this.expression = expression;
         this.ranges = others.ranges;
@@ -456,6 +464,16 @@ abstract class BatchedEntries implements SortedEntries
         {
             throw new UncheckedIOException(e);
         }
+    }
+
+    @Override
+    public UnorderedSearch matches(PartitionRangeReadCommand query, ReadExecutionController controller, PageLimit work)
+    {
+        JsonExpression all = AbstractJsonIndex.expression(query);
+        // the words of its patterns needn't be looked for again
+        if (expression.rankedText() != null)
+            all = all.withFoundWords(expression.rankedText());
+        return new JsonMatches(group, query, all, ranges, null, view, false, controller, work);
     }
 
     @Override
