@@ -1274,6 +1274,20 @@ final class TextSearch implements RankedSegment
             }
 
             @Override
+            public int mark(long[] marks, int first, int end, int row) throws IOException
+            {
+                chunks.startRead();
+                try
+                {
+                    return rows.mark(marks, first, end, row);
+                }
+                finally
+                {
+                    chunks.endRead();
+                }
+            }
+
+            @Override
             public void close()
             {
                 chunks.close();
@@ -1533,6 +1547,15 @@ final class TextSearch implements RankedSegment
             row = min;
             return min;
         }
+
+        @Override
+        public int mark(long[] marks, int first, int end, int current) throws IOException
+        {
+            row = END;
+            for (TextReader.Rows list : lists)
+                row = Math.min(row, list.mark(marks, first, end, list.row()));
+            return row;
+        }
     }
 
     /**
@@ -1645,6 +1668,20 @@ final class TextSearch implements RankedSegment
                 if (found == minLists)
                     return row;
             }
+        }
+
+        @Override
+        public int mark(long[] marks, int first, int end, int currentRow) throws IOException
+        {
+            if (minLists > 1)
+                return RowIterator.super.mark(marks, first, end, currentRow);
+            row = END;
+            for (int i = 0; i < lists.length; i++)
+            {
+                current[i] = lists[i].mark(marks, first, end, current[i]);
+                row = Math.min(row, current[i]);
+            }
+            return row;
         }
 
         private int advance(int i, int target) throws IOException
