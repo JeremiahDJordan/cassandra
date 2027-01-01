@@ -149,6 +149,16 @@ public abstract class AbstractReplicationStrategy
         return created;
     }
 
+    /**
+     * @return the same for a caller that can't do without them, which creates its own if there are none (yet). Null if the ring has no such form
+     */
+    @Nullable
+    public RingReplicas getOrCreateRingReplicas()
+    {
+        RingReplicas kept = getRingReplicas();
+        return kept != null ? kept : RingReplicas.create(this, tokenMetadata.cachedOnlyTokenMap());
+    }
+
     private synchronized boolean claimRingReplicas(long ringVersion)
     {
         if (ringReplicasVersion >= ringVersion)

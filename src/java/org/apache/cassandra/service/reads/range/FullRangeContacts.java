@@ -29,7 +29,6 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReplicatedRanges;
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexStatusManager;
@@ -135,7 +134,7 @@ final class FullRangeContacts
                 return null;
         }
 
-        ReplicatedRanges[] rangesOfNodes = replicatedRanges(ring, isContacted);
+        ReplicatedRanges[] rangesOfNodes = ring.replicatedRanges(isContacted);
         Set<InetAddressAndPort> endpoints = new HashSet<>();
         Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges = new HashMap<>();
         for (int node = 0; node < isContacted.length; node++)
@@ -146,32 +145,7 @@ final class FullRangeContacts
             if (!rangesOfNodes[node].isWholeRing())
                 replicatedRanges.put(nodes.get(node).endpoint(), rangesOfNodes[node]);
         }
-        return new FullRangeContacts(consistencyLevel, endpoints, replicatedRanges, ring.size() + 1, ring);
-    }
-
-    private static ReplicatedRanges[] replicatedRanges(RingReplicas ring, boolean[] isContacted)
-    {
-        ReplicatedRanges[] rangesOfNodes = new ReplicatedRanges[isContacted.length];
-        int[] replicas = new int[ring.maxReplicas()];
-        Token minimum = ring.end(0).minValue();
-        Token start = minimum;
-        // the range after the last token has the replicas of the first one
-        for (int range = 0; range <= ring.size(); range++)
-        {
-            Token end = range < ring.size() ? ring.end(range) : minimum;
-            int count = ring.copyReplicas(range % ring.size(), replicas);
-            for (int i = 0; i < count; i++)
-            {
-                int node = replicas[i];
-                if (!isContacted[node])
-                    continue;
-                if (rangesOfNodes[node] == null)
-                    rangesOfNodes[node] = new ReplicatedRanges();
-                rangesOfNodes[node].add(start, end);
-            }
-            start = end;
-        }
-        return rangesOfNodes;
+        return new FullRangeContacts(consistencyLevel, endpoints, replicatedRanges, ring.rangeCount(), ring);
     }
 
     private static byte state(Replica node, Index.QueryPlan indexQueryPlan, String keyspace, ConsistencyLevel consistencyLevel)
