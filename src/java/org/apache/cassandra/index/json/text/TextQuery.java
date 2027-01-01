@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.IntUnaryOperator;
 import javax.annotation.Nullable;
 
@@ -559,6 +560,9 @@ public final class TextQuery
     final List<TextPhrase> rankedPhrases;
     /** Of the defaults, so that a client that has given no number gets no error for too many lists. */
     private final double shareOfDefaults;
+    /** The words that a pattern stands for in a segment at a path, by the three, {@code null} if they aren't kept. */
+    @Nullable
+    private Map<List<Object>, List<byte[]>> termsOfPatterns;
 
     TextQuery(int[] paths, float[] weights, List<Word> words, boolean isAll, int maxExpansions)
     {
@@ -696,7 +700,34 @@ public final class TextQuery
 
     public TextQuery copy()
     {
-        return new TextQuery(paths, weights, fields, words, isAll, minWords, maxExpansions, isCrossFields, shareOfOtherPaths, minWordsOfField, phrase, rankedPhrases);
+        TextQuery copy = new TextQuery(paths, weights, fields, words, isAll, minWords, maxExpansions, isCrossFields, shareOfOtherPaths, minWordsOfField, phrase, rankedPhrases);
+        copy.termsOfPatterns = termsOfPatterns;
+        return copy;
+    }
+
+    /**
+     * @return a copy for one search, which goes through all words of a segment only once for a pattern, also in its own copies
+     */
+    public TextQuery ofOneSearch()
+    {
+        TextQuery copy = copy();
+        copy.termsOfPatterns = new ConcurrentHashMap<>();
+        return copy;
+    }
+
+    /**
+     * @return the words of the segment that match, ascending, {@code null} if nobody has found all of them
+     */
+    @Nullable
+    List<byte[]> knownTerms(TextSegment segment, int path, Word pattern)
+    {
+        return termsOfPatterns == null ? null : termsOfPatterns.get(List.of(segment, path, pattern));
+    }
+
+    void keepTerms(TextSegment segment, int path, Word pattern, List<byte[]> terms)
+    {
+        if (termsOfPatterns != null)
+            termsOfPatterns.put(List.of(segment, path, pattern), terms);
     }
 
     /**

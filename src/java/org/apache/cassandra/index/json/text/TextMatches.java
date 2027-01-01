@@ -18,9 +18,12 @@ package org.apache.cassandra.index.json.text;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.pattern.Expansions;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 /**
  * What a search of a filter for words finds in one segment. The words that match a pattern are gone through once, for the estimate and for the rows. Not thread-safe.
@@ -29,6 +32,9 @@ public final class TextMatches
 {
     /** A walk through words doesn't end early for an estimate if other conditions leave more than one of so many rows, as the rows are then likely to need it. */
     private static final int ROWS_FOR_ONE_LEFT = 16;
+
+    /** Of a pattern in a segment, for the other parts of the same search. Their memory isn't counted. */
+    private static final int MAX_KEPT_WORDS = 10_000;
 
     private final TextSegment segment;
     private final TextQuery query;
@@ -288,9 +294,10 @@ public final class TextMatches
     private boolean collect(TextQuery.Word word, int path, RowsOfWords rows, LimitedWords.Steps steps, long most) throws IOException
     {
         RowText.RowWords words = segment.wordList(path);
-        if (word.pattern() == null)
+        List<byte[]> terms = word.pattern() == null ? word.terms() : query.knownTerms(segment, path, word);
+        if (terms != null)
         {
-            for (byte[] term : word.terms())
+            for (byte[] term : terms)
             {
                 ByteBuffer wanted = ByteBuffer.wrap(term);
                 steps.add(SearchSteps.LOOKUP);
@@ -307,11 +314,16 @@ public final class TextMatches
         }
         else
         {
+            List<byte[]> found = new ArrayList<>();
             Expansions.forEach(word.pattern(), new LimitedWords(words, steps), () -> {
                 steps.add(SearchSteps.MATCH);
                 words.collectRows(rows);
+                if (found.size() <= MAX_KEPT_WORDS)
+                    found.add(ByteBufferUtil.getArray(words.word()));
                 return rows.rows() < most;
             });
+            if (rows.rows() < most && found.size() <= MAX_KEPT_WORDS)
+                query.keepTerms(segment, path, word, found);
         }
         return rows.rows() < most;
     }
