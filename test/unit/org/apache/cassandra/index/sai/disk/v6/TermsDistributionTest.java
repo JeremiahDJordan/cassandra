@@ -53,7 +53,8 @@ import static org.junit.Assert.*;
 
 public class TermsDistributionTest
 {
-    static final ByteComparable.Version VERSION = ByteComparable.Version.OSS41;
+    static final ByteComparable.Version VERSION = SAIUtil.currentVersion().onOrAfter(Version.JA) ? ByteComparable.Version.OSS50
+                                                                                                 : ByteComparable.Version.OSS41;
 
     @Test
     public void testEmpty()
@@ -209,6 +210,41 @@ public class TermsDistributionTest
         }
         assertTrue(bucketTerms > 1);
         assertTrue(frequentBucketTerms > 0);
+    }
+
+    @Test
+    public void testRangeOfTermsWithLongSharedPrefix()
+    {
+        var builder = new TermsDistribution.Builder(UTF8Type.instance, VERSION, 10, 10, SAIUtil.currentVersion());
+        String prefix = "https://www.example.com/a/long/path/";
+        for (int i = 0; i < 10000; i++)
+            builder.add(encode(prefix + String.format("%05d", i)), 1);
+        var td = builder.build();
+
+        assertEquals(100, td.estimateNumRowsInRange(encode(prefix + "02000"), encode(prefix + "02100")), 30);
+        assertEquals(3000, td.estimateNumRowsInRange(encode(prefix + "02000"), encode(prefix + "05000")), 100);
+        assertEquals(10000, td.estimateNumRowsInRange(encode("https:"), encode("https;")));
+    }
+
+    @Test
+    public void testRangeWithOtherCharactersThanTheTerms()
+    {
+        var builder = new TermsDistribution.Builder(UTF8Type.instance, VERSION, 1, 1, SAIUtil.currentVersion());
+        builder.add(encode("id-09"), 1);
+        for (int i = 0; i < 100; i++)
+            builder.add(encode("id-0" + (char) ('A' + i / 10) + i % 10), 1);
+        builder.add(encode("id-10"), 1);
+        var td = builder.build();
+
+        // in their order
+        String[] bounds = { "id-0", "id-09", "id-0A", "id-0A9", "id-0A~", "id-0B", "id-0B ", "id-0B0", "id-0a", "id-1", "id-1 9", "id-10" };
+        long previous = 0;
+        for (String bound : bounds)
+        {
+            long rows = td.estimateNumRowsInRange(null, encode(bound));
+            assertTrue(bound + ": " + rows + " after " + previous, rows >= previous);
+            previous = rows;
+        }
     }
 
     private static boolean isIn(TermsDistribution.Terms terms, ByteComparable term)
