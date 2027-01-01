@@ -430,23 +430,30 @@ public final class TextSegment implements TextSource, RowText, Closeable
      */
     public long expectedRows(TextQuery query, SearchLimit work) throws IOException
     {
+        return expectedRows(query, wordCounts(), work);
+    }
+
+    long expectedRows(TextQuery query, WordCounts counts, SearchLimit work) throws IOException
+    {
         // Each pattern opens its own reader, whose chunks aren't needed for the next word.
         try (TextInput.Chunks chunks = query.hasPatterns() ? null : TextInput.chunksOfSearch())
         {
-            return expectedRows(query, wordCounts(), work);
-        }
-    }
-
-    private long expectedRows(TextQuery query, WordCounts counts, SearchLimit work) throws IOException
-    {
-        if (query.isAnyWord())
-        {
+            if (!query.isAnyWord())
+                return query.expectedRows(this, counts, rows, work);
             long withText = 0;
             for (int i = 0; i < query.pathCount(); i++)
                 withText += query.key(i).length == 0 ? documents(query.path(i)) : counts.documents(query.path(i), query.key(i));
             return Math.min(rows, withText);
         }
-        return query.expectedRows(this, counts, rows, work);
+    }
+
+    /**
+     * @param documents that have a word
+     * @return how many entries of a list take the same time to mark as the rows of the word
+     */
+    long costOfMarks(long documents)
+    {
+        return RowBits.isFrequent(documents, rows) ? rows / Long.SIZE : documents;
     }
 
     @Override

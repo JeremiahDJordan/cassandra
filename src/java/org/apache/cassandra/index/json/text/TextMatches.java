@@ -38,6 +38,8 @@ public final class TextMatches
     private final HeldTerms held;
     /** Whether the number of rows that match was found beside their words. */
     private boolean isCountStored;
+    /** Of the words in the estimate, if it is known for all of them. */
+    private long costOfMarks = Long.MAX_VALUE;
 
     TextMatches(TextSegment segment, TextQuery query, SearchLimit work)
     {
@@ -82,8 +84,19 @@ public final class TextMatches
             if (isCountStored)
                 return rowsOfStart;
         }
-        if (query.isAnyWord() || !query.hasPatterns() || query.phrase() != null)
+        // the rows with several of the words are looked for one after the other
+        if (query.isAnyWord() || query.phrase() != null || !query.hasPatterns() && query.minWords() > 1)
             return segment.expectedRows(query, work);
+        if (!query.hasPatterns())
+        {
+            costOfMarks = 0;
+            TextIndex.WordCounts counts = segment.wordCounts();
+            return segment.expectedRows(query, (path, word) -> {
+                long documents = counts.documents(path, word);
+                costOfMarks += segment.costOfMarks(documents);
+                return documents;
+            }, work);
+        }
         long all = segment.rows();
         long most = rowsLeft < all / ROWS_FOR_ONE_LEFT ? rowsLeft : Long.MAX_VALUE;
         long expected = query.isAll() ? all : 0;
@@ -101,6 +114,15 @@ public final class TextMatches
             }
         }
         return Math.min(all, expected / query.minWords());
+    }
+
+    /**
+     * @param expected from {@link #expectedRows}
+     * @return how many entries of a list take the same time to mark as the rows that match, about
+     */
+    public long costOfMarks(long expected)
+    {
+        return Math.min(expected, costOfMarks);
     }
 
     /**

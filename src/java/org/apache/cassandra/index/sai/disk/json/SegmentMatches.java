@@ -1050,6 +1050,8 @@ final class SegmentMatches implements Closeable
                 return cost;
             case INTERSECTION:
                 return isEmpty() ? 0 : members.get(0).costOfMarks();
+            case TEXT:
+                return text.costOfMarks(count);
             default:
                 return costOfRows();
         }

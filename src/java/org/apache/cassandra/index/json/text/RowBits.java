@@ -139,6 +139,14 @@ final class RowBits implements Closeable
         }
     }
 
+    /**
+     * @return whether a word in so many of the rows of a segment has bits
+     */
+    static boolean isFrequent(long documents, int rows)
+    {
+        return documents >= fewest(rows);
+    }
+
     private static int fewest(int rows)
     {
         // a shorter list is beside its word
@@ -197,7 +205,7 @@ final class RowBits implements Closeable
      */
     int find(V10SectionB.Entry entry)
     {
-        if (!entry.isExternal() || entry.docFreq < fewest(rows))
+        if (!entry.isExternal() || !isFrequent(entry.docFreq, rows))
             return -1;
         int low = 0;
         int high = words.length - 1;
