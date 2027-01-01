@@ -864,6 +864,40 @@ public abstract class AccordCQLTestBase extends AccordTestBase
         });
     }
 
+    /**
+     * The restrictions of a SELECT can exclude every row, for example with an empty list bound to an IN. That has the
+     * result of a row that doesn't exist.
+     */
+    @Test
+    public void testSelectsThatCannotMatch() throws Exception
+    {
+        test(cluster -> {
+            String table = qualifiedAccordTableName;
+            cluster.coordinator(1).execute("INSERT INTO " + table + " (k, c, v) VALUES (0, 0, 1)", ConsistencyLevel.ALL);
+
+            String[] transactions = { "  SELECT v FROM " + table + " WHERE %s;\n",
+                                      "  LET row1 = (SELECT * FROM " + table + " WHERE %s);\n" +
+                                      "  SELECT row1.k, row1.v;\n",
+                                      "  LET row1 = (SELECT * FROM " + table + " WHERE %s);\n" +
+                                      "  LET row2 = (SELECT * FROM " + table + " WHERE k = 0 AND c = 0);\n" +
+                                      "  SELECT row1.v, row2.v;\n" };
+            for (String transaction : transactions)
+            {
+                transaction = "BEGIN TRANSACTION\n" + transaction + "COMMIT TRANSACTION";
+                Object[][] expected = cluster.coordinator(1).execute(format(transaction, "k = 1 AND c = 0"), ConsistencyLevel.ANY);
+                for (String restrictions : new String[]{ "k = 0 AND c IN () LIMIT 1", "k IN () AND c = 0", "k = 0 AND c > 5 AND c < 3 LIMIT 1", "k = 0 AND c = 0 AND token(k) > token(0)" })
+                    assertRows(cluster.coordinator(1).execute(format(transaction, restrictions), ConsistencyLevel.ANY), expected);
+                assertRows(cluster.coordinator(1).execute(format(transaction, "k = 0 AND c IN ? LIMIT 1"), ConsistencyLevel.ANY, Collections.emptyList()), expected);
+            }
+
+            // the read of an update that needs the value
+            cluster.coordinator(1).execute("BEGIN TRANSACTION\n" +
+                                           "  UPDATE " + table + " SET v += 1 WHERE k = 0 AND c IN ();\n" +
+                                           "COMMIT TRANSACTION", ConsistencyLevel.ANY);
+            assertRows(cluster.coordinator(1).execute("SELECT v FROM " + table + " WHERE k = 0", ConsistencyLevel.SERIAL), row(1));
+        });
+    }
+
     @Test
     public void testMultiPartitionReturn() throws Exception
     {
