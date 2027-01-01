@@ -77,6 +77,7 @@ import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
+import org.apache.cassandra.service.reads.RowReads;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;

@@ -55,6 +55,8 @@ import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.reads.CountedRows;
+import org.apache.cassandra.service.reads.RowReads;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.tracing.Tracing;
@@ -192,7 +194,7 @@ final class ReplicaSearch
         int rejected = 0;
         int limit = command.limits().count();
         // the entries are of a moment before any row is read, so a row that moves meanwhile was at the place of its entry
-        try (CountedRows counted = work.countIn(new CountedRows(localRead(command, request.ranges), work)).begin();
+        try (CountedRows counted = work.countIn(new CountedRows(localRead(command, request.ranges), () -> work.countRowsRead(1))).begin();
              SortedEntries entries = entries(index, expression, request, work);
              EntryRows rows = new EntryRows(command, expression, entries, hitKeys, work))
         {
@@ -274,7 +276,7 @@ final class ReplicaSearch
             work.spend(SearchSteps.ROW_READ);
             return request.read(keys.next());
         };
-        try (CountedRows counted = work.countIn(new CountedRows(request.read(request.keys.get(0)), work)).begin();
+        try (CountedRows counted = work.countIn(new CountedRows(request.read(request.keys.get(0)), () -> work.countRowsRead(1))).begin();
              RowReads.Rows reads = RowReads.instance.rows(table.id, source, work::read, work::isOver))
         {
             for (RowKey key : request.keys)
