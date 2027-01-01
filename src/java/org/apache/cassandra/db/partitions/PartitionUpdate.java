@@ -780,12 +780,17 @@ public class PartitionUpdate extends AbstractBTreePartition
 
         public void serializeWithoutKey(PartitionUpdate update, TableMetadatas tables, DataOutputPlus out, int version) throws IOException
         {
+            serializeWithoutKey(update, tables, out, version, STABLE);
+        }
+
+        public void serializeWithoutKey(PartitionUpdate update, TableMetadatas tables, DataOutputPlus out, int version, SerializationHeader.AbstractStableHeaderSerializer headerSerializer) throws IOException
+        {
             try (UnfilteredRowIterator iter = update.unfilteredIterator())
             {
                 tables.serialize(update.metadata, out);
                 Epoch.serializer.serialize(update.metadata.epoch, out);
-                SerializationHeader header = new SerializationHeader(false, update.metadata, iter.columns(), iter.stats());
-                UnfilteredRowIteratorSerializer.serializer.serializeWithoutKey(iter, header, out, version, update.rowCount(), STABLE, null);
+                SerializationHeader header = headerSerializer.construct(update.metadata, iter.columns(), iter.stats());
+                UnfilteredRowIteratorSerializer.serializer.serializeWithoutKey(iter, header, out, version, update.rowCount(), headerSerializer, null);
             }
         }
 
@@ -930,15 +935,15 @@ public class PartitionUpdate extends AbstractBTreePartition
             }
         }
 
-        public long serializedSizeWithoutKey(PartitionUpdate update, TableMetadatas tables, int version)
+        public long serializedSizeWithoutKey(PartitionUpdate update, TableMetadatas tables, int version, SerializationHeader.AbstractStableHeaderSerializer headerSerializer)
         {
             try (UnfilteredRowIterator iter = update.unfilteredIterator())
             {
                 long size = tables.serializedSize(update.metadata);
                 size += Epoch.serializer.serializedSize(update.metadata.epoch);
 
-                SerializationHeader header = new SerializationHeader(false, update.metadata, iter.columns(), iter.stats());
-                return size + UnfilteredRowIteratorSerializer.serializer.serializedSizeWithoutKey(iter, header, version, update.rowCount(), STABLE, null);
+                SerializationHeader header = headerSerializer.construct(update.metadata, iter.columns(), iter.stats());
+                return size + UnfilteredRowIteratorSerializer.serializer.serializedSizeWithoutKey(iter, header, version, update.rowCount(), headerSerializer, null);
             }
         }
     }

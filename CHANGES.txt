@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Keep what Accord writes to a column that was dropped and added again (CASSANDRA-XXXXX)
  * Let the deletions of a conditional batch win over its data with Accord (CASSANDRA-XXXXX)
  * Fix a transaction with a SELECT whose restrictions exclude every row (CASSANDRA-XXXXX)
  * Fix losing gossip states of a node that restarts while a peer asks for them (CASSANDRA-XXXXX)

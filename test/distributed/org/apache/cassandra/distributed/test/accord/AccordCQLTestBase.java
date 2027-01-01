@@ -3475,6 +3475,29 @@ public abstract class AccordCQLTestBase extends AccordTestBase
     }
 
     @Test
+    public void testCollectionBesideOverwrittenOne() throws Exception
+    {
+        test("CREATE TABLE " + qualifiedAccordTableName + " (k int PRIMARY KEY, v int, x set<int>, m map<int, int>, l list<int>) WITH transactional_mode='" + transactionalMode + "'",
+             cluster -> {
+                 String update = "UPDATE " + qualifiedAccordTableName + " SET x = {2}, m[2] = 2%s WHERE k = ?";
+                 int k = 0;
+                 for (String other : new String[]{ "", ", l = l + [1]", ", v += 1" })
+                 {
+                     for (String format : new String[]{ "%s", "%s IF v = 1", "BEGIN TRANSACTION\n%s;\nCOMMIT TRANSACTION" })
+                     {
+                         if (other.contains("+=") && format.equals("%s"))
+                             continue; // only for counters
+                         k++;
+                         cluster.coordinator(1).execute("INSERT INTO " + qualifiedAccordTableName + " (k, v, x, m) VALUES (?, 1, {1}, {1: 1})", ConsistencyLevel.ALL, k);
+                         cluster.coordinator(1).execute(String.format(format, String.format(update, other)), ConsistencyLevel.ALL, k);
+                         assertRows(cluster.coordinator(1).execute("SELECT x, m FROM " + qualifiedAccordTableName + " WHERE k = ?", ConsistencyLevel.SERIAL, k),
+                                    row(ImmutableSet.of(2), ImmutableMap.of(1, 1, 2, 2)));
+                     }
+                 }
+             });
+    }
+
+    @Test
     public void testCASAndSerialRead() throws Exception
     {
         test("CREATE TABLE " + qualifiedAccordTableName + " (id int, c int, v int, s int static, PRIMARY KEY ((id), c)) WITH transactional_mode='" + transactionalMode + "';",
