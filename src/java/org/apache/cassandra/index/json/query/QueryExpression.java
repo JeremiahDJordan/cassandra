@@ -39,6 +39,7 @@ public final class QueryExpression
     private final List<ValuePath> idConditionPaths;
     private final int maxNumberLength;
     private final boolean tracksTotal;
+    private final boolean hasRepeatedConditions;
 
     /**
      * @param rawFilter the original {@code filter} object as parsed from the expression, or {@code null} when absent
@@ -48,6 +49,7 @@ public final class QueryExpression
      * @param idConditionPaths the place of the operand of each of them; kept, and must not change
      * @param maxNumberLength the characters above which a number is unrepresentable, with which it was parsed
      * @param tracksTotal whether the number of all matches is wanted with the first page
+     * @param hasRepeatedConditions whether the filter lacks some of the {@code rawFilter} that the order or others of its conditions demand
      */
     QueryExpression(Filter filter,
                     @Nullable ObjectValue rawFilter,
@@ -56,7 +58,8 @@ public final class QueryExpression
                     List<Filter.Condition> idConditions,
                     List<ValuePath> idConditionPaths,
                     int maxNumberLength,
-                    boolean tracksTotal)
+                    boolean tracksTotal,
+                    boolean hasRepeatedConditions)
     {
         this.filter = filter;
         this.rawFilter = rawFilter;
@@ -66,11 +69,12 @@ public final class QueryExpression
         this.idConditionPaths = idConditionPaths;
         this.maxNumberLength = maxNumberLength;
         this.tracksTotal = tracksTotal;
+        this.hasRepeatedConditions = hasRepeatedConditions;
     }
 
     QueryExpression withFirstOfSort()
     {
-        return new QueryExpression(filter, rawFilter, sort.onlyFirst(), idPath, idConditions, idConditionPaths, maxNumberLength, tracksTotal);
+        return new QueryExpression(filter, rawFilter, sort.onlyFirst(), idPath, idConditions, idConditionPaths, maxNumberLength, tracksTotal, hasRepeatedConditions);
     }
 
     /**
@@ -78,7 +82,7 @@ public final class QueryExpression
      */
     public QueryExpression withFilter(Filter filter)
     {
-        return new QueryExpression(filter, rawFilter, sort, idPath, idConditions, idConditionPaths, maxNumberLength, tracksTotal);
+        return new QueryExpression(filter, rawFilter, sort, idPath, idConditions, idConditionPaths, maxNumberLength, tracksTotal, hasRepeatedConditions);
     }
 
     /**
@@ -119,6 +123,14 @@ public final class QueryExpression
     public boolean tracksTotal()
     {
         return tracksTotal;
+    }
+
+    /**
+     * @return whether {@link #filter} can keep other documents than {@link #rawFilter} by itself, and only the same ones with the order
+     */
+    public boolean hasRepeatedConditions()
+    {
+        return hasRepeatedConditions;
     }
 
     /**

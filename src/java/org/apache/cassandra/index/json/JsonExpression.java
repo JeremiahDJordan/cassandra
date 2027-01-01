@@ -27,6 +27,7 @@ import java.util.Set;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
+import com.google.common.primitives.Bytes;
 import com.google.common.primitives.Ints;
 
 import org.apache.cassandra.cql3.ColumnIdentifier;
@@ -73,6 +74,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.utils.ByteArrayUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 /**
  * The expression of a query on a JSON index. It decides on the rows that the index finds, and on the coordinator on the
@@ -118,6 +120,10 @@ public final class JsonExpression extends RowFilter.CustomExpression
             {
                 ObjectValue raw = conditions.expression().rawFilter();
                 key = raw == null ? ByteArrayUtil.EMPTY_BYTE_ARRAY : TypedValueEncoder.containerHash(raw);
+                SortOrder sort = conditions.expression().sort();
+                // the filter that is left depends on the words of the order
+                if (conditions.expression().hasRepeatedConditions() && sort != null && sort.search() != null)
+                    key = Bytes.concat(key, FBUtilities.serialize(sort.search(), TextQuery.serializer, MessagingService.current_version));
                 filterKey = key;
             }
             return ByteBuffer.wrap(key);
