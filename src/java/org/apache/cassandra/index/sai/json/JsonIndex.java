@@ -19,7 +19,9 @@ package org.apache.cassandra.index.sai.json;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -284,19 +286,34 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     }
 
     /**
+     * @return the columns with the place of a row in an order, without those of the key
+     */
+    Set<String> columnsOfPlace(SortOrder sort, JsonIndexView view)
+    {
+        Set<String> columns = new LinkedHashSet<>();
+        for (SortOrder.Field field : sort.isByPath() ? sort.fields() : List.<SortOrder.Field>of())
+            columns.add(EscapedPaths.join(EscapedPaths.split(field.path).subList(0, 1)));
+        for (int i = 0; sort.search() != null && i < sort.search().pathCount(); i++)
+            columns.add(EscapedPaths.join(EscapedPaths.split(textPaths().path(sort.search().path(i))).subList(0, 1)));
+        columns.removeIf(view::isKeyColumn);
+        return columns;
+    }
+
+    /**
      * @param place as {@link FilterConditions#addDividedRows}
      * @return the conditions of a search in the segments, with the divided rows of the view if there are some
      */
     FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable String place, SearchLimit work) throws IOException
     {
-        return conditions(filter, view, place, null, 0, work);
+        return conditions(filter, view, place, Collections.emptyList(), null, 0, work);
     }
 
     /**
+     * @param columnsOfPlace as for {@link DividedRows}
      * @param read as for {@link DividedRows}
      * @param wanted as for {@link DividedRows}
      */
-    FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable String place, @Nullable ConditionChoice.Read read, int wanted, SearchLimit work) throws IOException
+    FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable String place, Collection<String> columnsOfPlace, @Nullable ConditionChoice.Read read, int wanted, SearchLimit work) throws IOException
     {
         filter = withWays(filter, view, work);
         FilterConditions conditions = new FilterConditions(filter, setOfPatternPaths, documents.areMerged() ? this : null, work);
@@ -305,7 +322,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             List<String> missing = missingPaths(filter);
             // which of the divided rows have a value there is looked up for those that can match
             ConditionChoice.Read ofParts = read == ConditionChoice.Read.IN_NO_ORDER && !missing.isEmpty() ? null : read;
-            conditions.addDividedRows(new DividedRows(view, conditions.conditions, ofParts, wanted, work), place, missing);
+            conditions.addDividedRows(new DividedRows(view, conditions.conditions, columnsOfPlace, ofParts, wanted, work), place, missing);
         }
         return conditions;
     }

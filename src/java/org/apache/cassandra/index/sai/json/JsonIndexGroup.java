@@ -1428,7 +1428,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             {
                 if (view.dividedRows() == null)
                     return;
-                DividedRows divided = new DividedRows(view, Collections.emptyList(), work);
+                DividedRows divided = new DividedRows(view, work);
                 for (PartsWithoutPlace parts : used)
                 {
                     if (areListsKeptUp || parts.lists() == null)
@@ -1538,7 +1538,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                     view.add(snapshot.get(segment.descriptor), null, view.ranges());
                 if (added.keys.isEmpty() || !view.findSharedRows(JsonIndexView.Mode.SSTABLES_ONLY, work) || !view.findDividedRows(JsonIndexView.Mode.SSTABLES_ONLY, work))
                     return;
-                DividedRows divided = new DividedRows(view, Collections.emptyList(), work);
+                DividedRows divided = new DividedRows(view, work);
                 for (PartsWithoutPlace parts : withoutPlace.used())
                 {
                     if (!isFlush)
