@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.LongSupplier;
 import java.util.stream.Stream;
 import java.util.zip.CRC32;
 import javax.annotation.Nullable;
@@ -48,6 +49,7 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.cassandra.index.sai.disk.io.IndexOutput;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
 import org.apache.cassandra.index.sai.disk.v6.TermsDistribution;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
@@ -430,7 +432,10 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
         return (int) crc.getValue();
     }
 
-    public long estimateNumRowsMatching(Expression predicate, TermsDistribution termsDistribution)
+    /**
+     * @param indexCount counts the rows of the value of the predicate with the index, {@code null} if it can't
+     */
+    public long estimateNumRowsMatching(Expression predicate, TermsDistribution termsDistribution, @Nullable LongSupplier indexCount)
     {
         switch (predicate.getOp())
         {
@@ -440,7 +445,7 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
             case CONTAINS_VALUE:
             {
                 var value = asByteComparable(predicate.lower.value.encoded, predicate.validator, termsDistribution);
-                return termsDistribution.estimateNumRowsMatchingExact(value);
+                return estimateNumRowsMatchingExact(value, termsDistribution, indexCount);
             }
             case NOT_EQ:
             case NOT_CONTAINS_KEY:
@@ -452,22 +457,45 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
                 else
                 {
                     var value = asByteComparable(predicate.lower.value.encoded, predicate.validator, termsDistribution);
-                    return numRows - termsDistribution.estimateNumRowsMatchingExact(value);
+                    return numRows - estimateNumRowsMatchingExact(value, termsDistribution, indexCount);
                 }
             }
             case RANGE:
             {
-                var lower = predicate.lower != null ? asByteComparable(predicate.lower.value.encoded, predicate.validator, termsDistribution) : null;
-                var upper = predicate.upper != null ? asByteComparable(predicate.upper.value.encoded, predicate.validator, termsDistribution) : null;
+                ByteBuffer lowerValue = predicate.lower != null ? predicate.lower.value.encoded : null;
+                ByteBuffer upperValue = predicate.upper != null ? predicate.upper.value.encoded : null;
                 boolean lowerInclusive = predicate.lower != null && predicate.lower.inclusive;
                 boolean upperInclusive = predicate.upper != null && predicate.upper.inclusive;
+                int storedBytes = predicate.isLiteralTermRange() ? truncatedPrefixBytes() : 0;
+                if (storedBytes > 0)
+                {
+                    // the same bounds as those of the search, see V10LiteralIndexSearcher
+                    int lowerBytes = Math.max(0, storedBytes - 3);
+                    if (lowerValue != null && lowerValue.remaining() >= lowerBytes)
+                    {
+                        lowerValue = ByteBuffer.wrap(IndexContext.rawPrefix(ByteBufferUtil.getArray(lowerValue), lowerBytes));
+                        lowerInclusive = true;
+                    }
+                    if (upperValue != null && upperValue.remaining() > storedBytes)
+                    {
+                        upperValue = ByteBuffer.wrap(IndexContext.rawPrefix(ByteBufferUtil.getArray(upperValue), storedBytes));
+                        upperInclusive = true;
+                    }
+                }
+                var lower = lowerValue != null ? asByteComparable(lowerValue, predicate.validator, termsDistribution) : null;
+                var upper = upperValue != null ? asByteComparable(upperValue, predicate.validator, termsDistribution) : null;
                 return termsDistribution.estimateNumRowsInRange(lower, lowerInclusive, upper, upperInclusive);
             }
             case PREFIX:
             {
+                ByteBuffer prefix = predicate.lower.value.encoded;
+                int storedBytes = truncatedPrefixBytes();
+                if (storedBytes > 0 && prefix.remaining() > storedBytes)
+                    return estimateNumRowsMatchingExact(asByteComparable(prefix, predicate.validator, termsDistribution), termsDistribution, indexCount);
+
                 // Conservative estimate: interpolate over the term range [enc(prefix), nextOf(enc(prefix)))
                 // covered by the prefix.
-                return estimateNumRowsWithPrefix(ByteBufferUtil.getArray(predicate.lower.value.encoded), predicate.validator, termsDistribution);
+                return estimateNumRowsWithPrefix(ByteBufferUtil.getArray(prefix), predicate.validator, termsDistribution);
             }
             case AUTOMATON:
             {
@@ -486,6 +514,17 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
     }
 
     /**
+     * The terms distribution knows little about a term that isn't one of the most frequent ones, but a plan mostly uses
+     * the index for it, which then has the pages of the count in the cache.
+     */
+    private static long estimateNumRowsMatchingExact(ByteComparable value, TermsDistribution termsDistribution, @Nullable LongSupplier indexCount)
+    {
+        return indexCount == null || termsDistribution.knowsNumRowsMatchingExact(value)
+               ? termsDistribution.estimateNumRowsMatchingExact(value)
+               : indexCount.getAsLong();
+    }
+
+    /**
      * Estimates the number of rows whose term starts with the given raw term bytes with the terms histogram, over the
      * term range {@code [prefix, nextOf(prefix))}.
      */
@@ -500,11 +539,25 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
     private ByteComparable asByteComparable(ByteBuffer value, AbstractType<?> type, TermsDistribution termsDistribution)
     {
         if (TypeUtil.isLiteral(type))
-            return version.onDiskFormat().encodeForTrie(value, type);
+            return version.onDiskFormat().encodeForTrie(TypeUtil.isComposite(type) ? value : asStoredText(value), type);
 
         byte[] buffer = new byte[TypeUtil.fixedSizeOf(type)];
         TypeUtil.toComparableBytes(value, type, buffer);
         return ByteComparable.preencoded(termsDistribution.byteComparableVersion, buffer);
+    }
+
+    /**
+     * Format JA only stores the start of a long text.
+     */
+    private ByteBuffer asStoredText(ByteBuffer value)
+    {
+        int maxBytes = truncatedPrefixBytes();
+        return maxBytes == 0 ? value : IndexContext.truncateUtf8Prefix(value, maxBytes);
+    }
+
+    private int truncatedPrefixBytes()
+    {
+        return V10SegmentMeta.truncatedPrefixBytes(componentMetadatas.getOptional(IndexComponentType.TERMS_DATA));
     }
 
     private static ByteBuffer readBytes(IndexInput input) throws IOException

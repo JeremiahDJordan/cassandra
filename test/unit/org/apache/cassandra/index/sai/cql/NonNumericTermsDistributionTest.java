@@ -41,8 +41,10 @@ import static org.junit.Assert.assertTrue;
  */
 public class NonNumericTermsDistributionTest extends SAITester
 {
+    private static final Version initialVersion = Version.current(KEYSPACE).onOrAfter(Version.EB) ? Version.current(KEYSPACE) : Version.EB;
+
     static {
-        SAIUtil.setCurrentVersion(Version.current(KEYSPACE).onOrAfter(Version.EB) ? Version.current(KEYSPACE) : Version.EB);
+        SAIUtil.setCurrentVersion(initialVersion);
     }
 
     private StorageAttachedIndex getIndex()
@@ -407,6 +409,50 @@ public class NonNumericTermsDistributionTest extends SAITester
         assertSSTableEstimateCount(sai, Operator.LTE, "53aeb7ad-8ac9-11ef-b864-0242ac120055", 3);
         assertSSTableEstimateCount(sai, Operator.GTE, "53aeb7ad-8ac9-11ef-b864-0242ac120055", 4);
         assertSSTableEstimateCount(sai, Operator.EQ, "53aeb7ad-8ac9-11ef-b864-0242ac120077", 0);
+    }
+
+    /**
+     * The terms distribution has the counts of 128 terms. In format JA the index counts the rows of the others.
+     */
+    @Test
+    public void testRareValuesInFormatJA()
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        try
+        {
+            createTable("CREATE TABLE %s (pk int primary key, a text)");
+            createIndex("CREATE CUSTOM INDEX ON %s(a) USING 'StorageAttachedIndex'");
+            int pk = 0;
+            for (int value = 0; value < 200; value++)
+            {
+                for (int i = 0; i < 20; i++)
+                    execute("INSERT INTO %s (pk, a) VALUES (?, ?)", pk++, "frequent" + value);
+            }
+            for (int i = 0; i < 12; i++)
+                execute("INSERT INTO %s (pk, a) VALUES (?, 'g')", pk++);
+            for (int value = 0; value < 1000; value++)
+                execute("INSERT INTO %s (pk, a) VALUES (?, ?)", pk++, "h" + value);
+            for (int i = 0; i < 30; i++)
+                execute("INSERT INTO %s (pk, a) VALUES (?, ?)", pk++, "long" + "x".repeat(300));
+            flush();
+
+            var sai = getIndex();
+            assertSSTableEstimateCount(sai, Operator.EQ, "frequent7", 20);
+            assertSSTableEstimateCount(sai, Operator.EQ, "g", 12);
+            assertSSTableEstimateCount(sai, Operator.EQ, "h500", 1);
+            assertSSTableEstimateCount(sai, Operator.EQ, "h500x", 0);
+            assertSSTableEstimateCount(sai, Operator.EQ, "long" + "x".repeat(300), 30);
+            assertSSTableEstimateCount(sai, Operator.NEQ, "g", pk - 12);
+
+            // the search of a bound or prefix that is longer than the stored text includes the texts that start like it
+            assertSSTableEstimateCount(sai, Operator.GT, "long" + "x".repeat(300), 30);
+            assertSSTableEstimateCount(sai, Operator.LT, "long" + "x".repeat(299), pk);
+            assertSSTableEstimateCount(sai, Operator.LIKE_PREFIX, "long" + "x".repeat(280), 30);
+        }
+        finally
+        {
+            SAIUtil.setCurrentVersion(initialVersion);
+        }
     }
 
     private void assertInMemoryEstimateCount(StorageAttachedIndex index, Operator op, String value, long expectedCount)

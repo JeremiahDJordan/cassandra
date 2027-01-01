@@ -164,6 +164,20 @@ public class TermsDistribution
     }
 
     /**
+     * Returns whether the number of rows with the given term is known. This is so for the most frequent terms, for all
+     * terms if each one is among these, and for terms before the first one or after the last one.
+     */
+    public boolean knowsNumRowsMatchingExact(ByteComparable term)
+    {
+        byte[] termBytes = term.asByteComparableArray(byteComparableVersion);
+        if (mostFrequentTerms.size() == numPoints || mostFrequentTerms.search(termBytes) >= 0)
+            return true;
+
+        int bucket = indexOfBucketContaining(bucketTerms.search(termBytes));
+        return bucket < 0 || bucket == bucketTerms.size();
+    }
+
+    /**
      * Returns the cumulative row count for given term
      * by linear interpolation of two adjacent histogram buckets.
      * <p>

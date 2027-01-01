@@ -1745,7 +1745,6 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         if (CassandraRelevantProperties.SAI_SEGMENT_LOCAL_FILTER_COMBINATION.getBoolean()
             && builder.type == Operation.OperationType.OR
-            && !(indexFeatureSet.hasTermsHistogram() && optimizerOptions.useTermStatistics())
             && !expressions.isEmpty())
         {
             SegmentLocalUnionHelper.addBatchedOrIndexScans(this, builder, expressions, scope);
@@ -1759,6 +1758,68 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             else
                 builder.add(buildIndexScanPlan(expression, scope));
         }
+    }
+
+    boolean usesTermsHistograms()
+    {
+        return indexFeatureSet.hasTermsHistogram() && optimizerOptions.useTermStatistics();
+    }
+
+    /**
+     * Adds an index scan for each of the given equalities on a literal column, estimated like by
+     * {@link #estimateMatchingRowCountUsingHistograms}, but the index of a segment counts its rare values together.
+     */
+    void addIndexScansUsingHistograms(Plan.Builder builder, List<Expression> predicates, Plan.DataScope scope)
+    {
+        List<Expression> searched = new ArrayList<>(predicates.size());
+        for (Expression predicate : predicates)
+            searched.add(predicate.searchedRanges().get(0));
+
+        Map<SSTableIndex, long[]> countsOfIndexes = new IdentityHashMap<>();
+        for (SSTableIndex index : getQueryView(predicates.get(0).context).forScope(scope).sstableIndexes)
+            countsOfIndexes.put(index, estimateSSTableRows(searched, index));
+
+        for (int i = 0; i < searched.size(); i++)
+        {
+            int position = i;
+            long rowCount = sumMatchingRows(predicates.get(i), scope,
+                                            index -> estimateMemtableRows(searched.get(position), index),
+                                            index -> countsOfIndexes.get(index)[position]);
+            builder.add(planFactory.indexScan(predicates.get(i), Math.min(rowCount, planFactory.tableMetrics.rows), scope));
+        }
+    }
+
+    private long[] estimateSSTableRows(List<Expression> predicates, SSTableIndex index)
+    {
+        long[] counts = new long[predicates.size()];
+        long countedRows = 0;
+        try
+        {
+            for (Segment segment : index.getSegments())
+            {
+                if (!segment.intersects(mergeRange))
+                    continue;
+                beforeSegmentEstimate();
+                countedRows += segment.metadata.numRows;
+                long[] segmentCounts = segment.estimateMatchingRowsCounts(predicates, queryContext);
+                for (int i = 0; i < counts.length; i++)
+                    counts[i] += segmentCounts[i];
+            }
+        }
+        catch (AbortedOperationException e)
+        {
+            throw e;
+        }
+        catch (IOException | RuntimeException | AssertionError | FSReadError e)
+        {
+            countedRows = index.getRowCount();
+            Arrays.fill(counts, assumeAllRows(predicates, index, countedRows, e));
+        }
+
+        double rangeFraction = intersectingSegmentRangeFraction(index.getSSTable(), countedRows);
+        for (int i = 0; i < counts.length; i++)
+            counts[i] = scaleRowCount(counts[i], rangeFraction);
+        return counts;
     }
 
     AbstractBounds<PartitionPosition> mergeRange()
@@ -3127,12 +3188,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
         catch (RuntimeException | AssertionError | FSReadError e)
         {
-            queryContext.addEstimateFailure();
-            long allRows = rowCount.getAsLong();
-            noSpamLogger.warn("Failed to estimate the number of rows of {} matching {}, assuming all its {} rows match",
-                              index, predicate, allRows, e);
-            return allRows;
+            return assumeAllRows(predicate, index, rowCount.getAsLong(), e);
         }
+    }
+
+    private long assumeAllRows(Object predicate, Object index, long allRows, Throwable failure)
+    {
+        queryContext.addEstimateFailure();
+        noSpamLogger.warn("Failed to estimate the number of rows of {} matching {}, assuming all its {} rows match",
+                          index, predicate, allRows, failure);
+        return allRows;
     }
 
     /**
