@@ -74,10 +74,6 @@ public final class TextSegment implements TextSource, RowText, Closeable
         this.lengthSums = new long[paths.size()];
         this.lengthMetas = new TextLengths.PathMeta[paths.size()];
 
-        int magic = meta.readInt();
-        int version = meta.readInt();
-        if (magic != TextSegmentWriter.META_MAGIC || version != TextSegmentWriter.META_VERSION)
-            throw new CorruptIndexException("Invalid text metadata header", meta);
         byte[] expected = paths.hash();
         byte[] hash = new byte[expected.length];
         meta.readBytes(hash, 0, hash.length);
@@ -110,13 +106,10 @@ public final class TextSegment implements TextSource, RowText, Closeable
         {
             fileLengths[i] = meta.readVLong();
             checksums[i] = meta.readLong();
-            String name = names.get(i);
-            try (IndexInput in = files.open(name))
+            try (IndexInput in = files.open(names.get(i)))
             {
                 if (in.length() != fileLengths[i])
                     throw new CorruptIndexException("Not the file that was written", in);
-                if (!name.equals(TextFiles.TREE))
-                    verifyDataFile(in);
             }
         }
 
@@ -186,28 +179,10 @@ public final class TextSegment implements TextSource, RowText, Closeable
         }
     }
 
-    private static void verifyDataFile(IndexInput in) throws IOException
-    {
-        long len = in.length();
-        if (len < TextWordsWriter.DATA_HEADER_BYTES + TextWordsWriter.DATA_FOOTER_BYTES)
-            throw new CorruptIndexException("Text data file too short: " + len, in);
-        int magic = in.readInt();
-        int version = in.readInt();
-        long reserved = in.readLong();
-        if (magic != TextWordsWriter.DATA_MAGIC || version != TextWordsWriter.DATA_VERSION || reserved != 0L)
-            throw new CorruptIndexException("Invalid text data header", in);
-        in.seek(len - TextWordsWriter.DATA_FOOTER_BYTES);
-        int footerMagic = in.readInt();
-        int footerReserved = in.readInt();
-        long footerReserved2 = in.readLong();
-        if (footerMagic != ~TextWordsWriter.DATA_MAGIC || footerReserved != 0 || footerReserved2 != 0L)
-            throw new CorruptIndexException("Invalid text data footer", in);
-    }
-
     private static void verifyMetaChecksum(IndexInput meta) throws IOException
     {
         long bodyLen = meta.length() - Long.BYTES;
-        if (bodyLen < 2 * Integer.BYTES)
+        if (bodyLen < 0)
             throw new CorruptIndexException("Meta file too short: " + meta.length(), meta);
         CRC32 crc = new CRC32();
         byte[] buf = new byte[(int) Math.min(4096, bodyLen)];

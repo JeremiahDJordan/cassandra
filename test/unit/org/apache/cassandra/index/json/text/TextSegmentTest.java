@@ -2393,7 +2393,7 @@ public class TextSegmentTest
         {
             byte[] bytes = files.bytes(name);
             int from = name.equals(TextFiles.TREE) ? 0 : TextWordsWriter.DATA_HEADER_BYTES;
-            int length = name.equals(TextFiles.TREE) ? bytes.length : bytes.length - from - TextWordsWriter.DATA_FOOTER_BYTES;
+            int length = bytes.length - from;
             int failures = 0;
             for (int i = 0; i < 300; i++)
             {
@@ -2511,7 +2511,7 @@ public class TextSegmentTest
         for (String name : List.of(TextFiles.ROWS, TextFiles.POSITIONS))
         {
             byte[] bytes = files.bytes(name);
-            int payloadLen = bytes.length - TextWordsWriter.DATA_HEADER_BYTES - TextWordsWriter.DATA_FOOTER_BYTES;
+            int payloadLen = bytes.length - TextWordsWriter.DATA_HEADER_BYTES;
             int failures = 0;
             for (int i = 0; i < 500; i++)
             {
