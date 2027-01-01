@@ -46,6 +46,7 @@ import org.apache.cassandra.index.json.search.FilterTooLargeException;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.text.FilterCache;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.sai.disk.json.ConditionEstimate;
 import org.apache.cassandra.index.sai.disk.json.RowTests;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentFilter;
@@ -536,6 +537,38 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
                 }
             });
             assertThat(FilterCache.instance.size()).isOne();
+        }
+        finally
+        {
+            FilterCache.instance.setCapacity(0);
+        }
+    }
+
+    /**
+     * The number of rows that a list of values matches is known without a look at the values, once the cache has the rows.
+     */
+    @Test
+    public void testEstimateOfKeptRows() throws Exception
+    {
+        int rows = 4000;
+        createRowsOfOneSSTable(rows);
+        FilterCache.instance.setCapacity(64 << 20);
+        try
+        {
+            HeldBytes held = new HeldBytes();
+            onSegment("{\"size\": {\"$in\": [1, 3, 7]}}", held, (segment, conditions) -> {
+                int[] steps = new int[1];
+                assertThat(ConditionEstimate.rows(segment.reader, segment, conditions.get(0), more -> steps[0] += more)).isPositive();
+                assertThat(steps[0]).isPositive();
+                for (int use = 0; use < 2; use++)
+                {
+                    conditions.forEach(SegmentCondition::use);
+                    new SegmentFilter(segment.reader, segment, conditions, new int[]{ 0, rows }, held).close();
+                }
+                steps[0] = 0;
+                assertThat(ConditionEstimate.rows(segment.reader, segment, conditions.get(0), more -> steps[0] += more)).isEqualTo(rows * 2 / 5);
+                assertThat(steps[0]).isZero();
+            });
         }
         finally
         {

@@ -232,6 +232,16 @@ final class SegmentMatches implements Closeable
     }
 
     /**
+     * @return how many rows of a segment match, or -1 if the {@link FilterCache} doesn't have them
+     */
+    static int countKept(SegmentReader segment, SegmentCondition condition)
+    {
+        HashCode id = condition.id();
+        KeptRows kept = id == null ? null : (KeptRows) FilterCache.instance.peek(segment.id(), id);
+        return kept == null ? -1 : kept.rows.size();
+    }
+
+    /**
      * @return {@code null} if they are too many to be held, or to be gone through beside what the search itself needs
      */
     @Nullable
