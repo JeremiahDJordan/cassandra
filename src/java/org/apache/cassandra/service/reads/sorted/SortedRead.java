@@ -105,6 +105,7 @@ public final class SortedRead
     /** A replica is asked for this many times its part of the page, as the hits aren't spread evenly. */
     private static final int SHARE_FACTOR = 5;
     private static final int MIN_SHARE = 30;
+    private static final long UNKNOWN_TOTAL = -1;
 
     /** Another replica would have as much to do. */
     private static final Set<RequestFailureReason> PASSED_LIMITS = EnumSet.of(RequestFailureReason.READ_TOO_MANY_TOMBSTONES,
@@ -150,6 +151,8 @@ public final class SortedRead
         /** {@code null} until a row was listed, as most of the ranges of a large ring have none in the page. */
         @Nullable
         private Progress progress;
+        /** Of a named partition, by the replica that has given its hits. */
+        private long total = UNKNOWN_TOTAL;
         /** The bytes of its rows, which the page gets back if the range is read again. */
         private long rowBytes;
 
@@ -199,6 +202,9 @@ public final class SortedRead
         private boolean isAsked;
         /** How many hits the last request wanted. */
         private int asked;
+        /** Of its token ranges together, which are that many. */
+        private long total = UNKNOWN_TOTAL;
+        private int rangesInTotal;
         /** For the rows of the open request, which the page can't use for others. */
         private long rowBytes;
         /** Those that it was asked for as one more replica than are needed. They aren't among its ranges. */
@@ -362,6 +368,7 @@ public final class SortedRead
     /** When spare replicas are asked beside the slow ones, {@link Long#MAX_VALUE} for never. */
     private long retryTime;
     private boolean hasRetried;
+    private boolean wantsTotal;
     private final int digestVersion;
     private final int maxDifferences = CassandraRelevantProperties.SORTED_READS_MAX_READS_OF_DIFFERENCES.getInt();
     private final InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
@@ -413,6 +420,39 @@ public final class SortedRead
         for (SortedReadPlan.Range range : plan.ranges)
             ranges.add(new TokenRange(ranges.size(), range));
         startLists(ranges);
+    }
+
+    /**
+     * Asks for the number of all rows that match, too. Only for the first page, and for levels that read one replica.
+     */
+    SortedRead withTotal()
+    {
+        wantsTotal = true;
+        return this;
+    }
+
+    /**
+     * @return the number of all rows that match, after they were read
+     */
+    long total()
+    {
+        long total = 0;
+        if (areNamed)
+        {
+            for (TokenRange range : ranges)
+                total += checked(range.total, true);
+            return total;
+        }
+        for (NodeList list : lists)
+            total += checked(list.total, list.rangesInTotal == list.ranges.size());
+        return total;
+    }
+
+    private long checked(long total, boolean isOfAll)
+    {
+        if (total == UNKNOWN_TOTAL || !isOfAll)
+            throw new ReadFailureException(consistency, 0, 1, false, Collections.emptyMap());
+        return total;
     }
 
     /**
@@ -801,7 +841,8 @@ public final class SortedRead
 
     private SortedReadCommand withOrder(NodeList list, SortedReadCommand command)
     {
-        return order.slots() == 0 ? command : command.withOrder(order, mayRefuse(list));
+        SortedReadCommand ordered = order.slots() == 0 ? command : command.withOrder(order, mayRefuse(list));
+        return wantsTotal && list.passed == null ? ordered.withTotal() : ordered;
     }
 
     /**
@@ -912,10 +953,14 @@ public final class SortedRead
             if (!lists.contains(list))
                 return;
             // a list that isn't the last part has at least one hit
-            if (response == null || response.hits.isEmpty() && !response.isLast)
+            if (response == null || response.hits.isEmpty() && !response.isLast || !hasItsTotals(answer.command, response))
                 replace(answer, new ArrayList<>(list.ranges));
             else
+            {
+                if (response.totals != null)
+                    addTotals(list, answer.command, response.totals);
                 add(list, response);
+            }
             return;
         }
 
@@ -923,9 +968,44 @@ public final class SortedRead
         if (!rows.node.equals(self))
             rowBytesLeft += rows.command.maxRowBytes();
         if (response == null || response.rows.isEmpty())
-            replace(answer, rangesOf(rows.candidates));
+            replace(answer, rangesToReplace(rows));
         else
             add(rows, response);
+    }
+
+    private boolean hasItsTotals(SortedReadCommand command, SortedReadResponse response)
+    {
+        return !command.wantsTotal() || response.totals != null && response.totals.length == (areNamed ? command.ranges().size() : 1);
+    }
+
+    private void addTotals(NodeList list, SortedReadCommand command, long[] totals)
+    {
+        if (!areNamed)
+        {
+            list.total = totals[0];
+            list.rangesInTotal = list.ranges.size();
+            return;
+        }
+        for (int i = 0; i < totals.length; i++)
+        {
+            TokenRange range = list.rangeOf(command.partition(i));
+            if (range != null)
+                range.total = totals[i];
+        }
+    }
+
+    /**
+     * @return also those without a row that was asked for if the total of the node is for all of them
+     */
+    private List<TokenRange> rangesToReplace(RowsRequest rows)
+    {
+        List<TokenRange> ranges = rangesOf(rows.candidates);
+        if (!wantsTotal || areNamed)
+            return ranges;
+        Set<TokenRange> all = new LinkedHashSet<>();
+        for (TokenRange range : ranges)
+            all.addAll(range.lists.get(0).ranges);
+        return new ArrayList<>(all);
     }
 
     private void releaseRowBytes(NodeList list)
@@ -1406,6 +1486,7 @@ public final class SortedRead
      */
     private void clear(TokenRange range)
     {
+        range.total = UNKNOWN_TOTAL;
         rowBytesLeft += range.rowBytes;
         range.rowBytes = 0;
         for (Candidate candidate : range.progress().candidates.values())

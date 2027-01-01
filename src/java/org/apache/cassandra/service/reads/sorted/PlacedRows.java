@@ -31,4 +31,14 @@ public interface PlacedRows extends UnfilteredPartitionIterator
      * @return how many rows were read beside those that were given
      */
     long rowsLeftOut();
+
+    /**
+     * Called after the last row that the answer gives, for {@link org.apache.cassandra.db.SortedReadCommand#wantsTotal}.
+     *
+     * @return how many rows match, with those that aren't given: one number for token ranges, or one for each named partition
+     */
+    default long[] totals()
+    {
+        throw new UnsupportedOperationException();
+    }
 }

@@ -24,6 +24,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -116,6 +117,7 @@ public class SortedReadPager implements QueryPager
     protected SortedPlace last;
     protected int remaining;
     protected boolean isExhausted;
+    private OptionalLong total = OptionalLong.empty();
 
     /**
      * @param query of token ranges or of named partitions
@@ -146,6 +148,22 @@ public class SortedReadPager implements QueryPager
      */
     protected void prepare(Page page)
     {
+    }
+
+    /**
+     * @return whether the client gets the number of all rows that match
+     */
+    protected boolean wantsTotal()
+    {
+        return false;
+    }
+
+    /**
+     * @return the number of all rows that match, if the client wants it and the first page was read by this pager
+     */
+    public OptionalLong total()
+    {
+        return total;
     }
 
     /**
@@ -218,7 +236,11 @@ public class SortedReadPager implements QueryPager
         Page page = new Page(consistency, self, requestTime, readTracker, bytes == DataLimits.NO_LIMIT ? Long.MAX_VALUE : bytes);
         prepare(page);
         if (isExhausted())
+        {
+            if (page.wantsTotal)
+                total = OptionalLong.of(0);
             return PartitionIterators.concat(Collections.emptyList());
+        }
         if (rows > MAX_ROWS_IN_MEMORY && bytes == DataLimits.NO_LIMIT)
             return new LargePage(page, rows);
 
@@ -278,6 +300,8 @@ public class SortedReadPager implements QueryPager
         /** All reads of a page ask the same nodes, as a row that has changed on some could come twice or not at all otherwise. */
         @Nullable
         private SortedReadPlan plan;
+        /** The first read of the first page asks for it. */
+        private boolean wantsTotal;
 
         private Page(ConsistencyLevel consistency, @Nullable Replica self, Dispatcher.RequestTime requestTime, QueryInfoTracker.ReadTracker readTracker, long bytes)
         {
@@ -288,6 +312,7 @@ public class SortedReadPager implements QueryPager
             this.deadline = requestTime.computeDeadline(timeoutNanos());
             this.bytesOfPage = bytes;
             this.bytesLeft = bytes;
+            this.wantsTotal = last == null && SortedReadPager.this.wantsTotal();
         }
 
         /**
@@ -319,6 +344,8 @@ public class SortedReadPager implements QueryPager
             int[] found = { 0 };
             int[] added = { 0 };
             SortedRead read = new SortedRead(command, order, plan, after, given, limit, consistency, requestTime, deadline, readTracker);
+            if (wantsTotal)
+                read.withTotal();
             read.read((place, row) -> {
                 found[0]++;
                 if (bytesLeft <= 0)
@@ -329,6 +356,9 @@ public class SortedReadPager implements QueryPager
                 bytesLeft -= sizeOf(row);
             });
             plan = read.plan();
+            if (wantsTotal)
+                total = OptionalLong.of(read.total());
+            wantsTotal = false;
             return found[0] < limit && added[0] == found[0];
         }
     }
