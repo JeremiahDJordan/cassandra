@@ -1498,12 +1498,19 @@ public class RowIndexTest extends JsonIndexTester
     @Test
     public void testCountsOfPatternsWithLongStrings() throws Throwable
     {
+        checkPatternsWithLongStrings("{}");
+        checkPatternsWithLongStrings("{'pattern_paths': 's, l'}");
+    }
+
+    private void checkPatternsWithLongStrings(String options) throws Throwable
+    {
         long seed = System.nanoTime();
         Random random = new Random(seed);
         createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, s text, l list<text>)");
         disableCompaction();
-        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = " + options);
         RowSearch.rowsOfWindow = random.nextBoolean() ? 100 : 1 << 20;
+        logger.info("The seed is {}", seed);
         int longStrings = 0;
         for (int id = 0; id < 1500; id++)
         {

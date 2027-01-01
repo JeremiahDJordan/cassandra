@@ -75,6 +75,8 @@ public class RandomRowIndexTest extends JsonIndexTester
     private static final String[] WORDS = { "red", "fox", "dog", "blue", "\u00e4\"\\" };
 
     /** The type of each column, and its values. There are few of them, so that many rows have the same. */
+    /** Longer than a key, which tells nothing of its end. */
+    private static final String LONG_TEXT = "red" + "x".repeat(130) + "blue";
     private static final Map<String, Object[]> COLUMNS = new TreeMap<>(Map.ofEntries(Map.entry("dept text", new Object[]{ "a", "b", "B", "\u00e4", "it's \"b\"\\" }),
                                                                               Map.entry("title text", new Object[]{ "red fox", "red dog", "blue", "blue red fox dog" }),
                                                                               Map.entry("body text", new Object[]{ "red", "blue", "dog blue", "none" }),
@@ -83,6 +85,8 @@ public class RandomRowIndexTest extends JsonIndexTester
                                                                               Map.entry("sold timestamp", new Object[]{ -1L, 0L, 1000L, 1766966400000L }),
                                                                               Map.entry("ok boolean", new Object[]{ true, false }),
                                                                               Map.entry("tags set<text>", new Object[]{ Set.of("x"), Set.of("x", "y"), Set.of("z") }),
+                                                                              Map.entry("notes list<text>", new Object[]{ List.of("red"), List.of("blue", "xred"), List.of("b", LONG_TEXT), List.of(LONG_TEXT) }),
+                                                                              Map.entry("names map<text, text>", new Object[]{ Map.of("w", "red"), Map.of("w", "b", "h", "blue"), Map.of("w", LONG_TEXT, "h", "x") }),
                                                                               Map.entry("attr map<text, int>", new Object[]{ Map.of("w", 1), Map.of("w", 2, "h", 1), Map.of("h", 3, "5", 2), Map.of("5", 1, "0", 3) }),
                                                                               // keys that look like places in a list
                                                                               Map.entry("counts map<int, int>", new Object[]{ Map.of(0, 3), Map.of(0, 1, 5, 2), Map.of(5, 3, 7, 1) }),
@@ -231,7 +235,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         createTable("CREATE TABLE %s (id text, " + (hasClusterings ? "c int, " : "") + String.join(", ", COLUMNS.keySet()) +
                     ", PRIMARY KEY (id" + (hasClusterings ? ", c))" : "))") + (purges ? " WITH gc_grace_seconds = 0" : ""));
         disableCompaction();
-        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title, body'}");
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title, body'" + (random.nextBoolean() ? ", 'pattern_paths': 'dept, notes'" : "") + "}");
     }
 
     private void maintain() throws Throwable
@@ -385,7 +389,7 @@ public class RandomRowIndexTest extends JsonIndexTester
             case 4:
                 return "UPDATE %s" + at + " SET " + name + " = " + literal(anyOf(COLUMNS.get(column))) + " WHERE " + key;
             case 5:
-                return "UPDATE %s" + at + " SET " + anyOf("attr['w'] = " + random.nextInt(4), "attr['h'] = " + random.nextInt(4), "attr['w'] = blobAsInt(0x)", "price = blobAsInt(0x)", "deep['a'] = {'" + anyOf("w", "h") + "': 2}") + " WHERE " + key;
+                return "UPDATE %s" + at + " SET " + anyOf("attr['w'] = " + random.nextInt(4), "attr['h'] = " + random.nextInt(4), "attr['w'] = blobAsInt(0x)", "price = blobAsInt(0x)", "names['w'] = 'blue'", "notes = notes + ['red']", "deep['a'] = {'" + anyOf("w", "h") + "': 2}") + " WHERE " + key;
             case 6:
                 return "UPDATE %s" + at + " SET tags = tags " + anyOf("+", "-") + " {'" + anyOf("x", "y", "z") + "'} WHERE " + key;
             case 7:
@@ -545,6 +549,8 @@ public class RandomRowIndexTest extends JsonIndexTester
             putIfPresent(values, "sold", row.has("sold") ? row.getTimestamp("sold").getTime() : null);
             putIfPresent(values, "ok", row.has("ok") ? row.getBoolean("ok") : null);
             putIfPresent(values, "tags", row.has("tags") ? new TreeSet<>(row.getSet("tags", UTF8Type.instance)) : null);
+            putIfPresent(values, "notes", row.has("notes") ? row.getList("notes", UTF8Type.instance) : null);
+            putIfPresent(values, "names", row.has("names") ? new TreeMap<>(row.getMap("names", UTF8Type.instance, UTF8Type.instance)) : null);
             putIfPresent(values, "attr", row.has("attr") ? withValues(row.getMap("attr", UTF8Type.instance, Int32Type.instance)) : null);
             putIfPresent(values, "counts", row.has("counts") ? withTexts(row.getMap("counts", Int32Type.instance, Int32Type.instance)) : null);
             putIfPresent(values, "fixed", row.has("fixed") ? new TreeMap<>(row.getFrozenMap("fixed", UTF8Type.instance, Int32Type.instance)) : null);
@@ -611,10 +617,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         }
         if (kind == 1)
         {
-            String part = anyOf("red", "blue", "b", "\"");
-            Predicate<Row> isLike = row -> row.has("dept") && ((String) row.get("dept")).contains(part);
-            String operand = random.nextBoolean() ? "\"$like\": " + json('%' + part + '%') : "\"$regexp\": " + json(".*" + part.replace("\"", "\\\"") + ".*");
-            return new Condition("{\"dept\": {" + operand + "}}", isLike, isLike.negate());
+            return ofPattern();
         }
         if (kind == 2)
         {
@@ -641,6 +644,47 @@ public class RandomRowIndexTest extends JsonIndexTester
         String operand = kind == 5 ? json(values.get(0)) : '[' + values.stream().map(RandomRowIndexTest::json).collect(Collectors.joining(", ")) + ']';
         String filter = "{\"" + path + "\": {\"" + (kind == 5 ? isNegated ? "$ne" : "$eq" : isNegated ? "$nin" : "$in") + "\": " + operand + "}}";
         return isNegated ? new Condition(filter, isEqual.negate(), isEqual) : new Condition(filter, isEqual, isEqual.negate());
+    }
+
+    /**
+     * A pattern for a string, for any element of a list or a set, or for a value of a map.
+     */
+    private Condition ofPattern()
+    {
+        String path = anyOf("dept", "title", "tags", "notes", "names.w", "names.h");
+        String part = anyOf("red", "blue", "b", "x", "\"");
+        String quoted = part.replace("\"", "\\\"");
+        String operand;
+        Predicate<String> isLike;
+        switch (random.nextInt(6))
+        {
+            case 0:
+                operand = "\"$like\": " + json(part + '%');
+                isLike = text -> text.startsWith(part);
+                break;
+            case 1:
+                operand = "\"$like\": " + json('%' + part);
+                isLike = text -> text.endsWith(part);
+                break;
+            case 2:
+                operand = "\"$like\": " + json('_' + part + '%');
+                isLike = text -> text.startsWith(part, 1);
+                break;
+            case 3:
+                operand = "\"$regexp\": " + json(".*" + quoted + ".*");
+                isLike = text -> text.contains(part);
+                break;
+            case 4:
+                operand = "\"$fuzzy\": {\"value\": \"rde\", \"maxEdits\": 1, \"prefixLength\": 0}";
+                isLike = List.of("red", "de", "rd", "re")::contains;
+                break;
+            default:
+                operand = "\"$like\": " + json('%' + part + '%');
+                isLike = text -> text.contains(part);
+        }
+        Predicate<Row> matches = row -> row.has(path) && (row.get(path) instanceof Collection ? ((Collection<?>) row.get(path)).stream().anyMatch(text -> isLike.test((String) text))
+                                                                                             : isLike.test((String) row.get(path)));
+        return new Condition("{\"" + path + "\": {" + operand + "}}", matches, matches.negate());
     }
 
     /**
