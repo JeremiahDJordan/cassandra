@@ -16,6 +16,7 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -27,8 +28,10 @@ import java.util.concurrent.TimeUnit;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 
+import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.ResultSet;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
@@ -55,12 +58,16 @@ import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.service.reads.sorted.SortedRead;
 import org.apache.cassandra.service.reads.sorted.SortedReadPlan;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NonThrowingCloseable;
@@ -223,6 +230,31 @@ public abstract class SortedReadTester extends TestBaseImpl
                 }
             }
             return rows;
+        });
+    }
+
+    /**
+     * Reads a page as a client does, which can go on at another node and level with each page.
+     *
+     * @param state of the page before, {@code null} for the first one
+     * @return the values of each row in an {@code Integer[][]}, and the next paging state as bytes, {@code null} after the last page
+     */
+    static Object[] fetchPage(Cluster cluster, int coordinator, String query, ConsistencyLevel consistency, int pageSize, byte[] state)
+    {
+        String level = consistency.name();
+        return cluster.get(coordinator).callOnInstance(() -> {
+            PagingState start = state == null ? null : PagingState.deserialize(ByteBuffer.wrap(state), ProtocolVersion.CURRENT);
+            QueryOptions options = QueryOptions.create(ConsistencyLevel.valueOf(level), Collections.emptyList(), false, PageSize.inRows(pageSize),
+                                                       start, null, ProtocolVersion.CURRENT, KEYSPACE);
+            ResultSet result = ((ResultMessage.Rows) QueryProcessor.getStatement(query, ClientState.forInternalCalls())
+                                                                   .execute(QueryState.forInternalCalls(), options, Dispatcher.RequestTime.forImmediateExecution())).result;
+            Integer[][] rows = new Integer[result.size()][];
+            // the column of the order comes after the selected ones
+            int columns = result.metadata.getColumnCount();
+            for (int i = 0; i < rows.length; i++)
+                rows[i] = result.rows.get(i).stream().limit(columns).map(value -> value == null ? null : Int32Type.instance.compose(value)).toArray(Integer[]::new);
+            PagingState next = result.metadata.getPagingState();
+            return new Object[]{ rows, next == null ? null : ByteBufferUtil.getArray(next.serialize(ProtocolVersion.CURRENT)) };
         });
     }
 
