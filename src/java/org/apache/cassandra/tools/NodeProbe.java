@@ -1150,6 +1150,11 @@ public class NodeProbe implements AutoCloseable
         cacheMBean.setCounterCacheCapacityInMB(counterCacheCapacity);
     }
 
+    public void setJsonIndexFilterCacheCapacity(int capacity)
+    {
+        getCacheServiceMBean().setJsonIndexFilterCacheCapacityInMB(capacity);
+    }
+
     public void setCacheKeysToSave(int keyCacheKeysToSave, int rowCacheKeysToSave, int counterCacheKeysToSave)
     {
         CacheServiceMBean cacheMBean = getCacheServiceMBean();

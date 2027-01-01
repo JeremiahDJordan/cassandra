@@ -55,11 +55,11 @@ public final class KeyLookups
      */
     public static void askForConditions(List<SegmentReader> segments, Collection<SegmentCondition> conditions, SearchLimit work)
     {
-        if (segments.isEmpty())
+        if (segments.isEmpty() || !segments.get(0).isAsking())
             return;
         List<byte[]> keys = new ArrayList<>();
         for (SegmentCondition condition : conditions)
-            condition.addLookups(keys);
+            condition.addLookups(keys, segments);
         askFor(segments, keys, work);
     }
 

@@ -266,9 +266,26 @@ public final class RowSet
         return new RowSet(0, rows, null, rows.length);
     }
 
+    /**
+     * @param bits which the set can keep
+     */
+    static RowSet of(FixedBitSet bits, int rowCount)
+    {
+        RowSet set = new RowSet(rowCount, null, bits, bits.cardinality());
+        return (long) set.size * Integer.SIZE < rowCount ? of(set.toArray()) : set;
+    }
+
     public int size()
     {
         return size;
+    }
+
+    /**
+     * @return the same rows without the room for others
+     */
+    RowSet compact()
+    {
+        return bits != null || list.length == size ? this : new RowSet(rowCount, Arrays.copyOf(list, size), null, size);
     }
 
     /**

@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
@@ -40,11 +41,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiPredicate;
 import java.util.function.IntPredicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 import javax.annotation.Nullable;
 
+import com.google.common.hash.HashCode;
 import com.google.common.primitives.Ints;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.junit.After;
@@ -3142,6 +3145,42 @@ public class SegmentTest
             }
             assertNull(segment.rowsWithoutPath().get(keyOf("part", "0"), path));
         }
+    }
+
+    /**
+     * The rows of a condition are kept by its id, so a field that it lacks would give the rows of another condition.
+     */
+    @Test
+    public void testIdOfConditionHasEachField() throws Exception
+    {
+        Supplier<SegmentCondition> condition = () -> SegmentCondition.anyOf("a", number(1), number(2));
+        HashCode id = condition.get().id();
+        assertTrue(id != null);
+        assertEquals(id, condition.get().id());
+        // patterns are kept by an id of their own, and each member by its one, and listed rows aren't kept
+        Set<String> others = new HashSet<>(List.of("pattern", "grams", "isLeftToDocuments", "walked", "members", "rows", "listsBySegment", "rowsByShard"));
+        // these don't change which rows of a segment are found
+        others.addAll(List.of("work", "needsWholeValue", "isExact", "hasKnownDoubts", "wasSkipped", "id"));
+        // the test of TextQuery looks at its definition
+        others.add("text");
+        for (Field field : SegmentCondition.class.getDeclaredFields())
+        {
+            if (Modifier.isStatic(field.getModifiers()) || others.remove(field.getName()))
+                continue;
+            SegmentCondition changed = condition.get();
+            field.setAccessible(true);
+            if (field.getType() == byte[].class)
+                field.set(changed, new byte[]{ 1 });
+            else if (field.getType() == SegmentCondition.Kind.class)
+                field.set(changed, SegmentCondition.Kind.RANGE);
+            else if (field.getName().equals("keys"))
+                changed.keys.add(new byte[]{ 1 });
+            else
+                throw new AssertionError("Say here what " + field + " means for the rows that match");
+            assertFalse("The id of a condition lacks " + field, id.equals(changed.id()));
+        }
+        assertEquals(Set.of(), others);
+        assertFalse(id.equals(SegmentCondition.anyOf("b", number(1), number(2)).id()));
     }
 
     private static byte[] keyOf(String path, String value) throws Exception

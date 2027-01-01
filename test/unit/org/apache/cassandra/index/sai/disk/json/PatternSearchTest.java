@@ -50,6 +50,7 @@ import org.apache.cassandra.index.json.model.DocumentParser;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
+import org.apache.cassandra.index.json.text.FilterCache;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.inject.ActionBuilder;
@@ -560,6 +561,29 @@ public class PatternSearchTest
             assertThat(rows(segment, List.of(limited("470__-1395", 30_000)), 10)).containsExactly(1395);
             // the strings of four rows are looked up
             assertThat(rows(segment, List.of(SegmentCondition.anyOf("few", number(4410)), limited("%-4410", 30_000)), 10)).containsExactly(4410);
+        }
+    }
+
+    /**
+     * The walks of several threads give what they find to the search through the cache of filters.
+     */
+    @Test
+    public void testStringsAreWalkedOnceWithoutCache() throws Exception
+    {
+        MemorySegment memory = new MemorySegment(new OpOrder());
+        for (int row = 0; row < 20_000; row++)
+            memory.add(ByteBufferUtil.bytes("{\"s\":\"" + row * 7919 % 100_000 + "-" + row + "\"}"));
+        long capacity = FilterCache.instance.capacity();
+        FilterCache.instance.setCapacity(0);
+        try (SegmentReader segment = segment(memory); SegmentReader other = segment(memory))
+        {
+            AtomicLong steps = new AtomicLong();
+            PatternMatches.findInAll(List.of(segment, other), List.of(SegmentCondition.matching("s", StringPattern.like("%-4410%", null), false, steps::addAndGet)), steps::addAndGet);
+            assertThat(steps.get()).isZero();
+        }
+        finally
+        {
+            FilterCache.instance.setCapacity(capacity);
         }
     }
 

@@ -64,7 +64,7 @@ public final class StringPattern
     private static final int CHARACTERS_FOR_ONE_EDIT = 3;
     private static final int CHARACTERS_FOR_TWO_EDITS = 6;
 
-    /** Tells which strings match. */
+    /** Has all that tells which strings match, as the rows of a pattern are kept by it, see {@link org.apache.cassandra.index.json.text.FilterCache}. */
     private final String definition;
     /** Deterministic, on bytes and without dead states. */
     private final Automaton automaton;
@@ -688,6 +688,14 @@ public final class StringPattern
             }
         }
         return null;
+    }
+
+    /**
+     * @return what only patterns have that match the same strings
+     */
+    public String definition()
+    {
+        return definition;
     }
 
     /**

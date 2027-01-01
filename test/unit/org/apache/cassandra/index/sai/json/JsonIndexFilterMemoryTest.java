@@ -44,6 +44,7 @@ import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.FilterTooLargeException;
 import org.apache.cassandra.index.json.search.PageLimit;
+import org.apache.cassandra.index.json.text.FilterCache;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.disk.json.RowTests;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
@@ -66,6 +67,13 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
     private static final int WORDS = 400;
 
     protected String index;
+
+    /** A filter whose rows are kept holds nothing. */
+    @BeforeClass
+    public static void keepNoRows()
+    {
+        FilterCache.instance.setCapacity(0);
+    }
 
     /** The coordinator needs a ring. */
     @BeforeClass
@@ -498,6 +506,41 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
             }
             assertThat(held.sum()).isZero();
         });
+    }
+
+    /**
+     * The cache counts the rows that it keeps, and not also the search that has found them.
+     */
+    @Test
+    public void testFilterWhoseRowsAreKept() throws Exception
+    {
+        int rows = 4000;
+        createRowsOfOneSSTable(rows);
+        HeldBytes held = new HeldBytes();
+        FilterCache.instance.setCapacity(64 << 20);
+        try
+        {
+            onSegment("{\"title\": {\"$match\": {\"query\": \"shoe7 shoe8\", \"matchCriteria\": \"any\"}}}", held, (segment, conditions) -> {
+                for (int use = 0; use < 3; use++)
+                {
+                    conditions.forEach(SegmentCondition::use);
+                    try (SegmentFilter filter = new SegmentFilter(segment.reader, segment, conditions, new int[]{ 0, rows }, held))
+                    {
+                        int matching = 0;
+                        for (int row = 0; row < rows; row++)
+                            matching += filter.matches(row) ? 1 : 0;
+                        assertThat(matching).isEqualTo(rows / 25);
+                        if (FilterCache.instance.size() > 0)
+                            assertThat(held.sum()).as("use " + use).isZero();
+                    }
+                }
+            });
+            assertThat(FilterCache.instance.size()).isOne();
+        }
+        finally
+        {
+            FilterCache.instance.setCapacity(0);
+        }
     }
 
     /**

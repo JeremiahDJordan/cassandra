@@ -404,7 +404,7 @@ public final class SortedSearch
         if (segments.get(0).isAsking())
         {
             for (SegmentCondition condition : conditions)
-                condition.addLookups(keys);
+                condition.addLookups(keys, segments);
         }
         keys.add(SegmentMatches.withKind(prefix, SegmentKeys.PATH));
         SortedKeys range = SortedKeys.of(prefix, conditions);

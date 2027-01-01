@@ -27,19 +27,21 @@ import java.util.List;
 import org.apache.cassandra.tools.NodeProbe;
 import org.apache.cassandra.tools.NodeTool.NodeToolCmd;
 
-@Command(name = "setcachecapacity", description = "Set global key, row, and counter cache capacities (in MB units)")
+@Command(name = "setcachecapacity", description = "Set global key, row, counter, and JSON index filter cache capacities (in MB units)")
 public class SetCacheCapacity extends NodeToolCmd
 {
-    @Arguments(title = "<key-cache-capacity> <row-cache-capacity> <counter-cache-capacity>",
-               usage = "<key-cache-capacity> <row-cache-capacity> <counter-cache-capacity>",
-               description = "Key cache, row cache, and counter cache (in MB)",
+    @Arguments(title = "<key-cache-capacity> <row-cache-capacity> <counter-cache-capacity> [<json-index-filter-cache-capacity>]",
+               usage = "<key-cache-capacity> <row-cache-capacity> <counter-cache-capacity> [<json-index-filter-cache-capacity>]",
+               description = "Key cache, row cache, counter cache, and the cache of filters on JSON indexes, which stays as it is if it isn't given (in MB)",
                required = true)
     private List<Integer> args = new ArrayList<>();
 
     @Override
     public void execute(NodeProbe probe)
     {
-        checkArgument(args.size() == 3, "setcachecapacity requires key-cache-capacity, row-cache-capacity, and counter-cache-capacity args.");
+        checkArgument(args.size() == 3 || args.size() == 4, "setcachecapacity requires key-cache-capacity, row-cache-capacity, and counter-cache-capacity args.");
         probe.setCacheCapacities(args.get(0), args.get(1), args.get(2));
+        if (args.size() == 4)
+            probe.setJsonIndexFilterCacheCapacity(args.get(3));
     }
 }

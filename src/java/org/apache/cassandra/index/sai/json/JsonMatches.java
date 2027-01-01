@@ -97,7 +97,7 @@ final class JsonMatches implements UnorderedSearch
     private List<SegmentCondition> conditions(FilterConditions filter, @Nullable PageLimit ofCount)
     {
         // a page of few rows is often all of them, and its rows are found in the order of the page
-        boolean isPageFirst = ofCount == null || count != null || KeyLookups.count(filter.conditions) <= KeyLookups.MAX_CHEAP_LOOKUPS;
+        boolean isPageFirst = ofCount == null || count != null || view.lookups(filter.conditions) <= KeyLookups.MAX_CHEAP_LOOKUPS;
         MarkedMatches marked = isPageFirst ? null : MarkedMatches.countFirst(group, query, expression, ranges, ofCount, view, filter, work);
         if (marked == null)
             return filter.conditions;

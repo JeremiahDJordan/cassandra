@@ -25,6 +25,7 @@ import java.util.List;
 import javax.annotation.Nullable;
 
 import com.google.common.collect.Iterables;
+import com.google.common.hash.HashCode;
 
 import org.agrona.collections.IntArrayList;
 
@@ -32,11 +33,13 @@ import org.apache.cassandra.index.json.search.FilterTooLargeException;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.v1.postings.MergePostingList;
+import org.apache.cassandra.index.json.text.FilterCache;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.json.text.TextMatches;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PageAware;
+import org.apache.lucene.util.FixedBitSet;
 
 /**
  * The rows of one segment on disk that match a condition: their number, a list of them, and a test of given rows. What a
@@ -73,7 +76,8 @@ final class SegmentMatches implements Closeable
     private static final int ENTRIES_FOR_A_JUMP = 64;
 
     private final SegmentReader segment;
-    private final SegmentCondition condition;
+    /** {@link SegmentCondition#kept} if its rows are. */
+    private SegmentCondition condition;
     /** The one of the search, which can be another one. */
     private final SegmentCondition wanted;
     /** Where the rows are looked for, {@code null} for the whole segment. The other rows that match are found all the same. */
@@ -96,6 +100,9 @@ final class SegmentMatches implements Closeable
     private long lastBlock;
     private int firstRank;
     private int lastRank;
+
+    /** Whether the rows are kept for other searches as soon as they are collected. */
+    private boolean areRowsWanted;
 
     /** How many rows match at most, in a range about. */
     private long count;
@@ -175,13 +182,120 @@ final class SegmentMatches implements Closeable
         this.condition = isRange ? wanted.rangeOfStrings() : wanted;
         try
         {
-            find(cursor, rowsLeft);
+            findOrTake(cursor, rowsLeft);
         }
         catch (Throwable t)
         {
             close();
             throw t;
         }
+    }
+
+    private void findOrTake(SegmentCursor cursor, long rowsLeft) throws IOException
+    {
+        HashCode id = condition.id();
+        KeptRows kept = id == null ? null : (KeptRows) FilterCache.instance.get(segment.id(), id);
+        if (kept == null)
+        {
+            areRowsWanted = condition.areRowsWanted(segment.rowCount());
+            find(cursor, rowsLeft);
+            // a page often needs few of the rows of a range, which are kept if they are collected
+            if (!areRowsWanted || isRange())
+                return;
+            RowSet all;
+            try
+            {
+                all = collectAll();
+            }
+            catch (Throwable t)
+            {
+                FilterCache.instance.onFailure(id);
+                throw t;
+            }
+            if (all == null)
+            {
+                FilterCache.instance.onRefusal(id);
+                return;
+            }
+            kept = elements.isEmpty() && condition.kind == SegmentCondition.Kind.ANY_OF ? new KeptRows(all, firstKey, key) : new KeptRows(all, null, null);
+            FilterCache.instance.put(segment.id(), id, kept);
+            // the cache counts them
+            if (work != null)
+                work.release(segment, wanted);
+        }
+        collected = kept.rows;
+        count = collected.size();
+        firstKey = kept.firstKey;
+        key = kept.lastKey;
+        // The bounds of a range tell where a walk in order begins. Its ranks aren't known, and not needed as nothing drops these rows
+        if (!isRange())
+            condition = condition.kept();
+    }
+
+    /**
+     * @return {@code null} if they are too many to be held, or to be gone through beside what the search itself needs
+     */
+    @Nullable
+    private RowSet collectAll() throws IOException
+    {
+        if (collected != null)
+            return collected.compact();
+        int rowCount = segment.rowCount();
+        boolean isShortList = condition.kind == SegmentCondition.Kind.ANY_OF && entries * Integer.SIZE < rowCount;
+        long steps = (condition.kind == SegmentCondition.Kind.ANY_OF ? entries : text.mostEntries()) * SearchSteps.ENTRY;
+        if (work != null && (!isShortList && !work.tryHold(segment, wanted, rowCount / Byte.SIZE) || !work.spendOnKeptRows(steps)))
+        {
+            work.release(segment, wanted);
+            return null;
+        }
+        if (isShortList)
+        {
+            RowSet.Builder few = new RowSet.Builder(rowCount, bytes -> true, entries);
+            for (KeyRows list : Iterables.concat(lists, elements))
+            {
+                try (PostingList postings = list.postings())
+                {
+                    few.add(postings);
+                }
+            }
+            return few.build().compact();
+        }
+        FixedBitSet rows = new FixedBitSet(Math.max(1, rowCount));
+        if (condition.kind == SegmentCondition.Kind.ANY_OF)
+        {
+            for (KeyRows list : Iterables.concat(lists, elements))
+            {
+                try (PostingList postings = list.postings())
+                {
+                    MarkedRows.mark(postings, postings.nextPosting(), rows.getBits(), 0, rowCount);
+                }
+                checkLimit();
+            }
+        }
+        else if (!isEmpty())
+        {
+            try (PostingList postings = rows(true))
+            {
+                int row = postings.nextPosting();
+                int end;
+                for (int from = 0; from < rowCount; from = end)
+                {
+                    end = from + Math.min(rowCount - from, RowSearch.rowsOfWindow);
+                    long[] marks = new long[MatchingRows.words(from, end)];
+                    row = MarkedRows.mark(postings, row, marks, from, end);
+                    RowSet.addBits(marks, 0, rows.getBits(), from, end - from);
+                    checkLimit();
+                }
+            }
+            text.forget();
+        }
+        return RowSet.of(rows, rowCount);
+    }
+
+    private void checkLimit()
+    {
+        if (work != null)
+            work.spend(0);
     }
 
     private void find(SegmentCursor cursor, long rowsLeft) throws IOException
@@ -283,7 +397,12 @@ final class SegmentMatches implements Closeable
      */
     static boolean isLeftToRows(SegmentCondition condition, long rowsLeft)
     {
-        return rowsLeft <= MAX_ROWS_LEFT && (long) condition.lookups() * SearchSteps.LOOKUP_IN_ORDER > SearchSteps.ROW_READ * rowsLeft || rowsLeft <= MAX_ROWS_WITHOUT_WALK && condition.isLongWalk();
+        return isLeftToRows(condition, condition.lookups(), rowsLeft);
+    }
+
+    private static boolean isLeftToRows(SegmentCondition condition, int lookups, long rowsLeft)
+    {
+        return rowsLeft <= MAX_ROWS_LEFT && (long) lookups * SearchSteps.LOOKUP_IN_ORDER > SearchSteps.ROW_READ * rowsLeft || rowsLeft <= MAX_ROWS_WITHOUT_WALK && condition.isLongWalk();
     }
 
     /**
@@ -291,7 +410,7 @@ final class SegmentMatches implements Closeable
      */
     private static boolean isLeftToRows(SegmentReader segment, SegmentCondition condition, long rowsLeft) throws IOException
     {
-        return isLeftToRows(condition, rowsLeft) || rowsLeft <= MAX_ROWS_LEFT && condition.blocksOfPatterns(segment) > BLOCKS_FOR_ONE_ROW * rowsLeft;
+        return isLeftToRows(condition, condition.lookupsIn(segment.rowCount()), rowsLeft) || rowsLeft <= MAX_ROWS_LEFT && condition.blocksOfPatterns(segment) > BLOCKS_FOR_ONE_ROW * rowsLeft;
     }
 
     /**
@@ -329,7 +448,7 @@ final class SegmentMatches implements Closeable
                         condition.wasSkipped = true;
                     break;
                 }
-                work.spend(SearchSteps.lookedUp(condition.lookups()));
+                work.spend(SearchSteps.lookedUp(condition.lookupsIn(segment)));
                 SegmentMatches match = new SegmentMatches(segment, condition, cursor, rowsLeft, runs, work).ofOneMember();
                 matches.add(match);
                 rowsLeft = Math.min(rowsLeft, match.count());
@@ -379,7 +498,8 @@ final class SegmentMatches implements Closeable
 
     private boolean isValuesAt(SortedKeys keys)
     {
-        return condition.kind == SegmentCondition.Kind.ANY_OF && !lists.isEmpty() && elements.isEmpty() && keys.isAtPath(firstKey) && keys.isAtPath(key);
+        boolean areValues = condition.kind == SegmentCondition.Kind.ANY_OF && !lists.isEmpty() && elements.isEmpty() || condition.kind == SegmentCondition.Kind.KEPT && firstKey != null;
+        return areValues && keys.isAtPath(firstKey) && keys.isAtPath(key);
     }
 
     /**
@@ -387,7 +507,7 @@ final class SegmentMatches implements Closeable
      */
     boolean isOnlyAbout(SortedKeys keys)
     {
-        return keys.isAbout(condition) || lists.size() == 1 && isValuesAt(keys);
+        return keys.isAbout(condition) || firstKey == key && isValuesAt(keys);
     }
 
     /**
@@ -498,6 +618,7 @@ final class SegmentMatches implements Closeable
             case EXISTS:
             case RANGE:
             case ELEMENT_IN_RANGE:
+            case KEPT:
                 return count;
             case UNION:
             case INTERSECTION:
@@ -735,6 +856,7 @@ final class SegmentMatches implements Closeable
                     return new RowsInRange(collected);
                 return new RowsInRange(segment.column(condition.prefix));
             case ELEMENT_IN_RANGE:
+            case KEPT:
                 return new RowsInRange(collected);
             case ROWS:
                 return condition.rows.of(segment.documentRows());
@@ -903,7 +1025,7 @@ final class SegmentMatches implements Closeable
         double share = Math.min(1, (double) count / Math.max(1, segment.documents()));
         double dropped = other.count * (1 - share) * (runs == null ? 1 : (double) runs.rows / segment.rowCount());
         // from a slow disk that could take more reads than the tests of a few rows
-        return (condition.kind == SegmentCondition.Kind.ANY_OF || condition.kind == SegmentCondition.Kind.EXISTS || isRange())
+        return (condition.kind == SegmentCondition.Kind.ANY_OF || condition.kind == SegmentCondition.Kind.EXISTS || condition.kind == SegmentCondition.Kind.KEPT || isRange())
                && !segment.isAsking() && costOfRowsInRuns() <= ROWS_MARKED_FOR_ONE_DROPPED * dropped;
     }
 
@@ -1045,6 +1167,8 @@ final class SegmentMatches implements Closeable
                 return isEmpty() ? 0 : members.get(0).costOfMarks();
             case TEXT:
                 return text.costOfMarks(count);
+            case KEPT:
+                return Math.min(count, segment.rowCount() / Long.SIZE);
             default:
                 return costOfRows();
         }
@@ -1106,6 +1230,8 @@ final class SegmentMatches implements Closeable
         cursor.rowsOfValues(values, count, endOfLists, rows, steps);
         steps.finish();
         collected = rows.build();
+        if (areRowsWanted && collected != null)
+            FilterCache.instance.put(segment.id(), condition.id(), new KeptRows(collected.compact(), null, null));
     }
 
     /**
@@ -1200,6 +1326,7 @@ final class SegmentMatches implements Closeable
             case ROWS:
                 return condition.rows.filter(rows, size);
             case ELEMENT_IN_RANGE:
+            case KEPT:
                 return collected.filter(rows, size);
             case RANGE:
                 tested += size;
@@ -1416,6 +1543,7 @@ final class SegmentMatches implements Closeable
             case ROWS:
                 return condition.rows.firstFrom(row) == row;
             case ELEMENT_IN_RANGE:
+            case KEPT:
                 return collected.contains(row);
             case RANGE:
                 tested++;
@@ -1566,6 +1694,9 @@ final class SegmentMatches implements Closeable
 
     private void forgetRows()
     {
+        // these are of the cache, and not found again
+        if (condition.kind == SegmentCondition.Kind.KEPT)
+            return;
         for (int i = 0; i < rowsInMemory.size(); i++)
             rowsInMemory.get(i).forget();
     }
@@ -2191,6 +2322,32 @@ final class SegmentMatches implements Closeable
             rowsInMemory.remove(this);
             forget();
             setCloseOfText();
+        }
+    }
+
+    /**
+     * The rows of a condition for the {@link FilterCache}.
+     */
+    private static final class KeptRows implements FilterCache.Entry
+    {
+        private final RowSet rows;
+        /** Of a condition whose rows have one of some values at the path, those that are there. */
+        @Nullable
+        private final byte[] firstKey;
+        @Nullable
+        private final byte[] lastKey;
+
+        private KeptRows(RowSet rows, @Nullable byte[] firstKey, @Nullable byte[] lastKey)
+        {
+            this.rows = rows;
+            this.firstKey = firstKey;
+            this.lastKey = lastKey;
+        }
+
+        @Override
+        public long bytes()
+        {
+            return rows.bytes() + (firstKey == null ? 0 : firstKey.length + lastKey.length);
         }
     }
 

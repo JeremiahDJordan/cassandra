@@ -123,6 +123,24 @@ public class Info extends NodeToolCmd
                 probe.getCacheMetric("CounterCache", "HitRate"),
                 cacheService.getCounterCacheSavePeriodInSeconds());
 
+        // the cache is there from the first use of a JSON index on
+        try
+        {
+            out.printf("%-23s: entries %d, size %s, capacity %s, %d hits, %d requests, %.3f recent hit rate%n",
+                    "JSON Index Filter Cache",
+                    probe.getCacheMetric("JsonIndexFilterCache", "Entries"),
+                    FileUtils.stringifyFileSize((long) probe.getCacheMetric("JsonIndexFilterCache", "Size")),
+                    FileUtils.stringifyFileSize((long) probe.getCacheMetric("JsonIndexFilterCache", "Capacity")),
+                    probe.getCacheMetric("JsonIndexFilterCache", "Hits"),
+                    probe.getCacheMetric("JsonIndexFilterCache", "Requests"),
+                    probe.getCacheMetric("JsonIndexFilterCache", "HitRate"));
+        }
+        catch (RuntimeException e)
+        {
+            if (!(e.getCause() instanceof InstanceNotFoundException))
+                throw e;
+        }
+
         // Chunk Cache: Hits, Requests, RecentHitRate, SavePeriodInSeconds
         try
         {

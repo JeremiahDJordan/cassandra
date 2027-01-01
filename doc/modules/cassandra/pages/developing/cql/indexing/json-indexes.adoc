@@ -1231,6 +1231,15 @@ JSON indexes require `Murmur3Partitioner` and count toward the `sai_indexes_per_
 | Applies to `LIKE`, `REGEX`, and fuzzy searches.
 |===
 
+=== Cache of filters
+
+A node keeps the rows that match a list of values, a range or several words of a filter for the next searches with the same condition, from its second use on.
+The rows of patterns on strings are kept from the first use on, and those of a single value never, as the index has them as a list.
+`json_index_filter_cache_size` in `cassandra.yaml` is the heap that this can take for all tables of the node, by default 5% of it and at most 1 GiB.
+With `0` nothing is kept.
+A search whose filter would take too much memory or too many steps is refused, but it can succeed once other searches have left the rows of its conditions in the cache.
+`nodetool setcachecapacity` changes the size at runtime, and `nodetool info` and the metrics of the cache `JsonIndexFilterCache` show how it is used.
+
 === System properties
 
 [cols="3,2,4",options="header"]
