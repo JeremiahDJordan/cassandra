@@ -110,6 +110,15 @@ public final class FilterCache implements CacheSize
         return entry;
     }
 
+    /**
+     * As {@link #get} for a search that doesn't take the rows, so it isn't a use of the entry.
+     */
+    @Nullable
+    public Entry peek(long segment, HashCode condition)
+    {
+        return entries.policy().getIfPresentQuietly(new Key(segment, condition));
+    }
+
     public boolean has(long segment, HashCode condition)
     {
         return entries.asMap().containsKey(new Key(segment, condition));

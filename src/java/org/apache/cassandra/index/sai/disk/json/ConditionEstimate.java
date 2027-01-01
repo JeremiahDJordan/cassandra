@@ -77,6 +77,9 @@ public final class ConditionEstimate
      */
     public static double rows(SegmentReader segment, TableRows tableRows, SegmentCondition condition, SearchLimit work) throws IOException
     {
+        int kept = SegmentMatches.countKept(segment, condition);
+        if (kept >= 0)
+            return kept;
         switch (condition.kind)
         {
             case ANY_OF:
