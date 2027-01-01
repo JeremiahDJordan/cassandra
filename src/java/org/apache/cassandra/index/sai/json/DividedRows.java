@@ -2636,6 +2636,10 @@ final class DividedRows
                     addMatching(source, asked.get(c), rows[source], matching[c][source]);
             }
         }
+        // the matches in a memtable are kept by the condition
+        List<List<SegmentCondition>> ofColumns = new ArrayList<>(columns.size());
+        for (String column : columns)
+            ofColumns.add(List.of(SegmentCondition.exists(column), SegmentCondition.hasDeletion(List.of(column))));
         // the parts of the rows that were counted from a part in a source before
         BitSet[] seen = new BitSet[sources.size()];
         Arrays.setAll(seen, source -> new BitSet());
@@ -2651,16 +2655,19 @@ final class DividedRows
                 if (!before.get(row))
                     unseen.add(row);
             }
-            int[] others = unseen.toArray();
-            for (int start = 0; start < others.length; start += LOOKUPS_AT_ONCE)
+            int[] firstParts = unseen.toArray();
+            for (int start = 0; start < firstParts.length; start += LOOKUPS_AT_ONCE)
             {
-                int[] some = Arrays.copyOfRange(others, start, Math.min(others.length, start + LOOKUPS_AT_ONCE));
+                int[] some = Arrays.copyOfRange(firstParts, start, Math.min(firstParts.length, start + LOOKUPS_AT_ONCE));
                 RowKey[] keys = new RowKey[some.length];
                 JsonIndexView.Source ofRows = sources.get(source);
                 view.lookUp(keys.length, i -> keys[i] = ofRows.rowKey(some[i]), work);
                 BitSet deleted = new BitSet();
                 BitSet notWhole = new BitSet();
                 int[][] parts = locate(Arrays.asList(keys), deleted, notWhole);
+                BitSet unread = new BitSet();
+                // those that match, but perhaps aren't there
+                BitSet unproven = new BitSet();
                 for (int i = 0; i < keys.length; i++)
                 {
                     for (int other = 0; other < parts.length; other++)
@@ -2672,15 +2679,28 @@ final class DividedRows
                         if (!listed[other].get(parts[other][i]))
                             notWhole.set(i);
                     }
+                    if (deleted.get(i) && leaveOutDeleted(parts, i))
+                        continue;
                     Boolean matches = notWhole.get(i) ? null : matches(conditions, values, matching, parts, i, deleted.get(i));
-                    if (matches == null)
-                    {
-                        if (++left > most)
-                            return -1;
-                        rest.accept(ofRows, some[i]);
-                    }
-                    else if (matches)
+                    // what is left of a deleted row can have older values, too
+                    if (matches == null || matches && deleted.get(i))
+                        unread.set(i);
+                    else if (matches && isThere(values, matching, parts, i))
                         found++;
+                    else if (matches)
+                        unproven.set(i);
+                }
+                // a part that is left out can delete something of another column
+                int withoutProof = unproven.cardinality();
+                if (others == null && withoutProof > 0)
+                    leaveOutProven(unproven, parts, ofColumns);
+                found += withoutProof - unproven.cardinality();
+                unread.or(unproven);
+                for (int i = unread.nextSetBit(0); i >= 0; i = unread.nextSetBit(i + 1))
+                {
+                    if (++left > most)
+                        return -1;
+                    rest.accept(ofRows, some[i]);
                 }
             }
         }
@@ -2754,6 +2774,91 @@ final class DividedRows
     }
 
     /**
+     * Leaves out the parts of a row that were written before its deletion, which wins if it has the same time.
+     *
+     * @param parts of {@link #locate}
+     * @return whether nothing is left of the row
+     */
+    private boolean leaveOutDeleted(int[][] parts, int row) throws IOException
+    {
+        long deletion = Long.MIN_VALUE;
+        for (int source = 0; source < parts.length; source++)
+        {
+            if (parts[source][row] >= 0 && sources.get(source).hash(parts[source][row]) == KeyedRows.DELETION)
+                deletion = Math.max(deletion, sources.get(source).timestamp(parts[source][row]));
+        }
+        boolean isGone = true;
+        for (int source = 0; source < parts.length; source++)
+        {
+            if (parts[source][row] < 0)
+                continue;
+            // its newest time
+            if (sources.get(source).timestamp(parts[source][row]) <= deletion)
+                parts[source][row] = -1;
+            else
+                isGone = false;
+        }
+        return isGone;
+    }
+
+    /**
+     * Leaves out the rows that are there, as one part has a value of a column of which no other part deletes something.
+     *
+     * @param ofColumns for each column that a part has a value, and that it deletes something
+     */
+    private void leaveOutProven(BitSet rows, int[][] parts, List<List<SegmentCondition>> ofColumns) throws IOException
+    {
+        int[][] ofRows = new int[parts.length][];
+        for (int source = 0; source < parts.length; source++)
+        {
+            ofRows[source] = new int[parts[source].length];
+            for (int row = 0; row < ofRows[source].length; row++)
+                ofRows[source][row] = rows.get(row) ? parts[source][row] : -1;
+        }
+        // to go through many columns in vain mustn't cost more than to read the rows
+        long left = (long) rows.cardinality() * SearchSteps.ROW_READ;
+        for (List<SegmentCondition> ofColumn : ofColumns)
+        {
+            left -= (long) ofColumn.size() * view.segments().size() * SearchSteps.LOOKUP;
+            if (left < 0)
+                return;
+            BitSet[][] matching = matchingParts(ofRows, ofColumn);
+            for (int row = rows.nextSetBit(0); row >= 0; row = rows.nextSetBit(row + 1))
+            {
+                if (!isProven(matching, row))
+                    continue;
+                rows.clear(row);
+                for (int[] ofSource : ofRows)
+                    ofSource[row] = -1;
+            }
+            if (rows.isEmpty())
+                return;
+        }
+    }
+
+    /**
+     * @param matching the rows with a part in each source that has a value of a column, and those with one that deletes something of it
+     */
+    private static boolean isProven(BitSet[][] matching, int row)
+    {
+        int withValue = -1;
+        int deleting = -1;
+        for (int source = 0; source < matching[0].length; source++)
+        {
+            if (matching[1][source].get(row))
+            {
+                if (deleting >= 0)
+                    return false;
+                deleting = source;
+            }
+            else if (matching[0][source].get(row))
+                withValue = source;
+        }
+        // what a part deletes isn't in itself
+        return deleting < 0 ? withValue >= 0 : matching[0][deleting].get(row);
+    }
+
+    /**
      * @param matching for each of the conditions of {@link #count} the rows of each source
      * @param parts of {@link #locate}
      * @param isDeleted whether a part deletes the row, which can have been written again
@@ -2761,6 +2866,22 @@ final class DividedRows
      */
     @Nullable
     private Boolean matches(List<SegmentCondition> conditions, Map<SegmentCondition, Value> values, BitSet[][] matching, int[][] parts, int row, boolean isDeleted)
+    {
+        boolean isSure = true;
+        for (SegmentCondition condition : conditions)
+        {
+            Boolean matches = matches(condition, values, matching, parts, row, isDeleted);
+            if (matches != null && !matches)
+                return false;
+            isSure &= matches != null;
+        }
+        return isSure ? true : null;
+    }
+
+    /**
+     * @return whether a row that no part deletes as a whole is there for sure
+     */
+    private boolean isThere(Map<SegmentCondition, Value> values, BitSet[][] matching, int[][] parts, int row)
     {
         boolean hasValue = false;
         int deleting = 0;
@@ -2775,22 +2896,15 @@ final class DividedRows
             deleting++;
             hasDeletingValue |= hasValueHere;
         }
-        boolean isThere = hasValue && !isDeleted && (deleting == 0 || deleting == 1 && hasDeletingValue);
-        boolean isSure = true;
-        for (SegmentCondition condition : conditions)
-        {
-            Boolean matches = matches(condition, values, matching, parts, row, isDeleted);
-            if (matches != null && !matches)
-                return false;
-            isSure &= matches != null;
-        }
+        if (hasValue && (deleting == 0 || deleting == 1 && hasDeletingValue))
+            return true;
         // a row with one of the values is there as well
         for (Map.Entry<SegmentCondition, Value> value : values.entrySet())
         {
-            if (isSure && !isThere && value.getValue().provesRow)
-                isThere = Boolean.TRUE.equals(matches(value.getKey(), values, matching, parts, row, isDeleted));
+            if (value.getValue().provesRow && Boolean.TRUE.equals(matches(value.getKey(), values, matching, parts, row, false)))
+                return true;
         }
-        return isSure && isThere ? true : null;
+        return false;
     }
 
     @Nullable
