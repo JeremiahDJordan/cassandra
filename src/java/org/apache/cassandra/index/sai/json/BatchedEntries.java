@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Comparator;
 import java.util.List;
 import java.util.PriorityQueue;
@@ -134,7 +135,7 @@ abstract class BatchedEntries implements SortedEntries
         }
         try
         {
-            filter = group.index.conditions(expression.query().filter(), view, group.index.pathOfPlace(expression.query().sort()), read, limit, work);
+            filter = group.index.conditions(expression.query().filter(), view, group.index.pathOfPlace(expression.query().sort()), group.index.columnsOfPlace(expression.query().sort(), view), read, limit, work);
             conditions = new ConditionChoice(view, filter.conditions, limit, read, work);
         }
         catch (IOException e)
@@ -269,6 +270,7 @@ abstract class BatchedEntries implements SortedEntries
             // those of the entries before
             view.spendOnKeyPages(work);
             search();
+            dropWithoutMatch();
             beginAgainIfChanged();
             dropReplaced();
         }
@@ -305,18 +307,17 @@ abstract class BatchedEntries implements SortedEntries
     }
 
     /**
-     * If more rows would be read than it costs to find out which of them match, that is done before.
+     * Reads the rows whose place none of their parts has, as far as they can match.
      */
     private void readWithoutPlace(List<Found> all) throws IOException
     {
-        DividedRows.RowConsumer read = (source, row) -> addByRead(source, row, all);
-        while (filter.isAnyLeftOut())
-        {
-            if (filter.divided().forEachWithoutPlace(columnsReadAtStart(), hasPlace(), filter.divided().readsBeforeLookUps(), read))
-                return;
+        // all with something of the columns in several parts are read
+        if (columnsReadAtStart() != null && filter.isAnyLeftOut())
             lookUpAll();
-        }
-        filter.divided().forEachWithoutPlace(columnsReadAtStart(), hasPlace(), DividedRows.NO_LIMIT, read);
+        filter.divided().forEachWithoutPlace(columnsReadAtStart(), hasPlace(), (source, row) -> {
+            if (filter.canMatch(source.rowKey(row)))
+                addByRead(source, row, all);
+        });
     }
 
     /**
@@ -324,7 +325,7 @@ abstract class BatchedEntries implements SortedEntries
      */
     final boolean areTooManyInVain(int more)
     {
-        return filter.isAnyLeftOut() && filter.readsInVain + more > filter.divided().readsBeforeLookUps();
+        return filter.isAnyLeftOut() && filter.keysInVain + (long) more * FilterConditions.KEYS_FOR_A_READ > filter.divided().vainBeforeLookUps();
     }
 
     /**
@@ -383,8 +384,25 @@ abstract class BatchedEntries implements SortedEntries
         // the caller tests whether it is still alive
         SortedPlace place = current == null ? null : expression.place(key, current, 0, work);
         if (place == null)
-            filter.readsInVain++;
+            filter.keysInVain += FilterConditions.KEYS_FOR_A_READ;
         return place == null || after != null && order.compare(place, after) <= 0 ? null : new Found(place, source, row, source.timestamp(row));
+    }
+
+    /**
+     * Leaves out the entries of rows in parts that the conditions let through, but that no part matches.
+     */
+    private void dropWithoutMatch() throws IOException
+    {
+        if (found.isEmpty() || !filter.isAnyLeftOut())
+            return;
+        List<Found> all = new ArrayList<>(found.size());
+        for (Found next = found.poll(); next != null; next = found.poll())
+            all.add(next);
+        BitSet without = filter.withoutMatch(all);
+        filter.keysInVain += without.cardinality();
+        found = new ArrayDeque<>();
+        for (int i = without.nextClearBit(0); i < all.size(); i = without.nextClearBit(i + 1))
+            found.add(all.get(i));
     }
 
     /**
@@ -424,7 +442,7 @@ abstract class BatchedEntries implements SortedEntries
     @Override
     public void rejected(Entry entry, DeletionTime partitionDeletion, @Nullable Row row)
     {
-        filter.readsInVain++;
+        filter.keysInVain += FilterConditions.KEYS_FOR_A_READ;
         Found rejected = (Found) entry;
         RowDocument document = row == null ? null : documents.documentOf(entry.place.key.partitionKey, row);
         // otherwise it is the document of the entry, which has expired or doesn't match

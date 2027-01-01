@@ -33,12 +33,14 @@ import java.util.function.Supplier;
 
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.partitions.Partition;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
@@ -52,6 +54,7 @@ import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.search.NamedPartitions;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.json.text.TextSegment;
 import org.apache.cassandra.index.sai.disk.json.ConditionEstimate;
@@ -66,6 +69,7 @@ import org.apache.cassandra.index.sai.disk.json.TableRows;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
 import org.apache.lucene.util.SparseFixedBitSet;
@@ -624,6 +628,41 @@ final class JsonIndexView implements Closeable
     List<Segment> segments()
     {
         return segments;
+    }
+
+    /**
+     * @param column as a path
+     */
+    boolean isKeyColumn(String column)
+    {
+        ColumnMetadata found = group.cfs.metadata().getColumn(ColumnIdentifier.getInterned(EscapedPaths.split(column).get(0), true));
+        return found != null && found.isPrimaryKeyColumn();
+    }
+
+    /**
+     * @param column as a path
+     * @return whether a write can add elements and leave the others
+     */
+    boolean isSet(String column)
+    {
+        ColumnMetadata found = group.cfs.metadata().getColumn(ColumnIdentifier.getInterned(EscapedPaths.split(column).get(0), true));
+        return found != null && found.type instanceof SetType && found.type.isMultiCell();
+    }
+
+    /**
+     * @param column as a path
+     * @return whether each write replaces all of it
+     */
+    boolean isWrittenWhole(String column)
+    {
+        ColumnMetadata found = group.cfs.metadata().getColumn(ColumnIdentifier.getInterned(EscapedPaths.split(column).get(0), true));
+        return found != null && !found.type.isMultiCell();
+    }
+
+    @Nullable
+    TextPaths textPaths()
+    {
+        return group.index.textPaths();
     }
 
     DocumentSource documents()
@@ -1224,6 +1263,16 @@ final class JsonIndexView implements Closeable
         public long timestamp(int row) throws IOException
         {
             return keys.timestamp(row);
+        }
+
+        long minTimestamp()
+        {
+            return sstable == null ? Long.MIN_VALUE : sstable.getMinTimestamp();
+        }
+
+        long maxTimestamp()
+        {
+            return sstable == null ? Long.MAX_VALUE : sstable.getMaxTimestamp();
         }
 
         /**

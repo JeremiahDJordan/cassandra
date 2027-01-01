@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.json;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -28,7 +29,9 @@ import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.query.Operator;
+import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentKeys;
@@ -53,8 +56,10 @@ final class FilterConditions
     private String place;
     private List<String> missing = List.of();
     final List<SegmentCondition> conditions = new ArrayList<>();
-    /** How many rows the walks of a sorted or ranked search have read that don't match. */
-    long readsInVain;
+    /** So many keys can be looked up in the time of a read. */
+    static final int KEYS_FOR_A_READ = SearchSteps.ROW_READ / SearchSteps.LOOKUP_IN_ORDER;
+    /** How many keys a sorted or ranked search has looked up of rows that don't match. One that was read counts as several. */
+    long keysInVain;
 
     /**
      * @param patternPaths those that have the keys for patterns
@@ -256,6 +261,22 @@ final class FilterConditions
         conditions.addAll(ofParts);
         addCandidates();
         return true;
+    }
+
+    /**
+     * @return the places of the entries whose rows don't match for sure, as far as their parts tell
+     */
+    BitSet withoutMatch(List<BatchedEntries.Found> entries) throws IOException
+    {
+        return divided.withoutMatch(ofParts, entries);
+    }
+
+    /**
+     * @return false if the parts of the row tell that it doesn't match
+     */
+    boolean canMatch(RowKey key) throws IOException
+    {
+        return !isAnyLeftOut() || divided.canMatch(ofParts, key);
     }
 
     private void addCandidates() throws IOException

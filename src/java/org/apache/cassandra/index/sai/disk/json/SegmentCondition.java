@@ -22,6 +22,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -40,6 +41,7 @@ import org.apache.cassandra.index.json.model.Numbers;
 import org.apache.cassandra.index.json.model.SpecialNames;
 import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.index.json.text.TextQuery;
 
 /**
@@ -250,6 +252,37 @@ public final class SegmentCondition
     }
 
     /**
+     * @param texts the analyzed paths of the index
+     * @return the columns that it is about, {@code null} if only the whole documents tell
+     */
+    @Nullable
+    public Set<String> columns(@Nullable TextPaths texts)
+    {
+        Set<String> columns = new LinkedHashSet<>();
+        for (SegmentCondition member : members)
+        {
+            Set<String> ofMember = member.columns(texts);
+            if (ofMember == null)
+                return null;
+            columns.addAll(ofMember);
+        }
+        for (int i = 0; text != null && i < text.pathCount(); i++)
+            columns.add(column(texts.path(text.path(i))));
+        if (text != null || !members.isEmpty())
+            return columns;
+        String path = prefix == null ? "" : SegmentKeys.path(prefix);
+        if (path.isEmpty())
+            return null;
+        columns.add(column(path));
+        return columns;
+    }
+
+    private static String column(String path)
+    {
+        return EscapedPaths.join(EscapedPaths.split(path).subList(0, 1));
+    }
+
+    /**
      * @return the same for a search that has this one, too, as the memory of a condition is counted once
      */
     public SegmentCondition copy()
@@ -271,6 +304,14 @@ public final class SegmentCondition
     public boolean isUnion()
     {
         return kind == Kind.UNION;
+    }
+
+    /**
+     * @return whether it matches what its only member doesn't
+     */
+    public boolean isNegation()
+    {
+        return kind == Kind.NOT;
     }
 
     public boolean isIntersection()

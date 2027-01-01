@@ -400,33 +400,14 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         long found = 0;
         if (view.dividedRows() != null)
         {
-            // a value of a dropped column proves nothing
-            boolean needsNoRead = expression.query().filter().kind() == Filter.Kind.EVERY_DOCUMENT && table.droppedColumns.isEmpty();
-            DividedRows divided = new DividedRows(view, needsNoRead ? Collections.emptyList() : filter, work);
+            List<SegmentCondition> conditions = expression.query().filter().kind() == Filter.Kind.EVERY_DOCUMENT ? Collections.emptyList() : filter;
+            DividedRows divided = new DividedRows(view, conditions, Collections.emptyList(), null, 0, work);
             if (!divided.isEmpty())
             {
-                long most = limit.remainingSteps() / SearchSteps.ROW_READ;
-                if (needsNoRead)
-                {
-                    found = divided.countWithoutRead(columns(), most, (source, row) -> add(view, source, row, keys, work, limit));
-                    if (found < 0)
-                        return -1;
-                    wanted.add(divided.notCandidates());
-                }
-                else
-                {
-                    divided.testCandidates();
-                    if (!divided.canBeRead(most))
-                        return -1;
-                    wanted.add(divided.notCandidates());
-                    List<SegmentCondition> toRead = new ArrayList<>();
-                    // a condition that is only a list of rows stands for the ranges themselves
-                    toRead.add(SegmentCondition.union(List.of(divided.asCondition())));
-                    // the read would find out that they have a value
-                    for (String path : JsonIndex.missingPaths(group.index.withWays(expression.query().filter(), null, work)))
-                        toRead.add(divided.withoutValue(path));
-                    scan(view, toRead, null, (source, row) -> add(view, source, row, keys, work, limit), work);
-                }
+                found = divided.count(conditions, columns(), limit.remainingSteps() / SearchSteps.ROW_READ, (source, row) -> add(view, source, row, keys, work, limit));
+                if (found < 0)
+                    return -1;
+                wanted.add(divided.notCandidates());
             }
         }
         // what the index has of these can match or not
