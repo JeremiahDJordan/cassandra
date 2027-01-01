@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.disk.v10;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 import javax.annotation.concurrent.ThreadSafe;
 
@@ -28,6 +29,7 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
@@ -169,8 +171,14 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
         }
 
         @Override
-        @SuppressWarnings({ "resource", "RedundantSuppression" })
         public PrimaryKeyMap newPerSSTablePrimaryKeyMap()
+        {
+            return newPerSSTablePrimaryKeyMap(null);
+        }
+
+        @Override
+        @SuppressWarnings({ "resource", "RedundantSuppression" })
+        public PrimaryKeyMap newPerSSTablePrimaryKeyMap(@Nullable QueryContext context)
         {
             LongArray partitionIdToToken = new LongArray.DeferredLongArray(partitionToTokenReaderFactory::open);
             LongArray rowIdToPartitionId = new LongArray.DeferredLongArray(rowToPartitionReaderFactory::open);
@@ -186,7 +194,9 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
                                             clusteringComparator,
                                             sstableId,
                                             hasStaticColumns,
-                                            byteComparableVersion);
+                                            byteComparableVersion,
+                                            V10KeyPages.of(context, rowToPartitionFile),
+                                            this);
         }
 
         @Override
@@ -231,6 +241,12 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
     private final SSTableId<?> sstableId;
     private final boolean hasStaticColumns;
     private final ByteComparable.Version byteComparableVersion;
+    /** {@code null}, as the next ones, if each page is loaded when it is read. */
+    @Nullable
+    private final V10KeyPages pages;
+    private final V10KeyPages.OfFile partitionOffsetPages;
+    private final V10KeyPages.OfFile clusteringOffsetPages;
+    private final V10KeyPages.OfFile clusteringPages;
 
     private V10WidePrimaryKeyMap(LongArray partitionIdToTokenArray,
                                  LongArray rowIdToPartitionIdArray,
@@ -242,7 +258,9 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
                                  ClusteringComparator clusteringComparator,
                                  SSTableId<?> sstableId,
                                  boolean hasStaticColumns,
-                                 ByteComparable.Version byteComparableVersion)
+                                 ByteComparable.Version byteComparableVersion,
+                                 @Nullable V10KeyPages pages,
+                                 Factory files)
     {
         this.partitionIdToTokenArray = partitionIdToTokenArray;
         this.rowIdToPartitionIdArray = rowIdToPartitionIdArray;
@@ -255,6 +273,10 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
         this.sstableId = sstableId;
         this.hasStaticColumns = hasStaticColumns;
         this.byteComparableVersion = byteComparableVersion;
+        this.pages = pages;
+        this.partitionOffsetPages = pages == null ? null : pages.new OfFile(files.partitionKeyBlockOffsetsFile);
+        this.clusteringOffsetPages = pages == null ? null : pages.new OfFile(files.clusteringKeyBlockOffsetsFile);
+        this.clusteringPages = pages == null ? null : pages.new OfFile(files.clusteringKeyBlocksFile);
     }
 
     @Override
@@ -281,6 +303,26 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
         long partitionId = rowIdToPartitionIdArray.get(sstableRowId);
         Token token = partitioner.getTokenFactory().fromLongValue(partitionIdToTokenArray.get(partitionId));
         return primaryKeyFactory.createDeferred(token, () -> supplier(token, partitionId, sstableRowId));
+    }
+
+    /**
+     * Loads the pages in three steps: that with the partition of the row and that with the place of the clustering, then
+     * those of the token, of the place of the partition key and of the clustering, and at last that of the partition key.
+     */
+    @Override
+    public PrimaryKey loadedPrimaryKeyFromRowId(long sstableRowId)
+    {
+        if (pages == null)
+            return primaryKeyFromRowId(sstableRowId).loadDeferred();
+
+        clusteringOffsetPages.ask(clusteringKeyCursor.positionOfBlockOffset(sstableRowId));
+        pages.start();
+        long partitionId = rowIdToPartitionIdArray.get(sstableRowId);
+        partitionOffsetPages.ask(partitionKeyCursor.positionOfBlockOffset(partitionId));
+        clusteringPages.ask(clusteringKeyCursor.positionOfBlock(sstableRowId));
+        pages.start();
+        Token token = partitioner.getTokenFactory().fromLongValue(partitionIdToTokenArray.get(partitionId));
+        return readKey(token, partitionId, sstableRowId);
     }
 
     @Override
@@ -400,7 +442,8 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
     @Override
     public void close()
     {
-        FileUtils.closeQuietly(Arrays.asList(partitionKeyCursor,
+        FileUtils.closeQuietly(Arrays.asList(pages,
+                                             partitionKeyCursor,
                                              clusteringKeyCursor,
                                              partitionIdToTokenArray,
                                              rowIdToPartitionIdArray,
@@ -408,6 +451,18 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
     }
 
     private PrimaryKey supplier(Token token, long partitionId, long sstableRowId)
+    {
+        if (pages != null)
+        {
+            partitionOffsetPages.ask(partitionKeyCursor.positionOfBlockOffset(partitionId));
+            pages.start();
+            clusteringPages.ask(clusteringKeyCursor.positionOfBlock(sstableRowId));
+            pages.start();
+        }
+        return readKey(token, partitionId, sstableRowId);
+    }
+
+    private PrimaryKey readKey(Token token, long partitionId, long sstableRowId)
     {
         ByteBuffer keyBytes = partitionKeyCursor.seekToRawPointId(partitionId);
         DecoratedKey partitionKey = new BufferDecoratedKey(token, keyBytes);

@@ -873,7 +873,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         {
             walk = reader.orderedPostings(lower, lowerInc, upper, upperInc, null, orderer.isAscending(), queryContext,
                                           scanResumeTerm, scanResumeRow);
-            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
+            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap(queryContext);
             return new LazyTruncatedOrderByIterator(walk, pkm, truncatedSet, groupPrefixLen,
                                                     orderer, slice, automaton, keyRange, queryContext, limit);
         }
@@ -1222,7 +1222,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                 return scored;
             }
 
-            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
+            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap(queryContext);
             SparseFixedBitSet filter = null;
             if (keys != null)
             {
@@ -1298,7 +1298,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
             AbstractAnalyzer analyzer = indexContext.getAnalyzerFactory().create();
             PrimaryKey.Factory pkFactory = indexContext.keyFactory();
             QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(queryContext, perColumnEventListener);
-            try (PrimaryKeyMap pkm = keys == null ? primaryKeyMapFactory.newPerSSTablePrimaryKeyMap() : null;
+            try (PrimaryKeyMap pkm = keys == null ? primaryKeyMapFactory.newPerSSTablePrimaryKeyMap(queryContext) : null;
                  CellReader cells = sstable.cellReader(indexContext.getDefinition());
                  CloseableIterator<PrimaryKey> keyStream = openTruncatedBM25KeyStream(keys, queryTerms, minimum, listener, pkm, pkFactory, queryContext))
             {
@@ -1334,7 +1334,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         CellReader cells = null;
         try
         {
-            pkm = keys == null ? primaryKeyMapFactory.newPerSSTablePrimaryKeyMap() : null;
+            pkm = keys == null ? primaryKeyMapFactory.newPerSSTablePrimaryKeyMap(queryContext) : null;
             cells = sstable.cellReader(indexContext.getDefinition());
             return new LazyTruncatedBM25Iterator(pkm, cells, keys, queryTerms, minimum, orderer,
                                                  avgDocLength, quantizeDocLength, queryContext, limit);
@@ -1442,8 +1442,8 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                     if (row == PostingList.END_OF_STREAM)
                         return endOfData();
                     currentRows[0] = lists[0].nextPosting();
-                    PrimaryKey deferred = pkm.primaryKeyFromRowId(metadata.segmentRowIdOffset + row);
-                    return pkFactory.create(deferred.partitionKey(), deferred.clustering());
+                    PrimaryKey key = pkm.loadedPrimaryKeyFromRowId(metadata.segmentRowIdOffset + row);
+                    return pkFactory.create(key.partitionKey(), key.clustering());
                 }
 
                 while (true)
@@ -1475,8 +1475,8 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                     }
                     if (hits >= minimum)
                     {
-                        PrimaryKey deferred = pkm.primaryKeyFromRowId(metadata.segmentRowIdOffset + minRow);
-                        return pkFactory.create(deferred.partitionKey(), deferred.clustering());
+                        PrimaryKey key = pkm.loadedPrimaryKeyFromRowId(metadata.segmentRowIdOffset + minRow);
+                        return pkFactory.create(key.partitionKey(), key.clustering());
                     }
                 }
             }

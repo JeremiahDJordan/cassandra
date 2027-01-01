@@ -288,7 +288,7 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
                                                                             metadata.segmentRowIdOffset,
                                                                             queryContext,
                                                                             postingList);
-            return new PostingListKeyRangeIterator(indexContext, primaryKeyMapFactory.newPerSSTablePrimaryKeyMap(), searcherContext);
+            return new PostingListKeyRangeIterator(indexContext, primaryKeyMapFactory.newPerSSTablePrimaryKeyMap(queryContext), searcherContext);
         }
         catch (Throwable t)
         {
@@ -314,7 +314,7 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
                                                                             metadata.segmentRowIdOffset,
                                                                             queryContext,
                                                                             null);
-            var pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
+            PrimaryKeyMap pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap(queryContext);
             return new RowIdToPrimaryKeyWithSortKeyIterator(indexContext,
                                                             pkm.getSSTableId(),
                                                             rowIdIterator,

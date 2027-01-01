@@ -111,7 +111,7 @@ final class V10FilteredOrderIterator extends AbstractIterator<PrimaryKeyWithSort
         {
             walkIterator = reader.orderedPostings(null, true, null, true, null, orderer.isAscending(),
                                                   context, orderer.resumeTerm, resumeRow, rows, maxWalked);
-            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
+            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap(context);
             return new V10FilteredOrderIterator(indexContext,
                                                 metadata.segmentRowIdOffset,
                                                 context,

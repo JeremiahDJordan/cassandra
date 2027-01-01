@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk.v10;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.function.LongUnaryOperator;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 import javax.annotation.concurrent.ThreadSafe;
 
@@ -27,6 +28,7 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
@@ -119,8 +121,14 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
         }
 
         @Override
-        @SuppressWarnings({ "resource", "RedundantSuppression" })
         public PrimaryKeyMap newPerSSTablePrimaryKeyMap()
+        {
+            return newPerSSTablePrimaryKeyMap(null);
+        }
+
+        @Override
+        @SuppressWarnings({ "resource", "RedundantSuppression" })
+        public PrimaryKeyMap newPerSSTablePrimaryKeyMap(@Nullable QueryContext context)
         {
             LongArray rowIdToToken = new LongArray.DeferredLongArray(rowToTokenReaderFactory::open);
             return new V10SkinnyPrimaryKeyMap(rowIdToToken,
@@ -128,7 +136,9 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
                                               partitioner,
                                               primaryKeyFactory,
                                               sstableId,
-                                              hasStaticColumns);
+                                              hasStaticColumns,
+                                              V10KeyPages.of(context, rowToTokenFile),
+                                              partitionKeyBlockOffsetsFile);
         }
 
         @Override
@@ -162,13 +172,19 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
     private final V9RowAwarePrimaryKeyFactory primaryKeyFactory;
     private final SSTableId<?> sstableId;
     private final boolean hasStaticColumns;
+    /** {@code null}, as the next one, if each page is loaded when it is read. */
+    @Nullable
+    private final V10KeyPages pages;
+    private final V10KeyPages.OfFile offsetPages;
 
     private V10SkinnyPrimaryKeyMap(LongArray rowIdToTokenArray,
                                    KeyLookup.Cursor partitionKeyCursor,
                                    IPartitioner partitioner,
                                    V9RowAwarePrimaryKeyFactory primaryKeyFactory,
                                    SSTableId<?> sstableId,
-                                   boolean hasStaticColumns)
+                                   boolean hasStaticColumns,
+                                   @Nullable V10KeyPages pages,
+                                   FileHandle partitionKeyBlockOffsetsFile)
     {
         this.rowIdToTokenArray = rowIdToTokenArray;
         this.partitionKeyCursor = partitionKeyCursor;
@@ -176,6 +192,8 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
         this.primaryKeyFactory = primaryKeyFactory;
         this.sstableId = sstableId;
         this.hasStaticColumns = hasStaticColumns;
+        this.pages = pages;
+        this.offsetPages = pages == null ? null : pages.new OfFile(partitionKeyBlockOffsetsFile);
     }
 
     @Override
@@ -201,6 +219,20 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
     {
         Token token = partitioner.getTokenFactory().fromLongValue(rowIdToTokenArray.get(sstableRowId));
         return primaryKeyFactory.createDeferred(token, () -> supplier(token, sstableRowId));
+    }
+
+    /**
+     * Loads the pages of the token and of the place of the partition key at the same time.
+     */
+    @Override
+    public PrimaryKey loadedPrimaryKeyFromRowId(long sstableRowId)
+    {
+        if (pages != null)
+        {
+            offsetPages.ask(partitionKeyCursor.positionOfBlockOffset(sstableRowId));
+            pages.start();
+        }
+        return supplier(partitioner.getTokenFactory().fromLongValue(rowIdToTokenArray.get(sstableRowId)), sstableRowId);
     }
 
     @Override
@@ -270,7 +302,7 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
     @Override
     public void close()
     {
-        FileUtils.closeQuietly(Arrays.asList(partitionKeyCursor, rowIdToTokenArray));
+        FileUtils.closeQuietly(Arrays.asList(pages, partitionKeyCursor, rowIdToTokenArray));
     }
 
     private long exactRowIdOrInvertedCeilingInToken(PrimaryKey key, long rowId)

@@ -24,6 +24,7 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
@@ -94,11 +95,12 @@ public final class PrimaryKeyMapIterator extends KeyRangeIterator
      */
     public static KeyRangeIterator create(SSTableContext ctx, AbstractBounds<PartitionPosition> keyRange, boolean staticKeys) throws IOException
     {
-        return create(ctx, keyRange, staticKeys, null);
+        return create(ctx, keyRange, staticKeys, null, null);
     }
 
     public static KeyRangeIterator create(SSTableContext ctx, AbstractBounds<PartitionPosition> keyRange,
-                                          boolean staticKeys, @Nullable V10PresentRows presentRows) throws IOException
+                                          boolean staticKeys, @Nullable V10PresentRows presentRows,
+                                          @Nullable QueryContext context) throws IOException
     {
         KeyFilter filter;
         TableMetadata metadata = ctx.sstable().metadata();
@@ -117,7 +119,7 @@ public final class PrimaryKeyMapIterator extends KeyRangeIterator
             return KeyRangeIterator.empty();
         }
 
-        PrimaryKeyMap keys = ctx.primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
+        PrimaryKeyMap keys = ctx.primaryKeyMapFactory.newPerSSTablePrimaryKeyMap(context);
         long count = keys.count();
         if (keys.count() == 0)
         {
@@ -171,7 +173,10 @@ public final class PrimaryKeyMapIterator extends KeyRangeIterator
                 if (currentRowId < 0 || currentRowId >= keys.count())
                     return endOfData();
             }
-            PrimaryKey key = keys.primaryKeyFromRowId(currentRowId++, getMinimum(), getMaximum());
+            long rowId = currentRowId++;
+            // whether a key has a clustering takes the whole key
+            PrimaryKey key = filter == KeyFilter.KEYS_WITH_CLUSTERING ? keys.loadedPrimaryKeyFromRowId(rowId)
+                                                                      : keys.primaryKeyFromRowId(rowId, getMinimum(), getMaximum());
             if (filter == KeyFilter.KEYS_WITH_CLUSTERING && !key.hasClustering())
                 continue;
             if (filter == KeyFilter.STATIC_KEYS)

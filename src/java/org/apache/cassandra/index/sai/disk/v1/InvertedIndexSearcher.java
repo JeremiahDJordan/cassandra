@@ -369,7 +369,7 @@ public class InvertedIndexSearcher extends IndexSearcher
         try
         {
             docLengthsReader = new DocLengthsReader(docLengths, docLengthsMeta, metadata.version);
-            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
+            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap(queryContext);
             boolean isOldFormat = metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT
                                   || orderer.bm25stats.hasOldFormatIndex();
             long rowIdOffset = metadata.segmentRowIdOffset;

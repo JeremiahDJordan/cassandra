@@ -280,7 +280,7 @@ public class SSTableIndex implements Comparable<SSTableIndex>
                                               boolean defer,
                                               boolean subtractMatches) throws IOException
     {
-        KeyRangeIterator allKeys = allSSTableKeys(keyRange);
+        KeyRangeIterator allKeys = allSSTableKeys(keyRange, context);
         if (!subtractMatches
             || TypeUtil.supportsRounding(expression.validator)
             || !this.getVersion().onDiskFormat().indexFeatureSet().isRowAware()
@@ -321,14 +321,14 @@ public class SSTableIndex implements Comparable<SSTableIndex>
             boolean present = expression.getOp() == Expression.Op.IS_NOT_NULL;
             if (getVersion() != Version.JA || indexContext.isVector() || !(searchableIndex instanceof V1SearchableIndex)
                 || (!present && (!subtractMatches || sstable.mayHaveTombstones())))
-                return allSSTableKeys(keyRange);
+                return allSSTableKeys(keyRange, context);
 
             V10PresentRows rows = ((V1SearchableIndex) searchableIndex).presentRows(present, context);
-            return rows == null ? allSSTableKeys(keyRange) : keysWithPresence(keyRange, rows);
+            return rows == null ? allSSTableKeys(keyRange, context) : keysWithPresence(keyRange, rows, context);
         }
         if (expression.getOp() == Expression.Op.NOT_MATCH)
         {
-            KeyRangeIterator candidates = allSSTableKeys(keyRange);
+            KeyRangeIterator candidates = allSSTableKeys(keyRange, context);
             if (!subtractMatches)
                 return candidates;
 
@@ -377,11 +377,11 @@ public class SSTableIndex implements Comparable<SSTableIndex>
                : null;
     }
 
-    private KeyRangeIterator keysWithPresence(AbstractBounds<PartitionPosition> keyRange, V10PresentRows rows) throws IOException
+    private KeyRangeIterator keysWithPresence(AbstractBounds<PartitionPosition> keyRange, V10PresentRows rows, QueryContext context) throws IOException
     {
         try
         {
-            return PrimaryKeyMapIterator.create(sstableContext, keyRange, false, rows);
+            return PrimaryKeyMapIterator.create(sstableContext, keyRange, false, rows, context);
         }
         catch (Throwable t)
         {
@@ -404,7 +404,7 @@ public class SSTableIndex implements Comparable<SSTableIndex>
                 || sstable.mayHaveTombstones())
                 return candidates;
             V10PresentRows rows = ((V1SearchableIndex) searchableIndex).presentRows(true, context);
-            return rows == null ? candidates : KeyRangeAntiJoinIterator.create(candidates, keysWithPresence(keyRange, rows));
+            return rows == null ? candidates : KeyRangeAntiJoinIterator.create(candidates, keysWithPresence(keyRange, rows, context));
         }
 
         assert expression.getOp() == Expression.Op.NOT_MATCH;
@@ -567,8 +567,8 @@ public class SSTableIndex implements Comparable<SSTableIndex>
         return getSSTable().compareTo(index.getSSTable());
     }
 
-    protected final KeyRangeIterator allSSTableKeys(AbstractBounds<PartitionPosition> keyRange) throws IOException
+    protected final KeyRangeIterator allSSTableKeys(AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException
     {
-        return PrimaryKeyMapIterator.create(sstableContext, keyRange, indexContext.getDefinition().isStatic());
+        return PrimaryKeyMapIterator.create(sstableContext, keyRange, indexContext.getDefinition().isStatic(), null, context);
     }
 }

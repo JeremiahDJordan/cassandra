@@ -620,7 +620,7 @@ final class SegmentLocalUnionHelper
                                                                             0L,
                                                                             queryContext,
                                                                             postingList);
-            pkm = segment.sstableContext.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap();
+            pkm = segment.sstableContext.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap(queryContext);
             return new PostingListKeyRangeIterator(indexContext, pkm, searcherContext);
         }
         catch (Throwable t)

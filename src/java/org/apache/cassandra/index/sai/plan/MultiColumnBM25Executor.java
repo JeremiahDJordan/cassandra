@@ -1258,7 +1258,7 @@ public final class MultiColumnBM25Executor
                 if (openedPostings.isEmpty())
                     continue;
 
-                pkm = pkmFactory.newPerSSTablePrimaryKeyMap();
+                pkm = pkmFactory.newPerSSTablePrimaryKeyMap(queryContext);
                 SparseFixedBitSet filter = null;
                 int effectiveLimit = softLimit;
                 int firstLimit = softLimit;
@@ -1869,7 +1869,7 @@ public final class MultiColumnBM25Executor
                         if (exRow == DocIdSetIterator.NO_MORE_DOCS || exRow > maxRow)
                             continue;
 
-                        try (PrimaryKeyMap pkm = seg.sstableContext.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap();
+                        try (PrimaryKeyMap pkm = seg.sstableContext.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap(queryContext);
                              DocLengthsReader docLengths = searcher.openDocLengthsReader())
                         {
                             int localHit = PostingList.END_OF_STREAM;
@@ -1890,7 +1890,7 @@ public final class MultiColumnBM25Executor
                                     break;
                                 if (absHit == exRow)
                                 {
-                                    PrimaryKey pk = pkm.primaryKeyFromRowId(absHit);
+                                    PrimaryKey pk = pkm.loadedPrimaryKeyFromRowId(absHit);
                                     if (mergeRange.contains(pk.partitionKey())
                                         && (candidateSet == null || candidateSet.contains(pk)))
                                     {
@@ -1966,14 +1966,14 @@ public final class MultiColumnBM25Executor
                         {
                             if (pl == null)
                                 continue;
-                            try (PrimaryKeyMap pkm = seg.sstableContext.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap();
+                            try (PrimaryKeyMap pkm = seg.sstableContext.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap(queryContext);
                                  DocLengthsReader docLengths = searcher.openDocLengthsReader())
                             {
                                 int steps = 0;
                                 for (long localHit = pl.nextPosting(); localHit != PostingList.END_OF_STREAM; localHit = pl.nextPosting())
                                 {
                                     queryContext.checkpointPeriodically(++steps);
-                                    PrimaryKey pk = pkm.primaryKeyFromRowId(localHit + segOffset);
+                                    PrimaryKey pk = pkm.loadedPrimaryKeyFromRowId(localHit + segOffset);
                                     if (!mergeRange.contains(pk.partitionKey()))
                                         continue;
                                     if (candidateSet != null && !candidateSet.contains(pk))
