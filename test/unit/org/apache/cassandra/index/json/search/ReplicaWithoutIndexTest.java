@@ -18,8 +18,6 @@ package org.apache.cassandra.index.json.search;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.BitSet;
-import java.util.Collections;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -28,6 +26,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.SortedReadCommand;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexNotAvailableException;
@@ -41,7 +40,6 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -92,9 +90,9 @@ public class ReplicaWithoutIndexTest extends JsonCQLTester
     {
         PartitionRangeReadCommand filtered = received(filter);
         assertThatThrownBy(() -> findsRows(filtered)).isInstanceOf(IndexNotAvailableException.class);
-        PartitionRangeReadCommand command = received(sort);
-        SearchRequest sorted = new SearchRequest(command, Collections.singletonList(command.dataRange().keyRange()), null, null, NarrowSearch.NOT_FEW, SearchRequest.UNKNOWN_WORDS, 1, 0, new BitSet(), SearchRequest.ALL_ROWS, false, false);
-        assertThatThrownBy(() -> ReplicaSearch.searchByPath(sorted, FBUtilities.getBroadcastAddressAndPort(), 0, Long.MAX_VALUE)).isInstanceOf(IndexNotAvailableException.class);
+        PartitionRangeReadCommand sorted = received(sort);
+        SortedReadCommand command = SortedReadCommand.hitsOfRanges(sorted, sorted.dataRange(), null, null, 10, null, 1000, 0, 1);
+        assertThatThrownBy(() -> findsRows(command)).isInstanceOf(IndexNotAvailableException.class);
     }
 
     @Test

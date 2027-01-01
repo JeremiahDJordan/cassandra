@@ -1,0 +1,413 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.cassandra.index.json.search;
+
+import java.io.IOException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Queue;
+import java.util.Set;
+import java.util.function.Supplier;
+import javax.annotation.Nullable;
+
+import com.google.common.base.Throwables;
+
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.DataRange;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.SortedReadCommand;
+import org.apache.cassandra.db.monitoring.Monitorable;
+import org.apache.cassandra.db.partitions.AbstractUnfilteredPartitionIterator;
+import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
+import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.SortedEntries;
+import org.apache.cassandra.index.json.text.RankedText;
+import org.apache.cassandra.index.json.text.SearchSteps;
+import org.apache.cassandra.io.FSReadError;
+import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.reads.CountedRows;
+import org.apache.cassandra.service.reads.RowReads;
+import org.apache.cassandra.service.reads.sorted.PlacedRows;
+import org.apache.cassandra.service.reads.sorted.RowKey;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
+import org.apache.cassandra.tracing.Tracing;
+import org.apache.cassandra.utils.Closeable;
+
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
+
+/**
+ * A replica's part of a sorted query: walks the entries of its index and judges each by its own row.
+ */
+public final class JsonSortedSearcher implements Index.Searcher
+{
+    private final AbstractJsonIndex index;
+    private final SortedReadCommand command;
+    private final JsonOrder order;
+    private final PageLimit work;
+
+    public JsonSortedSearcher(AbstractJsonIndex index, SortedReadCommand command)
+    {
+        this.index = index;
+        this.command = command;
+        this.order = (JsonOrder) command.order();
+        this.work = limit().stoppedBy(command::isStopped);
+    }
+
+    private PageLimit limit()
+    {
+        long expiresAtNanos = command.creationTimeNanos() < 0 ? Long.MAX_VALUE : command.creationTimeNanos() + command.timeoutNanos();
+        RankedText ranked = order.expression.rankedText();
+        if (ranked != null && ranked.best() != null)
+            return PageLimit.ofOtherWords(expiresAtNanos, 0, order.slots() * JsonOrder.LISTS_OF_A_PLACE);
+        if (ranked != null && (order.fewRows != NarrowSearch.NOT_FEW || ranked.isOfAllStartedWords()))
+            return PageLimit.ofStartedWords(expiresAtNanos, 0, order.slots() * JsonOrder.LISTS_OF_A_PLACE);
+        return new PageLimit(expiresAtNanos, 0);
+    }
+
+    @Override
+    public ReadCommand command()
+    {
+        return command;
+    }
+
+    @Override
+    public Supplier<Monitorable.ExecutionInfo> monitorableExecutionInfo()
+    {
+        return CassandraRelevantProperties.MONITORING_EXECUTION_INFO_ENABLED.getBoolean() ? () -> MonitoredSearch.executionInfo("hits", true, work)
+                                                                                          : () -> Monitorable.ExecutionInfo.EMPTY;
+    }
+
+    @Override
+    public UnfilteredPartitionIterator search(ReadExecutionController executionController)
+    {
+        return new Rows();
+    }
+
+    /**
+     * @return the command that reads the row of a key as the hits have it
+     */
+    static SinglePartitionReadCommand readByKey(ReadCommand command, RowKey key)
+    {
+        // the digest of the row doesn't depend on others
+        SinglePartitionReadCommand read = SinglePartitionReadCommand.create(command.metadata(), command.nowInSec(), key.partitionKey, command.columnFilter(),
+                                                                            key.filter(command.metadata().comparator));
+        if (command.isTrackingWarnings())
+            read.trackWarnings();
+        return read;
+    }
+
+    private final class Rows extends AbstractUnfilteredPartitionIterator implements PlacedRows
+    {
+        private final long started = nanoTime();
+        private final Set<RowKey> hitKeys = new HashSet<>();
+        private final CountedRows counted = work.countIn(new CountedRows(command, () -> work.countRowsRead(1)));
+        @Nullable
+        private final SortedEntries entries;
+        @Nullable
+        private final EntryRows rows;
+        private boolean hasNext;
+        private boolean isEnd;
+        private boolean isClosed;
+        private SortedPlace place;
+
+        private Rows()
+        {
+            SortedEntries opened = null;
+            try
+            {
+                counted.begin();
+                opened = entries();
+                entries = opened;
+                rows = new EntryRows(command, order.expression, opened, hitKeys, work);
+            }
+            catch (Throwable t)
+            {
+                FileUtils.closeQuietly(opened);
+                end();
+                throw failure(t);
+            }
+        }
+
+        private SortedEntries entries() throws IOException
+        {
+            List<AbstractBounds<PartitionPosition>> ranges = new ArrayList<>();
+            for (DataRange range : command.ranges())
+            {
+                if (command.replicatedRanges() == null)
+                    ranges.add(range.keyRange());
+                else
+                    ranges.addAll(command.replicatedRanges().within(range.keyRange()));
+            }
+            NarrowSearch narrow = new NarrowSearch(index, command, order.expression, work);
+            List<AbstractBounds<PartitionPosition>> searched = NamedPartitions.ofFilter(order.expression, metadata().partitioner, ranges);
+            if (searched.isEmpty())
+                return SortedEntries.of(Collections.emptyIterator());
+            boolean isFiltered = order.fewRows != NarrowSearch.NOT_FEW;
+            int fewRows = isFiltered ? order.fewRows : narrow.fewRowsOfPartitions(ranges);
+            if (fewRows != NarrowSearch.NOT_FEW)
+                return narrow.entries(fewRows, searched, command.after(), command.rowLimit(), isFiltered);
+            return index.sortedEntries(order.expression, searched, command.after(), command.rowLimit(), work);
+        }
+
+        private RuntimeException failure(Throwable t)
+        {
+            if (t instanceof IOException)
+                throw new FSReadError("Failed to read index " + index.getIndexMetadata().name, t);
+            Throwables.throwIfUnchecked(t);
+            return new RuntimeException(t);
+        }
+
+        @Override
+        public TableMetadata metadata()
+        {
+            return command.metadata();
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            if (!hasNext && !isEnd)
+            {
+                try
+                {
+                    hasNext = advance();
+                }
+                catch (IOException e)
+                {
+                    throw failure(e);
+                }
+                isEnd = !hasNext;
+            }
+            return hasNext;
+        }
+
+        private boolean advance() throws IOException
+        {
+            while (rows.next(command.rowLimit() - hitKeys.size()))
+            {
+                SortedEntries.Entry entry = rows.entry;
+                // it can have been asked for before the hit was known
+                if (hitKeys.contains(entry.place.key))
+                    continue;
+                // A narrow filter charges the words of each row even when the lists find it first.
+                if (rows.matches(order.fewRows == NarrowSearch.NOT_FEW))
+                {
+                    place = entry.place;
+                    hitKeys.add(place.key);
+                    return true;
+                }
+                entries.rejected(entry, rows.partition.partitionLevelDeletion(), rows.row);
+            }
+            return false;
+        }
+
+        @Override
+        public UnfilteredRowIterator next()
+        {
+            if (!hasNext())
+                throw new NoSuchElementException();
+            hasNext = false;
+            return command.withRow(rows.partition.unfilteredIterator(), rows.row);
+        }
+
+        @Override
+        public SortedPlace place()
+        {
+            return place;
+        }
+
+        @Override
+        public long rowsLeftOut()
+        {
+            return work.rowsRead() - hitKeys.size();
+        }
+
+        @Override
+        public void close()
+        {
+            if (isClosed)
+                return;
+            isClosed = true;
+            Tracing.trace("Found {} hits, rejected {} entries", hitKeys.size(), rowsLeftOut());
+            try
+            {
+                FileUtils.close(rows, entries);
+            }
+            catch (IOException e)
+            {
+                throw failure(e);
+            }
+            finally
+            {
+                end();
+            }
+        }
+
+        private void end()
+        {
+            try
+            {
+                counted.close();
+            }
+            finally
+            {
+                work.countRowsFound(hitKeys.size());
+                // the limit ends the search, and this is for the log
+                command.isAborted();
+                index.onSearchEnd(work.counts(started));
+            }
+        }
+    }
+
+    /**
+     * The entries of a search with their rows, which are read together when that takes long. Entries of one row that follow
+     * each other have one read.
+     */
+    private static final class EntryRows implements RowReads.Source, Closeable
+    {
+        private static final class Asked
+        {
+            private final SortedEntries.Entry entry;
+            private final SinglePartitionReadCommand read;
+
+            private Asked(SortedEntries.Entry entry, @Nullable SinglePartitionReadCommand read)
+            {
+                this.entry = entry;
+                this.read = read;
+            }
+        }
+
+        private final ReadCommand command;
+        private final JsonExpression expression;
+        private final SortedEntries entries;
+        private final Set<RowKey> hitKeys;
+        private final PageLimit work;
+        private final RowReads.Rows rows;
+        private final Queue<Asked> asked = new ArrayDeque<>();
+        /** Of the last entry that was asked for. */
+        @Nullable
+        private RowKey lastKey;
+        /** Of the next entry with a read, when there are others before it. */
+        @Nullable
+        private ImmutableBTreePartition nextPartition;
+        private SortedEntries.Entry entry;
+        private ImmutableBTreePartition partition;
+        private SinglePartitionReadCommand read;
+        private Row row;
+        private boolean evaluated;
+        private SortedPlace place;
+        private int steps;
+
+        private boolean matches(boolean usePlace)
+        {
+            if (row == null)
+                return false;
+            if (evaluated)
+                work.spendOnRows(steps);
+            else
+            {
+                if (usePlace && expression.matches(entry, row, command.nowInSec()))
+                    return true;
+                steps = 0;
+                place = expression.place(entry.place.key, row, command.nowInSec(), count -> steps = count);
+                evaluated = true;
+                work.spendOnRows(steps);
+            }
+            return entry.place.equals(place);
+        }
+
+        /**
+         * @param hitKeys of the rows that the search has already. Their entries are left out if that is known in time
+         */
+        private EntryRows(ReadCommand command, JsonExpression expression, SortedEntries entries, Set<RowKey> hitKeys, PageLimit work)
+        {
+            this.command = command;
+            this.expression = expression;
+            this.entries = entries;
+            this.hitKeys = hitKeys;
+            this.work = work;
+            this.rows = RowReads.instance.rows(command.metadata().id, this, work::read, work::isOver);
+        }
+
+        @Override
+        public SinglePartitionReadCommand next() throws IOException
+        {
+            SortedEntries.Entry next;
+            while ((next = entries.next()) != null)
+            {
+                RowKey key = next.place.key;
+                if (hitKeys.contains(key))
+                    continue;
+                // the index doesn't know the conditions on the key
+                if (!expression.mayMatch(key.partitionKey))
+                {
+                    work.spendOnRows(SearchSteps.ROW_TESTED);
+                    continue;
+                }
+                SinglePartitionReadCommand read = key.equals(lastKey) ? null : readByKey(command, key);
+                work.spendOnRows(read == null ? SearchSteps.ROW_TESTED : SearchSteps.ROW_READ);
+                lastKey = key;
+                asked.add(new Asked(next, read));
+                if (read != null)
+                    return read;
+            }
+            return null;
+        }
+
+        /**
+         * @param wanted how many hits are missing
+         * @return whether there is another entry
+         */
+        private boolean next(int wanted) throws IOException
+        {
+            if (nextPartition == null && (asked.isEmpty() || asked.peek().read != null))
+                nextPartition = rows.next(wanted);
+            Asked next = asked.poll();
+            if (next == null)
+                return false;
+            entry = next.entry;
+            if (next.read != null)
+            {
+                partition = nextPartition;
+                nextPartition = null;
+                read = next.read;
+                row = partition.getRow(entry.place.key.clustering(command.metadata().comparator));
+                evaluated = false;
+            }
+            return true;
+        }
+
+        @Override
+        public void close()
+        {
+            rows.close();
+        }
+    }
+}

@@ -86,8 +86,11 @@ final class MonitoredSearch extends MonitorableImpl
     @Override
     public ExecutionInfo executionInfo()
     {
-        if (!CassandraRelevantProperties.MONITORING_EXECUTION_INFO_ENABLED.getBoolean())
-            return ExecutionInfo.EMPTY;
+        return CassandraRelevantProperties.MONITORING_EXECUTION_INFO_ENABLED.getBoolean() ? executionInfo(part, isForRows, work) : ExecutionInfo.EMPTY;
+    }
+
+    static ExecutionInfo executionInfo(String part, boolean isForRows, PageLimit work)
+    {
         // the limit goes on being used by the search
         long steps = work.usedSteps();
         String rows = isForRows ? ", rowsFetched: " + work.rowsRead() + ", rowsReturned: " + work.rowsFound() : "";

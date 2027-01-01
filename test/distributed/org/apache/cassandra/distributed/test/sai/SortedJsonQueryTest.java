@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -191,12 +192,12 @@ public class SortedJsonQueryTest extends SortedJsonQueryTester
         for (int i = 0; i < 10; i += 2)
             execute(cluster, nodes(1), "DELETE FROM %s USING TIMESTAMP 20 WHERE id = 'k" + i + '\'');
         AtomicInteger requests = new AtomicInteger();
-        IMessageFilters.Filter filter = cluster.filters().outbound().verbs(Verb.JSON_SEARCH_REQ.id).from(1).messagesMatching((from, to, message) -> {
+        IMessageFilters.Filter filter = cluster.filters().outbound().verbs(Verb.SORTED_READ_REQ.id).from(1).messagesMatching(SAIUtil.sortedReads(cluster, false, (from, to, message) -> {
             // the third request is the first one of the second batches
             if (requests.incrementAndGet() == 3)
                 insert(cluster, ALL, "k1", 21, 30);
             return false;
-        }).drop();
+        })).drop();
         try
         {
             Object[][] rows = cluster.get(1).coordinator().execute(query(BY_PRICE) + " LIMIT 10", ConsistencyLevel.ALL);
@@ -363,9 +364,11 @@ public class SortedJsonQueryTest extends SortedJsonQueryTester
         for (int i = 0; i < 6; i++)
             insertLarge(ALL, "k" + i, i, 10);
         AtomicInteger requests = new AtomicInteger();
-        IMessageFilters.Filter filter = cluster.filters().outbound().verbs(Verb.JSON_ROWS_REQ.id).from(1).messagesMatching((from, to, message) -> {
-            if (requests.incrementAndGet() == 1)
+        // the coordinator reads the rows itself once all nodes have listed them
+        IMessageFilters.Filter filter = cluster.filters().outbound().verbs(Verb.SORTED_READ_RSP.id).to(1).messagesMatching((from, to, message) -> {
+            if (requests.incrementAndGet() == 2)
             {
+                Uninterruptibles.sleepUninterruptibly(500, TimeUnit.MILLISECONDS);
                 for (int i = 0; i < 6; i++)
                     insertLarge(nodes(to), "k" + i, 10 - i, 20);
             }
@@ -402,7 +405,7 @@ public class SortedJsonQueryTest extends SortedJsonQueryTester
         createTable(cluster, "NONE");
         insert(cluster, ALL, "k0", 0, 10);
         long timeout = cluster.get(1).callOnInstance(() -> DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.MILLISECONDS));
-        cluster.filters().verbs(Verb.JSON_SEARCH_REQ.id).from(1).to(2, 3).drop();
+        cluster.filters().verbs(Verb.SORTED_READ_REQ.id).from(1).to(2, 3).drop();
         try
         {
             cluster.get(1).runOnInstance(() -> DatabaseDescriptor.setRangeRpcTimeout(2000));

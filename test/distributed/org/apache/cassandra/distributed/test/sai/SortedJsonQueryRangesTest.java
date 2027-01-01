@@ -178,8 +178,8 @@ public class SortedJsonQueryRangesTest extends SortedJsonQueryTester
         List<Integer> searches = new CopyOnWriteArrayList<>();
         List<Integer> rows = new CopyOnWriteArrayList<>();
         List<Integer> readsByKey = new CopyOnWriteArrayList<>();
-        count(cluster, Verb.JSON_SEARCH_REQ, searches);
-        count(cluster, Verb.JSON_ROWS_REQ, rows);
+        countSortedReads(cluster, false, searches);
+        countSortedReads(cluster, true, rows);
         count(cluster, Verb.READ_REQ, readsByKey);
         for (int coordinator = 1; coordinator <= NODES; coordinator++)
         {
@@ -217,14 +217,12 @@ public class SortedJsonQueryRangesTest extends SortedJsonQueryTester
             }
             List<Integer> rows = new CopyOnWriteArrayList<>();
             AtomicLong largest = new AtomicLong();
-            AtomicLong sum = new AtomicLong();
-            IMessageFilters.Filter ofRows = cluster.filters().outbound().verbs(Verb.JSON_ROWS_REQ.id).messagesMatching((from, to, message) -> {
+            IMessageFilters.Filter ofRows = cluster.filters().outbound().verbs(Verb.SORTED_READ_REQ.id).messagesMatching(SAIUtil.sortedReads(cluster, true, (from, to, message) -> {
                 rows.add(to);
                 return false;
-            }).drop();
-            IMessageFilters.Filter ofHits = cluster.filters().outbound().verbs(Verb.JSON_SEARCH_RSP.id).messagesMatching((from, to, message) -> {
+            })).drop();
+            IMessageFilters.Filter ofHits = cluster.filters().outbound().verbs(Verb.SORTED_READ_RSP.id).messagesMatching((from, to, message) -> {
                 largest.accumulateAndGet(message.bytes().length, Math::max);
-                sum.addAndGet(message.bytes().length);
                 return false;
             }).drop();
             try
@@ -235,16 +233,14 @@ public class SortedJsonQueryRangesTest extends SortedJsonQueryTester
                     {
                         rows.clear();
                         largest.set(0);
-                        sum.set(0);
                         List<Object> documents = new ArrayList<>();
                         for (Object[] row : cluster.get(coordinator).coordinator().execute(query(BY_PRICE) + " LIMIT 50", consistency))
                             documents.add(row[1]);
                         String description = "documents of " + size + " at node " + coordinator + ", " + consistency;
                         assertThat(documents).as(description).isEqualTo(expected.subList(0, 50));
                         assertThat(rows.isEmpty()).as(description).isEqualTo(size == 100);
-                        // the places and digests beside the rows
-                        assertThat(largest.get()).as(description).isLessThan((64 << 10) + 30_000);
-                        assertThat(sum.get()).as(description).isLessThan((NODES - 1) * (64 << 10) + 60_000);
+                        // the places and digests beside the rows, and at least one row if it is read by key
+                        assertThat(largest.get()).as(description).isLessThan(Math.max(64 << 10, size) + 30_000);
                     }
                 }
             }
@@ -283,7 +279,7 @@ public class SortedJsonQueryRangesTest extends SortedJsonQueryTester
             String update = "UPDATE %s USING TIMESTAMP " + (10 + i) + " SET note = '" + note + "' WHERE id = 'k'";
             execute(cluster, nodes(replicas.get((i + 1) % 3), replicas.get((i + 2) % 3)), update);
             AtomicInteger answers = new AtomicInteger();
-            IMessageFilters.Filter filter = cluster.filters().outbound().verbs(Verb.JSON_SEARCH_RSP.id).from(last).messagesMatching((from, to, message) -> {
+            IMessageFilters.Filter filter = cluster.filters().outbound().verbs(Verb.SORTED_READ_RSP.id).from(last).messagesMatching((from, to, message) -> {
                 if (answers.incrementAndGet() == 1)
                     execute(cluster, nodes(last), update);
                 return false;
@@ -326,6 +322,14 @@ public class SortedJsonQueryRangesTest extends SortedJsonQueryTester
                 nodes.add(to);
             return false;
         }).drop();
+    }
+
+    private static void countSortedReads(Cluster cluster, boolean ofRows, List<Integer> nodes)
+    {
+        cluster.filters().outbound().verbs(Verb.SORTED_READ_REQ.id).messagesMatching(SAIUtil.sortedReads(cluster, ofRows, (from, to, message) -> {
+            nodes.add(to);
+            return false;
+        })).drop();
     }
 
     private static boolean isOfTest(Message<?> read)

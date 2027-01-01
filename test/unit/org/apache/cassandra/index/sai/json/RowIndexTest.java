@@ -52,6 +52,7 @@ import com.datastax.driver.core.Statement;
 import com.google.common.net.InetAddresses;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.PageLimit;
@@ -793,7 +794,7 @@ public class RowIndexTest extends JsonIndexTester
                                                          .actions().doThrow(RuntimeException.class, Expression.quote("stopped")))
                                        .build();
             Injections.inject(stop);
-            assertThatThrownBy(() -> execute(sort)).hasStackTraceContaining("stopped");
+            assertThatThrownBy(() -> execute(sort)).isInstanceOf(ReadFailureException.class);
             stop.disable();
             assertThat(execute(sort)).hasSize(5);
             barrier.countDown();

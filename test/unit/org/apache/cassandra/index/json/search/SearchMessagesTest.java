@@ -19,27 +19,24 @@ package org.apache.cassandra.index.json.search;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.util.BitSet;
-import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 
 import org.junit.Test;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
-import org.apache.cassandra.db.ReadExecutionController;
-import org.apache.cassandra.db.ReadResponse;
+import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReplicatedRanges;
-import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.SortedReadCommand;
 import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.JsonCQLTester;
+import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.ScanningJsonIndex;
 import org.apache.cassandra.index.json.text.ChosenWords;
 import org.apache.cassandra.index.json.text.RankedText;
-import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.json.text.TextStatistics;
 import org.apache.cassandra.io.IVersionedSerializer;
@@ -82,65 +79,52 @@ public class SearchMessagesTest extends JsonCQLTester
         createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
         String index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, brand'}");
         execute("INSERT INTO %s (id, doc) VALUES ('a', '{\"title\": \"red shoes\"}')");
-        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand("SELECT * FROM %s WHERE expr(" + index + ", '{\"query\":{\"match\":{\"title\":\"red\"}}}')");
-        ReadResponse row;
-        try (ReadExecutionController controller = command.executionController();
-             UnfilteredPartitionIterator partitions = command.executeLocally(controller))
-        {
-            row = command.createResponse(partitions, controller.getRepairedDataInfo());
-        }
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand("SELECT * FROM %s WHERE expr(" + index + ", '{\"query\":{\"match_bool_prefix\":{\"title\":{\"query\":\"red sho\",\"max_expansions\":2}}}}') LIMIT 10");
         DecoratedKey key = command.metadata().partitioner.decorateKey(ByteBufferUtil.bytes("a"));
         SortedPlace place = new SortedPlace(SortedPlace.scoreKey(1.5f), RowKey.of(key));
         DecoratedKey other = command.metadata().partitioner.decorateKey(ByteBufferUtil.bytes("b"));
         Range<PartitionPosition> range = key.compareTo(other) < 0 ? new Range<>(key, other) : new Range<>(other, key);
 
-        try (TextPaths paths = new TextPaths(List.of(new TextPaths.Definition("title", null, null), new TextPaths.Definition("brand", null, null))))
-        {
-            TextQuery query = paths.query("red sho", Map.of("title", 1f, "brand", 2f), new TextQuery.Options(false, 0, 0, true, 2));
-            TextStatistics statistics = new TextStatistics(query);
-            for (String term : new String[]{ "shoe", "shoes", "shop", "shovel" })
-                statistics.addTerm(1, term.getBytes(StandardCharsets.UTF_8), 0, 3);
-            RankedText ranked = RankedText.of(query, statistics, false);
-            assertThat(ranked.hasChosenWords(1)).isTrue();
+        JsonExpression expression = AbstractJsonIndex.expression(command);
+        TextQuery query = expression.query().sort().search();
+        TextStatistics statistics = new TextStatistics(query);
+        for (String term : new String[]{ "shoe", "shoes", "shop", "shovel" })
+            statistics.addTerm(1, term.getBytes(StandardCharsets.UTF_8), 0, 3);
+        RankedText ranked = RankedText.of(query, statistics, false);
+        assertThat(ranked.hasChosenWords(1)).isTrue();
 
-            for (RankedText weights : new RankedText[]{ ranked, ranked.withOtherWords() })
+        for (RankedText weights : new RankedText[]{ ranked, ranked.withOtherWords() })
+        {
+            JsonOrder order = new JsonOrder(expression.withRankedText(weights), 20, 4);
+            for (boolean mayRefuse : new boolean[]{ false, true })
             {
-                for (boolean mayRefuse : new boolean[]{ false, true })
-                {
-                    SearchRequest request = new SearchRequest(command, Collections.singletonList(range), place, weights, 20, 4, 7, 300,
-                                                              BitSet.valueOf(new long[]{ 1 }), 5000, true, mayRefuse);
-                    assertThat(check(request, SearchRequest.serializer).mayRefuse).isEqualTo(mayRefuse);
-                }
+                SortedReadCommand read = SortedReadCommand.hitsOfRanges(command, command.dataRange(), null, null, 5, place, 5000, VERSION, 7).withOrder(order, mayRefuse);
+                SortedReadCommand received = (SortedReadCommand) check(read, ReadCommand.serializer);
+                assertThat(received.mayRefuse()).isEqualTo(mayRefuse);
+                assertThat(received.slots()).isEqualTo(read.slots());
+                assertThat(((JsonOrder) received.order()).fewRows).isEqualTo(20);
+                assertThat(((JsonOrder) received.order()).foundWords).isEqualTo(4);
             }
-            check(new SearchBatch(Collections.singletonList(new SearchBatch.Hit(place, ByteBufferUtil.bytes("digest"), null)), true, 300), SearchBatch.serializer);
-            RowsRequest rows = check(new RowsRequest(command, List.of(place.key, place.key), 7, 300), RowsRequest.serializer);
-            assertThat(rows.keys).containsExactly(place.key, place.key);
-            assertThat(rows.page).isEqualTo(7);
-            assertThat(rows.usedSteps).isEqualTo(300);
-            assertThat(rows.read(place.key).nowInSec()).isEqualTo(command.nowInSec());
-            assertThat(rows.read(place.key).columnFilter()).isEqualTo(command.columnFilter());
-            check(new SearchBatch(List.of(new SearchBatch.Hit(place, null, row), new SearchBatch.Hit(place, ByteBufferUtil.bytes("digest"), null)), false, 1), SearchBatch.serializer);
-            check(new SearchStop(42), SearchStop.serializer);
-            check(new RowsBatch(Collections.singletonList(row), 300), RowsBatch.serializer);
-            for (StatisticsRequest.Question question : StatisticsRequest.Question.values())
-            {
-                if (question == StatisticsRequest.Question.EXACT_COUNT)
-                {
-                    StatisticsRequest count = new StatisticsRequest(command, false, question, null, null, List.of(range), null, 7, 300, false);
-                    assertThat(check(count, StatisticsRequest.serializer).ranges).containsExactly(range);
-                    continue;
-                }
-                RankedText known = question == StatisticsRequest.Question.WORDS ? ranked : null;
-                check(new StatisticsRequest(command, true, question, known, null, null, null, 7, 300, true), StatisticsRequest.serializer);
-                check(new StatisticsRequest(command, true, question, known, new NamedPartitions(List.of(key, other)), null, null, 7, 300, false), StatisticsRequest.serializer);
-                ReplicatedRanges replicated = new ReplicatedRanges();
-                replicated.add(key.getToken().minValue(), key.getToken());
-                StatisticsRequest ofRanges = new StatisticsRequest(command, true, question, known, null, null, replicated, 7, 300, false);
-                assertThat(check(ofRanges, StatisticsRequest.serializer).replicated).isEqualTo(replicated);
-            }
-            check(new StatisticsAnswer(300, 5, statistics, null), StatisticsAnswer.serializer);
-            check(new StatisticsAnswer(300, 0, null, chosenWords()), StatisticsAnswer.serializer);
         }
+        check(new SearchStop(42), SearchStop.serializer);
+        for (StatisticsRequest.Question question : StatisticsRequest.Question.values())
+        {
+            if (question == StatisticsRequest.Question.EXACT_COUNT)
+            {
+                StatisticsRequest count = new StatisticsRequest(command, false, question, null, null, List.of(range), null, 7, 300, false);
+                assertThat(check(count, StatisticsRequest.serializer).ranges).containsExactly(range);
+                continue;
+            }
+            RankedText known = question == StatisticsRequest.Question.WORDS ? ranked : null;
+            check(new StatisticsRequest(command, true, question, known, null, null, null, 7, 300, true), StatisticsRequest.serializer);
+            check(new StatisticsRequest(command, true, question, known, new NamedPartitions(List.of(key, other)), null, null, 7, 300, false), StatisticsRequest.serializer);
+            ReplicatedRanges replicated = new ReplicatedRanges();
+            replicated.add(key.getToken().minValue(), key.getToken());
+            StatisticsRequest ofRanges = new StatisticsRequest(command, true, question, known, null, null, replicated, 7, 300, false);
+            assertThat(check(ofRanges, StatisticsRequest.serializer).replicated).isEqualTo(replicated);
+        }
+        check(new StatisticsAnswer(300, 5, statistics, null), StatisticsAnswer.serializer);
+        check(new StatisticsAnswer(300, 0, null, chosenWords()), StatisticsAnswer.serializer);
     }
 
     private static ChosenWords chosenWords() throws IOException
