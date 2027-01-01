@@ -415,14 +415,14 @@ public final class MemoryText implements TextSource, RowText
         int offset = offset(number);
         int end = record[offset + END_OF_ROWS];
         int limit = record[offset + LIMIT];
-        // the address of the next slice is written over its length
-        int length = end == 0 ? firstSlice(positions != null) : Math.min(LONGEST_SLICE, 2 * readInt(limit));
         int difference = row - record[offset + LAST_ROW];
         int ofPositions = positions == null ? 0 : positionSpace(positions, place, frequency);
         // an entry with positions has one more bit, and can have a frequency of 1
         int inEntry = positions == null ? difference : 2 * difference;
         if (end == 0 || limit - end < MAX_ENTRY_BYTES + ofPositions && limit - end < entryBytes(inEntry, frequency) + ofPositions)
         {
+            // the address of the next slice is written over its length. Only read here, as it is rarely in the cache
+            int length = end == 0 ? firstSlice(positions != null) : Math.min(LONGEST_SLICE, 2 * readInt(limit));
             int slice = allocate(length);
             int next = slice + length - Integer.BYTES;
             writeInt(next, length);
