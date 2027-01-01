@@ -87,6 +87,7 @@ import org.apache.cassandra.utils.NullableSerializer;
 
 import static accord.utils.Property.qt;
 import static accord.utils.SortedArrays.Search.FAST;
+import static org.apache.cassandra.db.SerializationHeader.StableHeaderSerializer.STABLE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -363,7 +364,7 @@ public class TxnUpdateTest
     {
         List<ByteBuffer> result = new ArrayList<>();
         for (Fragment fragment : fragments)
-            result.add(Fragment.FragmentSerializer.serialize(fragment, tables, Version.LATEST));
+            result.add(Fragment.FragmentSerializer.serialize(fragment, tables, Version.LATEST, false));
         Collections.sort(result);
         return result;
     }
@@ -396,11 +397,11 @@ public class TxnUpdateTest
             Fragment expected = fragment(tables).next(rs);
             try (DataOutputBuffer out = new DataOutputBuffer())
             {
-                Fragment.serializer.serialize(expected, metadatas, out, Version.LATEST);
-                assertThat((long) out.getLength()).isEqualTo(Fragment.serializer.serializedSize(expected, metadatas, Version.LATEST));
+                Fragment.serializer.serialize(expected, metadatas, out, Version.LATEST, false);
+                assertThat((long) out.getLength()).isEqualTo(Fragment.serializer.serializedSize(expected, metadatas, Version.LATEST, false));
                 try (DataInputBuffer in = new DataInputBuffer(out.buffer(), false))
                 {
-                    Fragment actual = Fragment.serializer.deserialize(expected.key, metadatas, in, Version.LATEST);
+                    Fragment actual = Fragment.serializer.deserialize(expected.key, metadatas, in, Version.LATEST, STABLE);
                     assertThat(actual).isEqualTo(expected);
                     assertThat(actual.timestampOrTtl()).isEqualTo(expected.timestampOrTtl());
                 }
@@ -441,7 +442,7 @@ public class TxnUpdateTest
             out.writeUnsignedVInt(-2L - Attributes.MAX_TTL);
             try (DataInputBuffer in = new DataInputBuffer(out.buffer(), false))
             {
-                assertThatThrownBy(() -> Fragment.serializer.deserialize(fragment.key, metadatas, in, Version.LATEST)).isInstanceOf(IOException.class);
+                assertThatThrownBy(() -> Fragment.serializer.deserialize(fragment.key, metadatas, in, Version.LATEST, STABLE)).isInstanceOf(IOException.class);
             }
         }
     }

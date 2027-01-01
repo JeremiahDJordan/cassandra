@@ -95,7 +95,7 @@ public class TxnWriteTimeOffsetTest
 
     private static TableMetadata metadata;
     private static TableMetadatas tables;
-    private static ColumnMetadata s, ss, v, w, m;
+    private static ColumnMetadata s, ss, v, w, m, n;
 
     @BeforeClass
     public static void setup()
@@ -113,6 +113,7 @@ public class TxnWriteTimeOffsetTest
                                 .addRegularColumn("v", Int32Type.instance)
                                 .addRegularColumn("w", Int32Type.instance)
                                 .addRegularColumn("m", MapType.getInstance(Int32Type.instance, Int32Type.instance, true))
+                                .addRegularColumn("n", MapType.getInstance(Int32Type.instance, Int32Type.instance, true))
                                 .build();
         tables = TableMetadatas.of(metadata);
         s = column("s");
@@ -120,6 +121,7 @@ public class TxnWriteTimeOffsetTest
         v = column("v");
         w = column("w");
         m = column("m");
+        n = column("n");
         assertEquals(Cell.MAX_DELETION_TIME, CellData.getVersionedMaxDeletiontionTime());
         assertTrue(TxnWrite.canDecodeNowInSecWithOffset(NOW_IN_SEC));
     }
@@ -159,6 +161,16 @@ public class TxnWriteTimeOffsetTest
         PartitionUpdate.Builder builder = builder();
         builder.addPartitionDeletion(DeletionTime.build(5, 9));
         check(TxnWrite.Fragment.normaliseBaseUpdateTimes(builder.build()));
+    }
+
+    @Test
+    public void testDeletionOfOneCollection() throws IOException
+    {
+        PartitionUpdate offset = check(normalisedRow(r -> {
+            r.addComplexDeletion(m, DeletionTime.build(5, 9));
+            r.addCell(BufferCell.live(n, 5, i(1), CellPath.create(i(1))));
+        }));
+        assertTrue(offset.rowIterator().next().getComplexColumnData(n).complexDeletion().isLive());
     }
 
     @Test
@@ -246,6 +258,7 @@ public class TxnWriteTimeOffsetTest
         PartitionUpdate rebased = rebase(roundTrip(normalised, STABLE));
         PartitionUpdate offset = roundTrip(normalised, new TxnWrite.TimeOffsetHeaderDeserializer(TIMESTAMP, NOW_IN_SEC));
         assertEquivalent(rebased, offset);
+        assertEquivalent(rebased, rebase(roundTrip(normalised, new TxnWrite.TimeOffsetHeaderDeserializer(TIMESTAMP, TxnWrite.ENCODED_NOW_IN_SEC))));
         assertBoundTo(rebased, TIMESTAMP, NOW_IN_SEC);
         return offset;
     }
@@ -255,7 +268,7 @@ public class TxnWriteTimeOffsetTest
         int version = Version.LATEST.messageVersion();
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            PartitionUpdate.serializer.serializeWithoutKey(update, tables, out, version);
+            PartitionUpdate.serializer.serializeWithoutKey(update, tables, out, version, TxnWrite.NORMALISED);
             try (DataInputBuffer in = new DataInputBuffer(out.buffer(), false))
             {
                 return PartitionUpdate.serializer.deserialize(PartitionKey.of(update), tables, in, version, FROM_REMOTE, headerSerializer, null);
@@ -375,15 +388,17 @@ public class TxnWriteTimeOffsetTest
                 row.addCell(randomCell(rs, column, i(rs.nextInt()), null));
         }
 
-        ColumnMetadata complex = isStatic ? ss : m;
-        if (rs.decide(0.3f))
-            row.addComplexDeletion(complex, randomDeletionTime(rs));
-        int elementCount = rs.nextInt(4);
-        TreeSet<Integer> elements = new TreeSet<>();
-        while (elements.size() < elementCount)
-            elements.add(rs.nextInt(10));
-        for (int element : elements)
-            row.addCell(randomCell(rs, complex, isStatic ? ByteBufferUtil.EMPTY_BYTE_BUFFER : i(rs.nextInt()), CellPath.create(i(element))));
+        for (ColumnMetadata complex : isStatic ? new ColumnMetadata[] { ss } : new ColumnMetadata[] { m, n })
+        {
+            if (rs.decide(0.3f))
+                row.addComplexDeletion(complex, randomDeletionTime(rs));
+            int elementCount = rs.nextInt(4);
+            TreeSet<Integer> elements = new TreeSet<>();
+            while (elements.size() < elementCount)
+                elements.add(rs.nextInt(10));
+            for (int element : elements)
+                row.addCell(randomCell(rs, complex, isStatic ? ByteBufferUtil.EMPTY_BYTE_BUFFER : i(rs.nextInt()), CellPath.create(i(element))));
+        }
 
         return row.build();
     }

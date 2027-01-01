@@ -1968,6 +1968,14 @@ Upgrading
       Before, only the last function was used, and the rows were grouped by the plain values of c1. These were too
       many groups if the function returns the same for several of the values, and the right ones otherwise.
       GROUP BY k, c1, floor(c2, 1h) returns the same groups as before.
+    - Accord now applies all writes to a column that was dropped and added again. Before, such writes succeeded, but
+      values and deletions were lost, and the column kept its previous value or stayed null. This affected the writes
+      that Accord executes on tables with transactional_mode full or mixed_reads, with or without BEGIN TRANSACTION or
+      a condition, however long ago the column was dropped. Only writes USING TIMESTAMP, appends to lists and values
+      that a transaction reads were applied. Tables that have a column of the same name in
+      system_schema.dropped_columns and in system_schema.columns are affected. What was lost never reached a replica
+      and can't be recovered, so the writes and deletions have to be repeated. Don't write to such columns until every
+      node runs this version, as older nodes still lose the writes, and replicas can then differ.
     - A conditional batch that deletes a partition or a range of rows and also writes in it now deletes what it writes
       there, as the same batch without conditions does, because all statements of a batch have the same timestamp, at
       which a deletion wins, in whatever order they are listed. Before, such a batch kept what it wrote, except on
