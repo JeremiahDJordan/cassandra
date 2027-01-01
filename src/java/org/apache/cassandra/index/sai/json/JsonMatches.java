@@ -31,6 +31,7 @@ import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.UnorderedSearch;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.search.PageLimit;
+import org.apache.cassandra.index.sai.disk.json.KeyLookups;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 
@@ -95,7 +96,9 @@ final class JsonMatches implements UnorderedSearch
      */
     private List<SegmentCondition> conditions(FilterConditions filter, @Nullable PageLimit ofCount)
     {
-        MarkedMatches marked = ofCount == null || count != null ? null : MarkedMatches.countFirst(group, query, expression, ranges, ofCount, view, filter, work);
+        // a page of few rows is often all of them, and its rows are found in the order of the page
+        boolean isPageFirst = ofCount == null || count != null || KeyLookups.count(filter.conditions) <= KeyLookups.MAX_CHEAP_LOOKUPS;
+        MarkedMatches marked = isPageFirst ? null : MarkedMatches.countFirst(group, query, expression, ranges, ofCount, view, filter, work);
         if (marked == null)
             return filter.conditions;
         count = marked.count();
