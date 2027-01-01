@@ -51,6 +51,7 @@ import org.apache.cassandra.index.json.InternalSearch;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.JsonTableModel.Query;
 import org.apache.cassandra.index.json.JsonTableModel.Write;
+import org.apache.cassandra.index.json.MemtableSwitch;
 import org.apache.cassandra.index.json.RandomJsonTable;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
@@ -611,6 +612,44 @@ public class TotalHitsTest extends JsonIndexTester
             assertThat(page.rows).as(condition).isNotEmpty();
         }
         assertThat(countedFromLists()).isEqualTo(before);
+    }
+
+    /**
+     * The page and its number come from one view, and neither waits for the write that holds up the switch.
+     */
+    @Test
+    public void testNumberDuringAMemtableSwitch() throws Exception
+    {
+        startJMXServer();
+        createMBeanServerConnection();
+        for (boolean isOfRows : new boolean[]{ false, true })
+        {
+            if (isOfRows)
+                createRows();
+            else
+                createDocuments();
+            String insert = formatQuery(isOfRows ? "INSERT INTO %s (pk, price) VALUES (#, ?)" : "INSERT INTO %s (id, doc) VALUES ('k#', '{\"price\": ?}')");
+            for (int i = 1000; i <= 1400; i++)
+            {
+                // the last one is in the memtable that is switched
+                if (i == 1400)
+                    flush();
+                execute(insert.replace("#", "" + i).replace("?", "" + i % 2));
+            }
+            String query = cql("", "\"query\": {\"bool\": {\"filter\": [{\"range\": {\"price\": {\"lt\": 2}}}, {\"exists\": {\"field\": \"price\"}}]}}, \"track_total_hits\": true", " LIMIT 5");
+            long matches = search(query).total();
+            try (MemtableSwitch memtables = new MemtableSwitch(getCurrentColumnFamilyStore()))
+            {
+                execute(insert.replace("#", "1400").replace("?", "1"));
+                execute(insert.replace("#", "1401").replace("?", "1"));
+                memtables.writeToOld(insert.replace("#", "1001").replace("?", "0"));
+                long before = countedFromLists();
+                Answer page = search(query);
+                assertThat(page.total()).isEqualTo(matches + 1);
+                assertThat(page.rows).hasSize(5);
+                assertThat(countedFromLists() - before).as("rows: " + isOfRows).isOne();
+            }
+        }
     }
 
     private long countedFromLists() throws Exception

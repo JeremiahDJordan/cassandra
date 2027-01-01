@@ -410,7 +410,7 @@ public class WholeRowsTest extends JsonIndexTester
             execute("INSERT INTO %s (id, a) VALUES (?, ?)", id, id);
         flush();
         Injections.Barrier barrier = Injections.newBarrier("hold_count", 2, false)
-                                               .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexGroup.class).onMethod("viewForComparison").atEntry())
+                                               .add(InvokePointBuilder.newInvokePoint().onClass(JsonCount.class).onMethod("run").atInvoke("view"))
                                                .build();
         Injections.inject(barrier);
         String count = "SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": {\"$exists\": false}}}')";

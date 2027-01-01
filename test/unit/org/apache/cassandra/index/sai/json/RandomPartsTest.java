@@ -32,6 +32,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import javax.annotation.Nullable;
 
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -52,6 +53,7 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.index.json.MemtableSwitch;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.inject.Injections;
@@ -109,6 +111,10 @@ public class RandomPartsTest extends JsonIndexTester
     private boolean purges;
     private int maxTime = 9;
     private int maxColumns = 4;
+    private boolean isSwitching;
+    /** During the last round, if there is one. */
+    @Nullable
+    private MemtableSwitch memtables;
     /** Whether all writes of a round are values of the first column, take it away, or write the other one, each later than the ones before. A compaction can purge a deletion then. */
     private Kind kind = Kind.ANY;
 
@@ -172,6 +178,16 @@ public class RandomPartsTest extends JsonIndexTester
         maxColumns = 2;
         for (long seed = System.nanoTime(); System.nanoTime() < end; seed++)
             check(seed, true, false);
+    }
+
+    /**
+     * The last parts are in two memtables, and writes come to both of them between the searches.
+     */
+    @Test
+    public void testDuringAMemtableSwitch() throws Throwable
+    {
+        isSwitching = true;
+        checkForSomeTime(true, false);
     }
 
     /**
@@ -255,8 +271,8 @@ public class RandomPartsTest extends JsonIndexTester
                         write(write, parts, whole);
                     }
                 }
-                // while the memtable has parts of the same rows
-                if (random.nextInt(4) == 0)
+                // while the memtable has parts of the same rows; during a switch each flush waits for its end
+                if (random.nextInt(4) == 0 && memtables == null)
                 {
                     importWrites(steps, whole, others, othersTable);
                     for (int i = 0; i < searches / 8; i++)
@@ -268,6 +284,15 @@ public class RandomPartsTest extends JsonIndexTester
                     {
                         flushed = flushSlowly();
                         addStep(steps, "-- a flush begins");
+                    }
+                    continue;
+                }
+                if (isSwitching && round >= rounds - 2)
+                {
+                    if (round == rounds - 2)
+                    {
+                        memtables = new MemtableSwitch(getCurrentColumnFamilyStore());
+                        addStep(steps, "-- a switch begins");
                     }
                     continue;
                 }
@@ -301,12 +326,24 @@ public class RandomPartsTest extends JsonIndexTester
                 }
             }
             for (int i = 0; i < searches && !(isFlushing && (flushed == null || flushed.isDone())); i++)
+            {
+                if (isSwitching && random.nextInt(4) == 0)
+                {
+                    int id = random.nextInt(IDS);
+                    String write = write() + id;
+                    steps.computeIfAbsent(id, key -> new ArrayList<>()).add(write.replace("#T", "t"));
+                    write(write, parts, whole);
+                }
                 compareSearch(seed, whole, wholeIndex, parts, steps);
+            }
         }
         finally
         {
             if (flushed != null)
                 flushed.join();
+            if (memtables != null)
+                memtables.close();
+            memtables = null;
             Injections.deleteAll();
         }
     }
@@ -533,7 +570,10 @@ public class RandomPartsTest extends JsonIndexTester
         {
             try
             {
-                execute(write.replace("#T", table));
+                if (memtables != null && table == tables[0] && random.nextBoolean())
+                    memtables.writeToOld(write.replace("#T", table));
+                else
+                    execute(write.replace("#T", table));
             }
             catch (InvalidRequestException e)
             {

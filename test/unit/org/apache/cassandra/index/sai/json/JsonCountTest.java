@@ -22,7 +22,10 @@ import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.After;
@@ -38,6 +41,7 @@ import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.JsonSAITester;
+import org.apache.cassandra.index.json.MemtableSwitch;
 import org.apache.cassandra.index.json.matcher.JsonMatcher;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.sai.disk.json.MemorySegment;
@@ -107,6 +111,178 @@ public class JsonCountTest extends JsonSAITester
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() +
                             "' WITH OPTIONS = " + options);
+    }
+
+    /**
+     * A write holds up the switch of the memtables for as long as the count takes, which has too many rows to read them.
+     */
+    @Test
+    public void testCountDuringAMemtableSwitch()
+    {
+        createWithOptions("{}");
+        for (int i = 0; i < 400; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"n\": " + i % 2 + '}');
+        flush();
+        execute("INSERT INTO %s (id, doc) VALUES ('last', '{\"n\": 1}')");
+        try (MemtableSwitch memtables = new MemtableSwitch(getCurrentColumnFamilyStore()))
+        {
+            assertCount("{\"n\": 1}", 201, 0);
+            execute("INSERT INTO %s (id, doc) VALUES ('last', '{\"n\": 0}')");
+            execute("INSERT INTO %s (id, doc) VALUES ('next', '{\"n\": 1}')");
+            memtables.writeToOld(formatQuery("INSERT INTO %s (id, doc) VALUES ('k0', '{\"n\": 1}')"));
+            assertCount("{\"n\": 1}", 202, 0);
+        }
+        assertCount("{\"n\": 1}", 202, 0);
+    }
+
+    /**
+     * The search has its memtables and SSTables, but hasn't compared them yet, when the old memtable is flushed and given up.
+     */
+    @Test
+    public void testFlushOfTheOldMemtableDuringASearch() throws Throwable
+    {
+        for (boolean isOfRows : new boolean[]{ false, true })
+        {
+            settings.set(CassandraRelevantProperties.JSON_INDEX_ROWS, isOfRows);
+            for (String search : List.of("SELECT id FROM %s WHERE expr(#, '{\"filter\": {\"n\": {\"$gte\": 0}}}') LIMIT 50",
+                                         "SELECT id FROM %s WHERE expr(#, '{\"filter\": {\"n\": {\"$gte\": 0}}, \"sort\": {\"n\": -1}}') LIMIT 50",
+                                         "SELECT count(*) FROM %s WHERE expr(#, '{\"filter\": {\"n\": {\"$gte\": 0}}}')"))
+            {
+                createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, n int, m int)");
+                disableCompaction();
+                index = createIndex("CREATE CUSTOM INDEX ON %s (" + (isOfRows ? "" : "doc") + ") USING '" + JsonIndex.class.getName() + '\'');
+                String insert = formatQuery("INSERT INTO %s (id, doc, n) VALUES ('k#', '{\"n\": ?}', ?)");
+                for (int i = 0; i < 10; i++)
+                    execute(insert.replace("#", "" + i).replace("?", "" + i));
+                String query = formatQuery(search.replace("#", index));
+                CompletableFuture<UntypedResultSet> found;
+                Injections.Hold hold = Injections.newHold("search_with_its_memtables")
+                                                 .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexView.class).onMethod("complete").atExit())
+                                                 .build();
+                try (MemtableSwitch memtables = new MemtableSwitch(getCurrentColumnFamilyStore()))
+                {
+                    execute(insert.replace("#", "1").replace("?", "20"));
+                    execute("DELETE FROM %s WHERE id = 'k2'");
+                    execute(insert.replace("#", "10").replace("?", "10"));
+                    memtables.writeToOld(insert.replace("#", "3").replace("?", "30"));
+                    Injections.inject(hold);
+                    found = CompletableFuture.supplyAsync(() -> executeFormattedQuery(query));
+                    hold.awaitHeld();
+                }
+                assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(1);
+                // later ones aren't in the search
+                execute(insert.replace("#", "11").replace("?", "11"));
+                hold.release();
+                UntypedResultSet rows = found.get(1, TimeUnit.MINUTES);
+                if (search.contains("count"))
+                    assertRows(rows, row(10L));
+                else if (search.contains("sort"))
+                    assertRows(rows, row("k3"), row("k1"), row("k10"), row("k9"), row("k8"), row("k7"), row("k6"), row("k5"), row("k4"), row("k0"));
+                else
+                    assertRowsIgnoringOrder(rows, row("k3"), row("k1"), row("k10"), row("k9"), row("k8"), row("k7"), row("k6"), row("k5"), row("k4"), row("k0"));
+            }
+        }
+    }
+
+    /**
+     * A row is written to the old memtable and then updated in the new one, after the search has taken the rows of one of them.
+     */
+    @Test
+    public void testRowOfBothMemtablesOfASwitch() throws Throwable
+    {
+        settings.set(CassandraRelevantProperties.JSON_INDEX_ROWS, true);
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, n int, m int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + '\'');
+        execute("INSERT INTO %s (id, n, m) VALUES ('a', 1, 1)");
+        String withoutN = formatQuery("SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {\"n\": {\"$exists\": false}}}')");
+        Injections.Hold hold = Injections.newHold("search_with_one_memtable")
+                                         .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexView.class).onMethod("add").atExit())
+                                         .build();
+        try (MemtableSwitch memtables = new MemtableSwitch(getCurrentColumnFamilyStore()))
+        {
+            execute("INSERT INTO %s (id, n, m) VALUES ('b', 1, 1)");
+            Injections.inject(hold);
+            CompletableFuture<UntypedResultSet> found = CompletableFuture.supplyAsync(() -> executeFormattedQuery(withoutN));
+            try
+            {
+                hold.awaitHeld();
+                memtables.writeToOld(formatQuery("INSERT INTO %s (id, n, m) VALUES ('k', 1, 1)"));
+                execute("UPDATE %s SET m = 2 WHERE id = 'k'");
+            }
+            finally
+            {
+                hold.release();
+            }
+            assertRows(found.get(1, TimeUnit.MINUTES), row(0L));
+            for (String id : List.of("a", "b", "k"))
+                assertRows(execute("SELECT id FROM %s WHERE id = ? AND expr(" + index + ", '{\"filter\": {\"n\": 1}}')", id), row(id));
+            assertRows(execute("SELECT m FROM %s WHERE id = 'k' AND expr(" + index + ", '{\"filter\": {\"n\": 1}}')"), row(2));
+        }
+    }
+
+    /**
+     * Rows move from one memtable to the next and to SSTables, and the old memtable still gets writes. All of them match at any time.
+     */
+    @Test
+    public void testCountsBesideMemtableSwitches() throws Exception
+    {
+        for (boolean isOfRows : new boolean[]{ false, true })
+        {
+            settings.set(CassandraRelevantProperties.JSON_INDEX_ROWS, isOfRows);
+            createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, n int, m int)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s (" + (isOfRows ? "" : "doc") + ") USING '" + JsonIndex.class.getName() + '\'');
+            String insert = formatQuery("INSERT INTO %s (id, doc, n, m) VALUES ('#', '{\"n\": 1, \"m\": 1}', 1, 1)");
+            String update = formatQuery(isOfRows ? "UPDATE %s SET m = 2 WHERE id = '#'" : "INSERT INTO %s (id, doc) VALUES ('#', '{\"n\": 1, \"m\": 2}')");
+            int keys = 40;
+            for (int key = 0; key < keys; key++)
+                execute(insert.replace("#", "k" + key));
+            AtomicInteger started = new AtomicInteger(keys);
+            AtomicInteger written = new AtomicInteger(keys);
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            List<CompletableFuture<?>> jobs = new ArrayList<>();
+            // the common pool can have fewer threads
+            ExecutorService executor = Executors.newFixedThreadPool(4);
+            jobs.add(CompletableFuture.runAsync(() -> {
+                while (System.nanoTime() < end)
+                {
+                    try (MemtableSwitch memtables = new MemtableSwitch(getCurrentColumnFamilyStore()))
+                    {
+                        for (int i = 0; i < 20; i++)
+                        {
+                            memtables.writeToOld(update.replace("#", "k" + i));
+                            Uninterruptibles.sleepUninterruptibly(1, TimeUnit.MILLISECONDS);
+                        }
+                    }
+                }
+            }, executor));
+            jobs.add(CompletableFuture.runAsync(() -> {
+                for (int i = 0; System.nanoTime() < end; i++)
+                {
+                    execute(update.replace("#", "k" + i % keys));
+                    if (i % 10 == 0)
+                    {
+                        execute(insert.replace("#", "k" + started.getAndIncrement()));
+                        written.incrementAndGet();
+                    }
+                    Uninterruptibles.sleepUninterruptibly(200, TimeUnit.MICROSECONDS);
+                }
+            }, executor));
+            for (String filter : List.of("{\"n\": 1}", "{\"m\": {\"$gt\": 0}}"))
+            {
+                jobs.add(CompletableFuture.runAsync(() -> {
+                    while (System.nanoTime() < end)
+                    {
+                        long least = written.get();
+                        assertThat(count(filter)).as(filter).isGreaterThanOrEqualTo(least).isLessThanOrEqualTo(started.get());
+                    }
+                }, executor));
+            }
+            executor.shutdown();
+            CompletableFuture.allOf(jobs.toArray(CompletableFuture[]::new)).get(1, TimeUnit.MINUTES);
+            assertThat(count("{\"n\": 1}")).isEqualTo(written.get());
+        }
     }
 
     private long metric(String name)
