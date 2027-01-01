@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.Future;
 
 import org.junit.After;
 import org.junit.Before;
@@ -32,7 +33,9 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.Murmur3Partitioner;
@@ -51,7 +54,9 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.concurrent.OpOrder;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -319,6 +324,148 @@ public class MultiColumnBM25FuzzTest extends SAITester
                     .isEqualTo(Float.floatToIntBits(exp.score));
             }
         }
+    }
+
+    /**
+     * Writes of all kinds, flushes and compactions, with searches that are compared with those that read all matching rows.
+     */
+    @Test
+    public void testRandomWritesAgainstReadingAllRows() throws Throwable
+    {
+        for (boolean hasPositions : new boolean[]{ false, true })
+        {
+            Random random = new Random(SEED + (hasPositions ? 1 : 0));
+            createTable("CREATE TABLE %s (p int, c int, title text, body text, cat int, PRIMARY KEY (p, c)) WITH allow_multi_column_bm25 = true");
+            disableCompaction();
+            for (String column : new String[]{ "title", "body" })
+                createIndex("CREATE CUSTOM INDEX ON %s(" + column + ") USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard', 'positions': '" + hasPositions + "'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
+            for (int round = 0; round < 40; round++)
+            {
+                if (round % 10 == 9)
+                {
+                    DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
+                    compact();
+                    DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+                }
+                // each row with a TTL has its SSTable searched in another way
+                boolean hasTtl = round % 10 >= 6;
+                // the searches compared with read all rows only if there are two SSTables
+                for (int flushes = round % 10 == 9 || round == 0 ? 2 : random.nextInt(2); flushes > 0; flushes--)
+                {
+                    for (int i = 0; i < 40; i++)
+                        writeAnything(random, hasTtl);
+                    flush();
+                }
+                boolean expires = round % 13 == 5;
+                for (int i = random.nextInt(60); i > 0; i--)
+                    writeAnything(random, hasTtl);
+                if (expires)
+                {
+                    for (int i = 0; i < 10; i++)
+                        execute("INSERT INTO %s (p, c, title, body, cat) VALUES (?, ?, ?, ?, 1) USING TTL 1", random.nextInt(100), random.nextInt(6), words(random), words(random));
+                    Thread.sleep(2100);
+                }
+                if (round % 4 != 3)
+                {
+                    assertSameAsReadingAllRows(random, hasPositions + ", round " + round);
+                    continue;
+                }
+                // a memtable that is being flushed, and a new one
+                Future<?> flush;
+                try (OpOrder.Group write = Keyspace.writeOrder.start())
+                {
+                    flush = getCurrentColumnFamilyStore().forceFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+                    for (int i = 0; i < 20; i++)
+                        writeAnything(random, hasTtl);
+                    assertSameAsReadingAllRows(random, hasPositions + ", flushing in round " + round);
+                }
+                FBUtilities.waitOnFuture(flush);
+            }
+        }
+    }
+
+    private static String words(Random random)
+    {
+        StringBuilder words = new StringBuilder();
+        for (int i = 1 + random.nextInt(8); i > 0; i--)
+            words.append(VOCAB[random.nextInt(12)]).append(' ');
+        return words.toString();
+    }
+
+    private void writeAnything(Random random, boolean hasTtl) throws Throwable
+    {
+        int p = random.nextInt(100);
+        int c = random.nextInt(6);
+        switch (random.nextInt(12))
+        {
+            case 0:
+                execute("DELETE FROM %s WHERE p = ?", p);
+                break;
+            case 1:
+                execute("DELETE FROM %s WHERE p = ? AND c = ?", p, c);
+                break;
+            case 2:
+                execute("DELETE FROM %s WHERE p = ? AND c > ? AND c < ?", p, c, c + 3);
+                break;
+            case 3:
+                execute("DELETE " + COLUMNS[random.nextInt(2)] + " FROM %s WHERE p = ? AND c = ?", p, c);
+                break;
+            case 4:
+            case 5:
+            case 6:
+                execute("UPDATE %s SET " + COLUMNS[random.nextInt(2)] + " = ? WHERE p = ? AND c = ?", words(random), p, c);
+                break;
+            case 7:
+                execute("INSERT INTO %s (p, c, title, body, cat) VALUES (?, ?, ?, ?, ?)" + (hasTtl ? " USING TTL 100000" : ""), p, c, words(random), words(random), random.nextInt(3));
+                break;
+            default:
+                execute("INSERT INTO %s (p, c, title, body, cat) VALUES (?, ?, ?, ?, ?)", p, c, words(random), words(random), random.nextInt(3));
+                break;
+        }
+    }
+
+    private void assertSameAsReadingAllRows(Random random, String message) throws Throwable
+    {
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore());
+        List<String> queries = new ArrayList<>();
+        List<UntypedResultSet> results = new ArrayList<>();
+        group.getOrCreateSharedRows().awaitBackgroundCompare();
+        for (BM25Options.Type type : BM25Options.Type.values())
+        {
+            for (String filter : new String[]{ "", "WHERE cat = 1 " })
+            {
+                String query = String.format("SELECT p, c, score() FROM %%s %sORDER BY (title ^ 2, body) BM25 OF '%s' LIMIT %d WITH bm25_options = {'type': '%s', 'operator': '%s'}%s",
+                                             filter, words(random), 1 + random.nextInt(random.nextBoolean() ? 5 : 100), type.name().toLowerCase(Locale.ROOT), random.nextBoolean() ? "OR" : "AND",
+                                             filter.isEmpty() ? "" : " AND optimizer_options = {'hybrid_sort_order': '" + (random.nextBoolean() ? "filter_then_sort" : "sort_then_filter") + "'}");
+                queries.add(query);
+                results.add(execute(query));
+            }
+        }
+        // without these the searches read all rows that match
+        group.getOrCreateSharedRows().close();
+        try
+        {
+            for (int i = 0; i < queries.size(); i++)
+                assertRows(results.get(i), message + ", " + queries.get(i), execute(queries.get(i)));
+        }
+        finally
+        {
+            group.reloadSharedRowsForTesting();
+        }
+    }
+
+    private static void assertRows(UntypedResultSet actual, String message, UntypedResultSet expected)
+    {
+        assertThat(asText(actual)).as(message).isEqualTo(asText(expected));
+    }
+
+    private static List<String> asText(UntypedResultSet rows)
+    {
+        List<String> text = new ArrayList<>();
+        for (UntypedResultSet.Row row : rows)
+            text.add(row.getInt("p") + ", " + row.getInt("c") + ": " + row.getFloat("score()"));
+        return text;
     }
 
     /**

@@ -102,6 +102,11 @@ public final class V10MultiColumnBm25Scorer
          */
         float adjustScoreForPrimaryKey(PrimaryKey primaryKey, float sstableScore);
 
+        /**
+         * Whether the last score of the row came from its live version, so that the SSTable need not have the live cells.
+         */
+        boolean isScoreOfLiveRow(PrimaryKey primaryKey);
+
         /** Resets row-ID scan state before a lazy refill pass. */
         void reset() throws IOException;
 
@@ -331,10 +336,13 @@ public final class V10MultiColumnBm25Scorer
             ceilingScore = score;
             ceilingRowId = relRowId;
             hasCeiling = true;
+            PrimaryKey primaryKey = pkm.primaryKeyFromRowId(rangeBase + relRowId);
+            if (rowExclusion != null && rowExclusion.isScoreOfLiveRow(primaryKey))
+                return new PrimaryKeyWithMultiColumnScore(contexts.get(0), contexts, primaryKey, score, prepared);
             return new PrimaryKeyWithMultiColumnScore(contexts.get(0),
                                                       contexts,
                                                       sstableId,
-                                                      pkm.primaryKeyFromRowId(rangeBase + relRowId),
+                                                      primaryKey,
                                                       score,
                                                       prepared);
         }
