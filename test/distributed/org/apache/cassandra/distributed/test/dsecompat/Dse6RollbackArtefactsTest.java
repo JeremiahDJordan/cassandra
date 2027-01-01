@@ -140,7 +140,6 @@ public class Dse6RollbackArtefactsTest extends DseDialectTestBase
             for (String statement : fixtureSchema(DseVersion.DSE_6_8_65, 2))
                 cluster.schemaChange(statement);
             cluster.schemaChange("ALTER TABLE " + FIXTURE_KEYSPACE + ".t WITH gc_grace_seconds = 0");
-            highestGenerationBeforeUpgrade.set(highestGeneration(dataFiles(cluster.get(1).config()), KEYSPACE));
         })
         .runBeforeNodeRestart((cluster, node) -> {
             // node 2 goes down only now, while node 1 is stopped: the HCD 1.2 stand-in must not write hints of its own
@@ -155,6 +154,8 @@ public class Dse6RollbackArtefactsTest extends DseDialectTestBase
             }
             // the harness has already configured the node for the DSE 6 mode
             IInstanceConfig config = cluster.get(node).config();
+            // a running node can delete files in a compaction while they are listed
+            highestGenerationBeforeUpgrade.set(highestGeneration(dataFiles(config), KEYSPACE));
             Path nodes = Path.of(config.getString("metadata_directory")).resolve("nodes");
             for (String name : new String[]{ "local", "peers" })
                 nodeFilesBeforeUpgrade.put(name, read(nodes.resolve(name)));
