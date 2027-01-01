@@ -19,6 +19,7 @@ package org.apache.cassandra.locator;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.IntPredicate;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.utils.FBUtilities;
@@ -103,6 +104,41 @@ public final class ProximitySorter
         {
             throw new AssertionError(e);
         }
+    }
+
+    /**
+     * @return lower for a nearer node, by the snitch or by the one below the dynamic snitch
+     */
+    public int rank(int node)
+    {
+        return ranks[node];
+    }
+
+    /**
+     * @param isUsable whether the node with this number counts
+     * @return the nodes whose score is worse than that of most others, by more than the dynamic snitch tolerates
+     */
+    public boolean[] slowNodes(IntPredicate isUsable)
+    {
+        boolean[] areSlow = new boolean[ranks.length];
+        if (scores == null)
+            return areSlow;
+        int count = 0;
+        for (int node = 0; node < scores.length; node++)
+        {
+            if (isUsable.test(node))
+                sortedScores[count++] = scores[node];
+        }
+        if (count == 0)
+            return areSlow;
+        Arrays.sort(sortedScores, 0, count);
+        double limit = sortedScores[(count - 1) / 2] * (1.0 + badnessThreshold);
+        // most nodes have no score yet
+        if (limit == 0)
+            return areSlow;
+        for (int node = 0; node < areSlow.length; node++)
+            areSlow[node] = scores[node] > limit;
+        return areSlow;
     }
 
     /**

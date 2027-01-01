@@ -47,9 +47,9 @@ import org.apache.cassandra.locator.RingReplicas;
  */
 final class FullRangeContacts
 {
-    private static final byte UNUSABLE = 0;
+    static final byte UNUSABLE = 0;
     /** An index of the node can be queried, but its build has another status than succeeded. */
-    private static final byte LAST_CHOICE = 1;
+    static final byte LAST_CHOICE = 1;
     private static final byte USABLE = 2;
 
     final ConsistencyLevel consistencyLevel;
@@ -103,7 +103,7 @@ final class FullRangeContacts
     @Nullable
     static FullRangeContacts createForWholeRing(PartitionRangeReadCommand command, Keyspace keyspace, ConsistencyLevel consistencyLevel)
     {
-        if (!command.dataRange().keyRange().left.isMinimum() || !command.dataRange().keyRange().right.isMinimum() || consistencyLevel == ConsistencyLevel.EACH_QUORUM)
+        if (!isForWholeRing(command, consistencyLevel))
             return null;
 
         AbstractReplicationStrategy strategy = keyspace.getReplicationStrategy();
@@ -116,10 +116,7 @@ final class FullRangeContacts
         if (sorter == null)
             return null;
 
-        byte[] states = new byte[nodes.size()];
-        for (int node = 0; node < states.length; node++)
-            states[node] = state(nodes.get(node), command.indexQueryPlan(), keyspace.getName(), consistencyLevel);
-
+        byte[] states = states(nodes, command.indexQueryPlan(), keyspace, consistencyLevel);
         int required = consistencyLevel.blockFor(strategy);
         boolean[] isContacted = new boolean[states.length];
         int[] replicas = new int[ring.maxReplicas()];
@@ -148,6 +145,19 @@ final class FullRangeContacts
         return new FullRangeContacts(consistencyLevel, endpoints, replicatedRanges, ring.rangeCount(), ring);
     }
 
+    static boolean isForWholeRing(PartitionRangeReadCommand command, ConsistencyLevel consistencyLevel)
+    {
+        return command.dataRange().keyRange().left.isMinimum() && command.dataRange().keyRange().right.isMinimum() && consistencyLevel != ConsistencyLevel.EACH_QUORUM;
+    }
+
+    static byte[] states(List<Replica> nodes, Index.QueryPlan indexQueryPlan, Keyspace keyspace, ConsistencyLevel consistencyLevel)
+    {
+        byte[] states = new byte[nodes.size()];
+        for (int node = 0; node < states.length; node++)
+            states[node] = state(nodes.get(node), indexQueryPlan, keyspace.getName(), consistencyLevel);
+        return states;
+    }
+
     private static byte state(Replica node, Index.QueryPlan indexQueryPlan, String keyspace, ConsistencyLevel consistencyLevel)
     {
         if (!IFailureDetector.isReplicaAlive.test(node) || consistencyLevel.isDatacenterLocal() && !InOurDc.replicas().test(node))
@@ -170,7 +180,7 @@ final class FullRangeContacts
      *
      * @return the number of replicas left
      */
-    private static int dropUnusable(int[] replicas, int count, byte[] states)
+    static int dropUnusable(int[] replicas, int count, byte[] states)
     {
         int usable = 0;
         for (int i = 0; i < count; i++)
