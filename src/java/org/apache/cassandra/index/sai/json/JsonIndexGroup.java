@@ -1580,14 +1580,14 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     /**
      * @return what the segments and memtables of this node have for the weights of the words
      */
-    TextStatistics statistics(TextQuery query, @Nullable ReplicatedRanges replicated, SearchLimit limit)
+    TextStatistics statistics(TextQuery query, @Nullable ReplicatedRanges replicated, boolean isForCount, SearchLimit limit)
     {
         RepeatableWork work = new RepeatableWork(limit);
         return readTexts(null, replicated, work, (view, onDisk, all) -> {
             PatternWords found = PatternWords.find(query, onDisk, limit);
             try (WordsAhead ahead = new WordsAhead(onDisk, view.prefetches(), work))
             {
-                return ahead.readWords(query, () -> TextStatistics.of(query, all, found, work));
+                return ahead.readWords(query, () -> TextStatistics.of(query, all, found, isForCount, work));
             }
         });
     }

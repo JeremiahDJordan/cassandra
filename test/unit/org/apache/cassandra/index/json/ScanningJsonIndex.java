@@ -238,7 +238,7 @@ public class ScanningJsonIndex extends AbstractJsonIndex
      * Counts the live rows of this node, or of some partitions.
      */
     @Override
-    public TextStatistics statistics(TextQuery query, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, SearchLimit work)
+    public TextStatistics statistics(TextQuery query, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, boolean isForCount, SearchLimit work)
     {
         failIfWanted();
         searches.incrementAndGet();
