@@ -27,9 +27,13 @@ import java.util.Set;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.hash.HashCode;
+import com.google.common.hash.Hashing;
 
 import org.agrona.collections.IntArrayList;
+
 import org.apache.cassandra.index.json.pattern.StringPattern;
+import org.apache.cassandra.index.json.text.FilterCache;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
@@ -91,7 +95,7 @@ public final class PatternMatches implements Closeable
     /**
      * What the walk has found.
      */
-    static final class Found
+    static final class Found implements FilterCache.Entry
     {
         /** All rows, ascending, or {@code null} if there are too many. */
         @Nullable
@@ -115,7 +119,8 @@ public final class PatternMatches implements Closeable
             this.steps = steps;
         }
 
-        long bytes()
+        @Override
+        public long bytes()
         {
             return doubtful.bytes() + (rows == null ? ranks.ramBytesUsed() : (long) rows.length * Integer.BYTES);
         }
@@ -337,7 +342,7 @@ public final class PatternMatches implements Closeable
     public static void findInOthers(SegmentReader first, List<SegmentReader> others, List<SegmentCondition> conditions, SearchLimit limit) throws IOException
     {
         SegmentCondition only = onlyPattern(conditions);
-        Found found = only == null ? null : FoundPatterns.get(first, only.pattern, only.prefix);
+        Found found = only == null ? null : found(first, only.pattern, only.prefix);
         if (found != null && found.count * (others.size() + 1) <= SegmentMatches.ROWS_FOR_A_PAGE)
             find(others, only, limit);
     }
@@ -366,7 +371,11 @@ public final class PatternMatches implements Closeable
             return;
         List<KeyWalk> walks = new ArrayList<>(segments.size());
         for (SegmentReader segment : segments)
-            walks.add(new KeyWalk(segment, pattern));
+        {
+            // what a thread finds gets to the search through the cache, which are the rows or the ranks, and those in doubt
+            if (FilterCache.instance.canHold(2L * segment.rowCount() / Byte.SIZE))
+                walks.add(new KeyWalk(segment, pattern));
+        }
         walks.sort(Comparator.comparingInt(walk -> -walk.segment.rowCount()));
         SharedWalk.start(walks, limit);
     }
@@ -385,7 +394,7 @@ public final class PatternMatches implements Closeable
         @Override
         public boolean isKnown()
         {
-            return FoundPatterns.get(segment, condition.pattern, condition.prefix) != null;
+            return FilterCache.instance.has(segment.id(), key(condition.pattern, condition.prefix));
         }
 
         @Override
@@ -404,9 +413,25 @@ public final class PatternMatches implements Closeable
         }
     }
 
+    private static HashCode key(StringPattern pattern, byte[] prefix)
+    {
+        return Hashing.sha256().newHasher()
+                      .putInt(SegmentCondition.Kind.PATTERN.ordinal())
+                      .putInt(prefix.length)
+                      .putBytes(prefix)
+                      .putUnencodedChars(pattern.definition())
+                      .hash();
+    }
+
+    @Nullable
+    private static Found found(SegmentReader segment, StringPattern pattern, byte[] prefix)
+    {
+        return (Found) FilterCache.instance.get(segment.id(), key(pattern, prefix));
+    }
+
     private void walk() throws IOException
     {
-        found = walked == null ? null : FoundPatterns.get(segment, pattern, prefix);
+        found = walked == null ? null : found(segment, pattern, prefix);
         if (found == null)
             walkOverKeys();
         // so that a search ends in the same way whatever was looked for before
@@ -423,7 +448,7 @@ public final class PatternMatches implements Closeable
         }
         if (walked != null)
             walked.add(segment.id());
-        FoundPatterns.put(segment, pattern, prefix, found);
+        FilterCache.instance.put(segment.id(), key(pattern, prefix), found);
     }
 
     /**

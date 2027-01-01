@@ -16,12 +16,19 @@
 package org.apache.cassandra.index.json.text;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -1021,5 +1028,69 @@ public class TextQueryTest
                 assertThat(withNumber.countsAllWords(TextStatistics.of(withNumber, List.of(segment), steps -> {}), Long.MAX_VALUE)).isFalse();
             }
         }
+    }
+
+    /**
+     * @param differing what equals the other object but for one field
+     * @param others the fields that say nothing of their own, or that the caller looks at
+     */
+    private static void checkEachField(Class<?> type, Supplier<Object> differing, Function<Object, TextQuery> queryOf, Set<String> others) throws Exception
+    {
+        byte[] definition = queryOf.apply(differing.get()).definition();
+        assertThat(queryOf.apply(differing.get()).definition()).isEqualTo(definition);
+        Set<String> names = new HashSet<>();
+        for (Field field : type.getDeclaredFields())
+        {
+            names.add(field.getName());
+            if (Modifier.isStatic(field.getModifiers()) || others.contains(field.getName()))
+                continue;
+            Object changed = differing.get();
+            field.setAccessible(true);
+            field.set(changed, otherValue(field, field.get(changed)));
+            assertThat(queryOf.apply(changed).definition()).as("The definition of a query lacks " + field).isNotEqualTo(definition);
+        }
+        assertThat(names).containsAll(others);
+    }
+
+    private static Object otherValue(Field field, Object value)
+    {
+        if (field.getType() == int.class)
+            return (int) value + 1;
+        if (field.getType() == long.class)
+            return (long) value + 1;
+        if (field.getType() == float.class)
+            return (float) value + 0.5f;
+        if (field.getType() == boolean.class)
+            return !(boolean) value;
+        if (field.getType() == int[].class)
+            return value == null ? new int[]{ 1 } : new int[]{ ((int[]) value)[0] + 1 };
+        if (field.getType() == float[].class)
+            return new float[]{ ((float[]) value)[0] + 1 };
+        if (field.getType() == byte[].class)
+            return new byte[]{ 1 };
+        if (field.getType().isEnum())
+            return field.getType().getEnumConstants()[((Enum<?>) value).ordinal() + 1];
+        if (field.getName().equals("terms"))
+            return List.of(ByteBufferUtil.getArray(ByteBufferUtil.bytes("other")));
+        throw new AssertionError("Say here or in the caller what " + field + " means for the rows that match");
+    }
+
+    /**
+     * The rows of a filter are kept by its definition, so a field that it lacks would give the rows of another filter.
+     */
+    @Test
+    public void testDefinitionHasEachField() throws Exception
+    {
+        Supplier<Object> query = () -> new TextQuery(new int[]{ 0 }, new float[]{ 1 }, List.of(TextQuery.Word.written("shoe".getBytes(StandardCharsets.UTF_8), 1, 1, false, 1)), true, 0);
+        // the words are looked at below, a phrase has no definition, and the share is computed from the others
+        checkEachField(TextQuery.class, query, changed -> (TextQuery) changed, Set.of("words", "phrase", "rankedPhrases", "shareOfDefaults"));
+        // made from the others, or that of a client, see below
+        checkEachField(TextQuery.Word.class,
+                       () -> TextQuery.Word.written("shoe".getBytes(StandardCharsets.UTF_8), 1, 1, false, 1),
+                       word -> new TextQuery(new int[]{ 0 }, new float[]{ 1 }, List.of((TextQuery.Word) word), true, 0),
+                       Set.of("pattern"));
+
+        List<TextQuery> ofPatterns = List.of(paths.wordNear("cat", 0, List.of("title")), paths.wordNear("cat", 1, List.of("title")), paths.wordNear("cat", 2, List.of("title")));
+        assertThat(ofPatterns.stream().map(near -> ByteBuffer.wrap(near.definition())).distinct()).hasSize(3);
     }
 }

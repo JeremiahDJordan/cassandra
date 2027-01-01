@@ -46,6 +46,9 @@ public final class JsonSearchMetrics
     /** Ranked searches of this coordinator in which more words are near to a fuzzy one than are searched for. */
     public static final Counter bestWordsOfFuzzy = Metrics.counter(factory.createMetricName("BestWordsOfFuzzy"));
 
+    /** Entries that the cache of filters has thrown out for others. */
+    public static final Counter evictedFilters = Metrics.counter(factory.createMetricName("EvictedFilters"));
+
     private JsonSearchMetrics()
     {
     }

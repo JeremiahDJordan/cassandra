@@ -333,6 +333,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             ConditionChoice.Read ofParts = read == ConditionChoice.Read.IN_NO_ORDER && !missing.isEmpty() ? null : read;
             conditions.addDividedRows(new DividedRows(view, conditions.conditions, columnsOfPlace, ofParts, wanted, work), place, missing);
         }
+        conditions.use();
         return conditions;
     }
 

@@ -76,7 +76,7 @@ final class MarkedMatches implements RowSearch.RowMarks
         // the candidates among the divided rows aren't marked
         if (!group.index.documents().areMerged() || filter.divided() != null || filter.conditions.isEmpty())
             return null;
-        MarkedMatches marked = new MarkedMatches(KeyLookups.count(filter.conditions) > KeyLookups.MAX_CHEAP_LOOKUPS, work);
+        MarkedMatches marked = new MarkedMatches(view.lookups(filter.conditions) > KeyLookups.MAX_CHEAP_LOOKUPS, work);
         marked.count = JsonCount.countRanges(group, query.withUpdatedLimit(DataLimits.NONE), expression, ranges, ofCount, view, marked);
         // a condition that is only a list of rows stands for the ranges themselves
         if (marked.count.isPresent() && !marked.isAnyMissing)

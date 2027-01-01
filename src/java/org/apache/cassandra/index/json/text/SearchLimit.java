@@ -111,6 +111,18 @@ public interface SearchLimit
     }
 
     /**
+     * For all rows of a condition, which are kept in the {@link FilterCache} for other searches, where this one may need few of them.
+     *
+     * @return false if that is too much beside the rest of the search, which hasn't spent it then
+     */
+    default boolean spendOnKeptRows(long steps)
+    {
+        for (long left = steps; left > 0; left -= Integer.MAX_VALUE)
+            spend((int) Math.min(Integer.MAX_VALUE, left));
+        return true;
+    }
+
+    /**
      * For a read that begins again and spends the same once more.
      *
      * @param steps that it has spent, with those on words and on counts
@@ -293,6 +305,12 @@ public interface SearchLimit
 
         @Override
         public abstract boolean spendOnStartedWords(int steps, int matching);
+
+        @Override
+        public boolean spendOnKeptRows(long steps)
+        {
+            return limit.spendOnKeptRows(steps);
+        }
 
         @Override
         public void spendOnKeys(int steps)

@@ -40,6 +40,8 @@ public final class TextMatches
     private boolean isCountStored;
     /** Of the words in the estimate, if it is known for all of them. */
     private long costOfMarks = Long.MAX_VALUE;
+    /** From {@link #expectedRows}. */
+    private long rowsExpected;
 
     TextMatches(TextSegment segment, TextQuery query, SearchLimit work)
     {
@@ -70,7 +72,8 @@ public final class TextMatches
             forget();
             throw t;
         }
-        return expected[0];
+        rowsExpected = expected[0];
+        return rowsExpected;
     }
 
     private long expected(long rowsLeft) throws IOException
@@ -123,6 +126,22 @@ public final class TextMatches
     public long costOfMarks(long expected)
     {
         return Math.min(expected, costOfMarks);
+    }
+
+    /**
+     * To be called after {@link #expectedRows}.
+     *
+     * @return how many entries the lists of the words have at most in the rows that match, as each row can have all of them
+     */
+    public long mostEntries()
+    {
+        // if one of the words is enough the expected rows are the sum of theirs, unless there are fewer rows than that
+        if (!query.isAll() && query.minWords() == 1 && rowsExpected < segment.rows())
+            return rowsExpected;
+        long lists = 0;
+        for (TextQuery.Word word : query.words())
+            lists += (long) word.terms().size() * Long.bitCount(word.places());
+        return rowsExpected * Math.max(1, lists);
     }
 
     /**

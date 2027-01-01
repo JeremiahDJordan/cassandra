@@ -25,7 +25,6 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 
@@ -33,6 +32,7 @@ import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.json.text.CorruptTextException;
+import org.apache.cassandra.index.json.text.FilterCache;
 import org.apache.cassandra.index.json.text.MissingPart;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.TextSegment;
@@ -73,8 +73,6 @@ public final class SegmentReader implements Closeable
     /** A read that takes longer had to wait for the disk. */
     @VisibleForTesting
     static volatile long slowReadNanos = 20_000;
-
-    private static final AtomicLong IDS = new AtomicLong();
 
     private final long id;
     private final FileHandle keys;
@@ -154,7 +152,7 @@ public final class SegmentReader implements Closeable
         this.files = files;
         this.isForKeysOnly = false;
         this.isForMerge = isForMerge;
-        id = IDS.incrementAndGet();
+        id = FilterCache.nextSegment();
         rowsWithoutPath = new RowsWithoutPath(this);
         damage = new AtomicReference<>();
         origin = null;
@@ -206,7 +204,7 @@ public final class SegmentReader implements Closeable
 
     private SegmentReader(SegmentReader other)
     {
-        id = IDS.incrementAndGet();
+        id = FilterCache.nextSegment();
         rowsWithoutPath = new RowsWithoutPath(this);
         damage = new AtomicReference<>();
         origin = null;
@@ -1086,6 +1084,7 @@ public final class SegmentReader implements Closeable
         {
             isClosed = true;
         }
+        FilterCache.instance.remove(id);
         FileUtils.closeQuietly(keys, rows, ranks, text, textFiles, meta);
     }
 

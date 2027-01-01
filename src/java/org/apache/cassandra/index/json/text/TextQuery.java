@@ -28,6 +28,7 @@ import java.util.function.IntUnaryOperator;
 import javax.annotation.Nullable;
 
 import com.google.common.primitives.Bytes;
+import com.google.common.primitives.Ints;
 
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.index.json.pattern.Expansions;
@@ -39,6 +40,7 @@ import org.apache.cassandra.io.util.CheckedInput;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.utils.ByteArrayUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 /**
  * The words that a client searches for, as {@link TextPaths#query} finds them in its text. Without a word it matches no
@@ -846,6 +848,26 @@ public final class TextQuery
             return null;
         byte[] start = word.pattern().prefix();
         return StartCounts.canHave(start, word.key.length) ? start : null;
+    }
+
+    /**
+     * The serialized form is all that the other replicas know of a query, but for the patterns of the client, which aren't sent. Of these it has only the text.
+     *
+     * @return bytes that only queries have for which the same rows match, {@code null} if the rows are those of one word, or for a phrase
+     */
+    @Nullable
+    public byte[] definition()
+    {
+        if (phrase != null || !rankedPhrases.isEmpty() || paths.length == 1 && words.size() == 1 && !words.get(0).hasPattern() && words.get(0).terms().size() == 1)
+            return null;
+        byte[] query = FBUtilities.serialize(this, serializer, 0);
+        StringBuilder patterns = new StringBuilder();
+        for (Word word : words)
+        {
+            String pattern = word.hasPattern() ? word.pattern().definition() : "";
+            patterns.append(pattern.length()).append(' ').append(pattern);
+        }
+        return Bytes.concat(Ints.toByteArray(query.length), query, patterns.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     /**

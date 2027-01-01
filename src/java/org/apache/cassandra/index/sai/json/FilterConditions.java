@@ -86,6 +86,15 @@ final class FilterConditions
         conditions.sort(SegmentCondition.CHEAPEST_FIRST);
     }
 
+    /**
+     * To be called once by each search.
+     */
+    void use()
+    {
+        for (SegmentCondition condition : conditions)
+            condition.use();
+    }
+
     boolean isExact()
     {
         if (!isComplete)

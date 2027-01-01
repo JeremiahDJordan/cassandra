@@ -31,6 +31,11 @@ import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 
+import com.google.common.collect.Iterables;
+import com.google.common.hash.HashCode;
+import com.google.common.hash.Hasher;
+import com.google.common.hash.Hashing;
+
 import org.apache.cassandra.index.json.geo.PointArea;
 import org.apache.cassandra.index.json.model.Encodings;
 import org.apache.cassandra.index.json.model.EscapedPaths;
@@ -40,6 +45,7 @@ import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.Numbers;
 import org.apache.cassandra.index.json.model.SpecialNames;
 import org.apache.cassandra.index.json.pattern.StringPattern;
+import org.apache.cassandra.index.json.text.FilterCache;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.index.json.text.TextQuery;
@@ -66,13 +72,16 @@ public final class SegmentCondition
         /** The {@link #text words} of analyzed paths. */
         TEXT,
         /** The documents among some {@link #rows}. */
-        ROWS
+        ROWS,
+        /** One of the other kinds in a segment of which the {@link FilterCache} has the rows. */
+        KEPT
     }
 
     /** A pattern walks fewer keys the fewer rows the others leave, and a long walk costs the same for any number of rows. */
     public static final Comparator<SegmentCondition> CHEAPEST_FIRST = Comparator.comparing(SegmentCondition::isPattern).thenComparing(SegmentCondition::isLongWalk)
                                                                                 .thenComparingInt(SegmentCondition::lookups);
 
+    private static final HashCode NO_ID = HashCode.fromInt(0);
     /** How many members of an object or an array are looked for. */
     public static final int MAX_MEMBERS = 8;
     private static final String ANY_ELEMENT = '.' + EscapedPaths.escape(EscapedPaths.ANY);
@@ -120,6 +129,9 @@ public final class SegmentCondition
     private boolean hasKnownDoubts;
     /** A search can leave a condition to the documents in just one of its segments. */
     boolean wasSkipped;
+    /** As of {@link #id}, {@link #NO_ID} if it has none. */
+    @Nullable
+    private HashCode id;
 
     /**
      * The documents among the rows, for a search in one segment.
@@ -871,14 +883,15 @@ public final class SegmentCondition
     }
 
     /**
-     * Adds the keys that a search looks up for the condition, if the other conditions leave enough rows.
+     * Adds the keys that a search of the segments looks up for the condition, if the other conditions leave enough rows.
      */
-    void addLookups(List<byte[]> lookups)
+    void addLookups(List<byte[]> lookups, Collection<SegmentReader> segments)
     {
         switch (kind)
         {
             case ANY_OF:
-                lookups.addAll(keys);
+                if (!areRowsIn(segments))
+                    lookups.addAll(keys);
                 break;
             case EXISTS:
                 lookups.add(SegmentMatches.withKind(prefix, SegmentKeys.PATH));
@@ -896,8 +909,20 @@ public final class SegmentCondition
                 break;
             default:
                 for (SegmentCondition member : members)
-                    member.addLookups(lookups);
+                    member.addLookups(lookups, segments);
         }
+    }
+
+    private boolean areRowsIn(Collection<SegmentReader> segments)
+    {
+        if (id() == null)
+            return false;
+        for (SegmentReader segment : segments)
+        {
+            if (!FilterCache.instance.has(segment.id(), id))
+                return false;
+        }
+        return true;
     }
 
     /**
@@ -1040,6 +1065,63 @@ public final class SegmentCondition
     }
 
     /**
+     * @return what equals that of another condition with the same rows, {@code null} if its rows aren't kept. A pattern keeps its own ones, and those of one value or path are a list
+     * already
+     */
+    @Nullable
+    HashCode id()
+    {
+        if (id == null)
+            id = newId();
+        return id == NO_ID ? null : id;
+    }
+
+    private HashCode newId()
+    {
+        byte[] words = text == null ? null : text.definition();
+        // one value has a key for itself and one for an element of an array
+        boolean isKept = kind == Kind.ANY_OF && keys.size() > 2 || kind == Kind.RANGE || kind == Kind.ELEMENT_IN_RANGE || kind == Kind.TEXT && words != null;
+        if (!isKept)
+            return NO_ID;
+        Hasher hasher = Hashing.sha256().newHasher().putInt(kind.ordinal()).putInt(keys.size());
+        for (byte[] part : Iterables.concat(Arrays.asList(prefix, from, to, words), keys))
+        {
+            hasher.putInt(part == null ? -1 : part.length);
+            if (part != null)
+                hasher.putBytes(part);
+        }
+        return hasher.hash();
+    }
+
+    /**
+     * To be called once by each search for its conditions.
+     */
+    public void use()
+    {
+        if (id() != null)
+            FilterCache.instance.use(id);
+        for (SegmentCondition member : members)
+            member.use();
+    }
+
+    /**
+     * @param rowCount of a segment
+     * @return whether a search finds all rows there for the next ones, if the {@link FilterCache} doesn't have them
+     */
+    boolean areRowsWanted(int rowCount)
+    {
+        return id() != null && FilterCache.instance.isWanted(id, rowCount / Byte.SIZE);
+    }
+
+    /**
+     * @return this condition in a segment whose rows are kept
+     */
+    SegmentCondition kept()
+    {
+        return new SegmentCondition(Kind.KEPT, prefix, null, null, Collections.emptyList());
+    }
+
+    /**
      * @return how many keys are looked up in a segment for it, about
      */
     public int lookups()
@@ -1060,6 +1142,35 @@ public final class SegmentCondition
             default:
                 return 1;
         }
+    }
+
+    /**
+     * @return how many keys are looked up there now, as those of a condition whose rows the {@link FilterCache} has aren't
+     */
+    int lookupsIn(SegmentReader segment)
+    {
+        if (members.isEmpty())
+            return id() != null && FilterCache.instance.has(segment.id(), id) ? 1 : lookups();
+        int lookups = 0;
+        for (SegmentCondition member : members)
+            lookups += member.lookupsIn(segment);
+        return lookups;
+    }
+
+    /**
+     * For the choice whether to look up the keys at all.
+     *
+     * @param rowCount of a segment
+     * @return as {@link #lookups}, where the keys of a condition whose rows are kept are looked up once for many searches and count as one
+     */
+    public int lookupsIn(int rowCount)
+    {
+        if (members.isEmpty())
+            return areRowsWanted(rowCount) ? 1 : lookups();
+        int lookups = 0;
+        for (SegmentCondition member : members)
+            lookups += member.lookupsIn(rowCount);
+        return lookups;
     }
 
     /**

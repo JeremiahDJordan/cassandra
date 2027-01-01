@@ -102,7 +102,7 @@ final class ConditionChoice
         List<SegmentCondition> dear = new ArrayList<>();
         for (SegmentCondition condition : conditions)
         {
-            if (condition.lookups() > KeyLookups.MAX_CHEAP_LOOKUPS)
+            if (view.lookups(List.of(condition)) > KeyLookups.MAX_CHEAP_LOOKUPS)
                 dear.add(condition);
         }
         if (!dear.isEmpty())
