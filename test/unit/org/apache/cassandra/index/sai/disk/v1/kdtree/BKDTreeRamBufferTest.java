@@ -21,6 +21,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.cassandra.index.sai.disk.oldlucene.MutablePointValues;
+import org.apache.lucene.util.ByteBlockPool;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
 import org.apache.cassandra.index.sai.disk.oldlucene.MutablePointsReaderUtils;
@@ -75,6 +76,38 @@ public class BKDTreeRamBufferTest
             pointValues.getValue(i, ref);
             Assert.assertEquals(202 + i, NumericUtils.sortableBytesToInt(ref.bytes, ref.offset));
         }
+    }
+
+    @Test
+    public void shouldReturnValuesSpanningBlocks()
+    {
+        // the values that start 8 and 16 bytes before the end of the first two blocks
+        int first = ByteBlockPool.BYTE_BLOCK_SIZE / 20;
+        int second = 2 * ByteBlockPool.BYTE_BLOCK_SIZE / 20;
+        BKDTreeRamBuffer buffer = new BKDTreeRamBuffer(1, 20);
+        for (int i = 0; i <= second + 1; i++)
+            buffer.addPackedValue(i, new BytesRef(packedValue(i)));
+
+        MutablePointValues pointValues = buffer.asPointValues();
+        BytesRef firstValue = new BytesRef();
+        BytesRef secondValue = new BytesRef();
+        pointValues.getValue(first, firstValue);
+        pointValues.getValue(second, secondValue);
+        Assert.assertEquals(new BytesRef(packedValue(first)), firstValue);
+        Assert.assertEquals(new BytesRef(packedValue(second)), secondValue);
+
+        // a value in one block, read after one in two
+        pointValues.getValue(second + 1, secondValue);
+        Assert.assertEquals(new BytesRef(packedValue(second + 1)), secondValue);
+        Assert.assertEquals(new BytesRef(packedValue(first)), firstValue);
+    }
+
+    private static byte[] packedValue(int i)
+    {
+        byte[] value = new byte[20];
+        for (int offset = 0; offset < value.length; offset += Integer.BYTES)
+            NumericUtils.intToSortableBytes(i + offset, value, offset);
+        return value;
     }
 
     @Test
