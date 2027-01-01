@@ -53,8 +53,6 @@ public final class PatternMatches implements Closeable
     private static final int MIN_BLOCKS_FOR_SAMPLE = 16;
     private static final int SAMPLES = 4;
     private static final int KEYS_OF_SAMPLE = 32;
-    /** So many are looked for in one segment, about. */
-    private static final int ROWS_FOR_A_PAGE = 64;
     @VisibleForTesting
     static volatile int minRowsKept = 1024;
     /** So many rows that have the rarest key of a pattern are read in the time of a block. */
@@ -194,7 +192,7 @@ public final class PatternMatches implements Closeable
             if (rowsLeft <= blocks)
                 return;
             double share = share(start, firstRank, cursor);
-            if (ROWS_FOR_A_PAGE / share > blocks)
+            if (SegmentMatches.ROWS_FOR_A_PAGE / share > blocks)
                 walk();
             else
                 count = Math.max(1, (long) (count * share));
@@ -340,7 +338,7 @@ public final class PatternMatches implements Closeable
     {
         SegmentCondition only = onlyPattern(conditions);
         Found found = only == null ? null : FoundPatterns.get(first, only.pattern, only.prefix);
-        if (found != null && found.count * (others.size() + 1) <= ROWS_FOR_A_PAGE)
+        if (found != null && found.count * (others.size() + 1) <= SegmentMatches.ROWS_FOR_A_PAGE)
             find(others, only, limit);
     }
 
@@ -818,7 +816,7 @@ public final class PatternMatches implements Closeable
         private void askForRows() throws IOException
         {
             if (rows == null)
-                rows = new int[ROWS_FOR_A_PAGE / 2];
+                rows = new int[SegmentMatches.ROWS_FOR_A_PAGE / 2];
             else if (rows.length < MAX_ROWS_ASKED)
                 rows = new int[Math.min(MAX_ROWS_ASKED, 2 * rows.length)];
             position = 0;
@@ -862,7 +860,7 @@ public final class PatternMatches implements Closeable
         @Nullable
         private final Lookup ownLookup;
         /** The next rows of the first key, for which the other lists were asked. */
-        private int[] rows = new int[ROWS_FOR_A_PAGE];
+        private int[] rows = new int[SegmentMatches.ROWS_FOR_A_PAGE];
         private int size;
         private int next;
 
