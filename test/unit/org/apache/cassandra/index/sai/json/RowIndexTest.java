@@ -2081,6 +2081,99 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * In the second SSTable few rows are left by the first condition, and the search leaves the dear ones to the read of these rows.
+     */
+    @Test
+    public void testFilterBehindRowsThatAreGone() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, t text, s set<int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 't'}");
+        for (int id = 0; id < 4000; id++)
+            execute("INSERT INTO %s (id, a, b, t) VALUES (?, ?, 1, 'red') USING TTL 10000", id, id);
+        for (int id = 4000; id < 5000; id++)
+            execute("INSERT INTO %s (id, a, b, t) VALUES (?, ?, 1, 'red')", id, 100_000 + id);
+        flush();
+        for (int id = 10_000; id < 10_010; id++)
+            execute("INSERT INTO %s (id, a, b, t, s) VALUES (?, ?, 1, 'blue', {1})", id, id);
+        QueryState later = new QueryState(ClientState.forInternalCalls(), Long.MIN_VALUE, FBUtilities.nowInSeconds() + 20_000);
+        String search = "{\"filter\": {\"b\": 1, \"$or\": [{\"t\": {\"$match\": \"red\"}}, {\"s\": {\"$elemMatch\": {\"$gt\": 5}}}]}, \"sort\": {\"a\": 1}}";
+        beforeAndAfterFlush(() -> assertRows(executeLocalSearch(later, "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", search), row(4000), row(4001), row(4002)));
+    }
+
+    /**
+     * No other part has the entry of a row at its place, among those without a value.
+     */
+    @Test
+    public void testSortOfAValueThatAGonePartDeletes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 100; id < 200; id++)
+            execute("INSERT INTO %s (id, a, c) VALUES (?, 1, ?) USING TTL 10000", id, id);
+        for (int id = 1; id < 5; id++)
+            execute("INSERT INTO %s (id, a, c) VALUES (?, 1, ?)", id, id);
+        flush();
+        execute("UPDATE %s SET c = null WHERE id = 1");
+        execute("UPDATE %s USING TTL 10000 SET b = 1 WHERE id = 1");
+        execute("INSERT INTO %s (id, b, c) VALUES (2, 1, null) USING TTL 10000");
+        long later = FBUtilities.nowInSeconds() + 20_000;
+        beforeAndAfterFlush(() -> {
+            assertSorted(later, "{\"sort\": {\"c\": -1}}", Set.of(4), Set.of(3), Set.of(1, 2));
+            assertSorted(later, "{\"sort\": {\"c\": -1, \"a\": 1}}", Set.of(4), Set.of(3), Set.of(1, 2));
+        });
+    }
+
+    /**
+     * A value that has expired still hides the older one of a part that is left, and a part that is left doesn't match by the values of one that is gone.
+     */
+    @Test
+    public void testSortsOfRowsWithAPartThatIsGone() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 1; id <= 4; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, 1)", id, id);
+        flush();
+        execute("UPDATE %s USING TTL 10000 SET a = 9 WHERE id = 1");
+        execute("UPDATE %s USING TTL 10000 SET a = 0, c = 7 WHERE id = 2");
+        execute("UPDATE %s USING TTL 10000 SET c = 7 WHERE id = 3");
+        long later = FBUtilities.nowInSeconds() + 20_000;
+        beforeAndAfterFlush(() -> {
+            assertSorted(later, "{\"sort\": {\"a\": 1}}", Set.of(1, 2), Set.of(3), Set.of(4));
+            assertSorted(later, "{\"sort\": {\"a\": -1}}", Set.of(4), Set.of(3), Set.of(1, 2));
+            assertSorted(later, "{\"sort\": {\"b\": 1, \"a\": -1}}", Set.of(4), Set.of(3), Set.of(1, 2));
+            assertSorted(later, "{\"filter\": {\"c\": 7}, \"sort\": {\"a\": 1}}");
+            assertSorted(later, "{\"filter\": {\"c\": {\"$exists\": false}}, \"sort\": {\"a\": 1}}", Set.of(1, 2), Set.of(3), Set.of(4));
+        });
+    }
+
+    /**
+     * The oldest rows of a table with a default TTL are gone before a compaction leaves them out.
+     */
+    @Test
+    public void testPageBehindRowsThatAreGone() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 3000; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, ?) USING TTL ?", id, id, id % 2, id < 2000 ? 10_000 : 40_000);
+        QueryState state = new QueryState(ClientState.forInternalCalls(), Long.MIN_VALUE, FBUtilities.nowInSeconds() + 20_000);
+        beforeAndAfterFlush(() -> {
+            for (String filter : new String[]{ "{}", "{\"b\": 1}" })
+            {
+                long read = rowsRead();
+                UntypedResultSet rows = executeLocalSearch(state, "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 2", "{\"filter\": " + filter + ", \"sort\": {\"a\": 1}}");
+                assertThat(rows.iterator().next().getInt("id")).as(filter).isEqualTo(filter.equals("{}") ? 2000 : 2001);
+                assertThat(rowsRead() - read).as(filter).isLessThanOrEqualTo(300);
+            }
+        });
+    }
+
+    /**
      * @param groups the rows with each place, which are in no order among themselves
      */
     private void assertSorted(String search, Set<?>... groups) throws Throwable
