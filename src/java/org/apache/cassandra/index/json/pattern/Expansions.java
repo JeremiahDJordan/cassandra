@@ -23,8 +23,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
-import java.util.PriorityQueue;
 import java.util.function.IntPredicate;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.LucenePriorityQueue;
@@ -74,7 +74,7 @@ public final class Expansions
         if (limit <= 0)
             return Collections.emptyList();
 
-        PriorityQueue<Matches> queue = new PriorityQueue<>(Math.max(1, sources.size()));
+        Queue queue = new Queue(sources.size());
         for (Words source : sources)
         {
             Matches matches = new Matches(pattern, source);
@@ -89,16 +89,13 @@ public final class Expansions
         List<Matches> withWord = new ArrayList<>(sources.size());
         while (!queue.isEmpty())
         {
-            byte[] word = queue.peek().word;
+            byte[] word = queue.first().word;
             int distance = pattern.distance(word);
             long most = 0;
             withWord.clear();
-            while (!queue.isEmpty() && Arrays.equals(queue.peek().word, word))
-            {
-                Matches matches = queue.poll();
+            queue.addFirst(withWord);
+            for (Matches matches : withWord)
                 most += matches.words.documents();
-                withWord.add(matches);
-            }
             if (unbounded || best.size() < limit || compare(word, distance, most, best.top()) < 0)
             {
                 for (Matches matches : withWord)
@@ -115,11 +112,7 @@ public final class Expansions
                         best.insertWithOverflow(expansion);
                 }
             }
-            for (Matches matches : withWord)
-            {
-                if (matches.next())
-                    queue.add(matches);
-            }
+            queue.moveFirst(withWord);
         }
         if (unbounded)
         {
@@ -173,6 +166,94 @@ public final class Expansions
     }
 
     /**
+     * The sources in the order of their words. Most words are in one source, which then only moves to its new place.
+     */
+    private static final class Queue
+    {
+        private final Matches[] heap;
+        private int size;
+
+        private Queue(int sources)
+        {
+            heap = new Matches[sources];
+        }
+
+        private boolean isEmpty()
+        {
+            return size == 0;
+        }
+
+        private Matches first()
+        {
+            return heap[0];
+        }
+
+        private void add(Matches matches)
+        {
+            int place = size++;
+            while (place > 0 && matches.compareTo(heap[(place - 1) / 2]) < 0)
+            {
+                heap[place] = heap[(place - 1) / 2];
+                place = (place - 1) / 2;
+            }
+            heap[place] = matches;
+        }
+
+        /**
+         * @param all gets every source with the first word. All but one of them are taken out
+         */
+        private void addFirst(List<Matches> all)
+        {
+            Matches first = heap[0];
+            all.add(first);
+            while (hasFirstWord(1) || hasFirstWord(2))
+            {
+                int place = hasFirstWord(1) ? 1 : 2;
+                all.add(heap[place]);
+                Matches last = heap[--size];
+                if (place < size)
+                    moveDown(place, last);
+            }
+        }
+
+        private boolean hasFirstWord(int place)
+        {
+            return place < size && heap[place].compareTo(heap[0]) == 0;
+        }
+
+        /**
+         * Moves each source to its next word.
+         */
+        private void moveFirst(List<Matches> all) throws IOException
+        {
+            Matches first = all.get(0);
+            if (first.next())
+                moveDown(0, first);
+            else if (--size > 0)
+                moveDown(0, heap[size]);
+            for (int i = 1; i < all.size(); i++)
+            {
+                if (all.get(i).next())
+                    add(all.get(i));
+            }
+        }
+
+        private void moveDown(int place, Matches matches)
+        {
+            for (int child = 2 * place + 1; child < size; child = 2 * place + 1)
+            {
+                if (child + 1 < size && heap[child + 1].compareTo(heap[child]) < 0)
+                    child++;
+                if (matches.compareTo(heap[child]) <= 0)
+                    break;
+                heap[place] = heap[child];
+                place = child;
+            }
+            heap[place] = matches;
+        }
+    }
+
+    /**
      * The words of one source that match.
      */
     private static final class Matches implements Comparable<Matches>
@@ -182,7 +263,12 @@ public final class Expansions
         private final StringPattern pattern;
         private final Words words;
         private final boolean directWalk;
+        /** With which all words that match begin, and no others, or {@code null}. */
+        @Nullable
+        private final byte[] prefix;
         private byte[] word;
+        /** Its first bytes, which tell the order of most words. */
+        private long start;
         private byte[] scratch = new byte[64];
 
         private Matches(StringPattern pattern, Words words)
@@ -190,6 +276,7 @@ public final class Expansions
             this.pattern = pattern;
             this.words = words;
             this.directWalk = words.supportsPatternWalk(pattern);
+            this.prefix = pattern.isPrefix() ? pattern.prefix() : null;
         }
 
         private boolean start() throws IOException
@@ -198,7 +285,7 @@ public final class Expansions
             {
                 if (!words.startMatching(pattern, ALWAYS_CONTINUE))
                     return false;
-                word = ByteBufferUtil.getArray(words.word());
+                setWord(words.word());
                 return true;
             }
             return words.seek(ByteBuffer.wrap(pattern.prefix())) && findMatch();
@@ -210,7 +297,7 @@ public final class Expansions
             {
                 if (!words.nextMatch(ALWAYS_CONTINUE))
                     return false;
-                word = ByteBufferUtil.getArray(words.word());
+                setWord(words.word());
                 return true;
             }
             return words.next() && findMatch();
@@ -218,6 +305,15 @@ public final class Expansions
 
         private boolean findMatch() throws IOException
         {
+            if (prefix != null)
+            {
+                // the words are in order and the first one isn't before the prefix
+                ByteBuffer current = words.word();
+                if (!beginsWithPrefix(current))
+                    return false;
+                setWord(current);
+                return true;
+            }
             while (true)
             {
                 ByteBuffer current = words.word();
@@ -238,12 +334,33 @@ public final class Expansions
                 }
                 else if (pattern.isMatch(state))
                 {
-                    word = ByteBufferUtil.getArray(current);
+                    setWord(current);
                     return true;
                 }
                 else if (!words.next())
                     return false;
             }
+        }
+
+        private boolean beginsWithPrefix(ByteBuffer current)
+        {
+            if (current.remaining() < prefix.length)
+                return false;
+            for (int i = 0; i < prefix.length; i++)
+            {
+                if (current.get(current.position() + i) != prefix[i])
+                    return false;
+            }
+            return true;
+        }
+
+        private void setWord(ByteBuffer current)
+        {
+            word = ByteBufferUtil.getArray(current);
+            long bytes = 0;
+            for (int i = 0; i < Long.BYTES; i++)
+                bytes = bytes << Byte.SIZE | (i < word.length ? word[i] & 0xFF : 0);
+            start = bytes;
         }
 
         private boolean moveTo(ByteBuffer from) throws IOException
@@ -261,7 +378,7 @@ public final class Expansions
         @Override
         public int compareTo(Matches other)
         {
-            return Arrays.compareUnsigned(word, other.word);
+            return start != other.start ? Long.compareUnsigned(start, other.start) : Arrays.compareUnsigned(word, other.word);
         }
     }
 }
