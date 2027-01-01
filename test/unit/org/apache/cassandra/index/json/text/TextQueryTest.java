@@ -44,6 +44,7 @@ import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.ObjectSizes;
 
 import static org.apache.cassandra.index.json.text.Texts.document;
 import static org.apache.cassandra.index.json.text.Texts.options;
@@ -1092,5 +1093,21 @@ public class TextQueryTest
 
         List<TextQuery> ofPatterns = List.of(paths.wordNear("cat", 0, List.of("title")), paths.wordNear("cat", 1, List.of("title")), paths.wordNear("cat", 2, List.of("title")));
         assertThat(ofPatterns.stream().map(near -> ByteBuffer.wrap(near.definition())).distinct()).hasSize(3);
+    }
+
+    /**
+     * A coordinator keeps the counts of many searches, and its limit is for the heap that they take.
+     */
+    @Test
+    public void testHeapOfStatistics()
+    {
+        TextQuery query = new TextQuery(new int[]{ 0, 1 }, new float[]{ 1, 1 }, List.of(TextQuery.Word.written("s".getBytes(StandardCharsets.UTF_8), 1, 0, false, 3)), true, 0);
+        for (int words : new int[]{ 0, 10, 2000 })
+        {
+            TextStatistics statistics = new TextStatistics(query);
+            for (int i = 0; i < words; i++)
+                statistics.addTerm(0, ("s" + i).getBytes(StandardCharsets.UTF_8), i % 2, i);
+            assertThat(statistics.bytesOnHeap()).as(words + " words").isBetween(ObjectSizes.measureDeep(statistics) * 9 / 10, 1000 + ObjectSizes.measureDeep(statistics) * 3 / 2);
+        }
     }
 }
