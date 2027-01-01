@@ -903,7 +903,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     public UnorderedSearch unorderedSearch(PartitionRangeReadCommand query, List<AbstractBounds<PartitionPosition>> ranges, @Nullable RowKey after,
                                            ReadExecutionController controller, PageLimit work)
     {
-        return new JsonMatches(group, query, expression(query), ranges, after, group.view(ranges, true, work), true, true, controller, work);
+        return new JsonMatches(group, query, expression(query), ranges, after, group.view(ranges, true, work), true, null, controller, work);
     }
 
     @Override

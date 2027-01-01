@@ -418,6 +418,19 @@ public final class SegmentCondition
     }
 
     /**
+     * @return whether a walk over the values at the path finds only rows that match in segments without arrays there, as it does for a range of them
+     */
+    public boolean narrowsWalk(String path)
+    {
+        for (SegmentCondition member : members)
+        {
+            if (!member.narrowsWalk(path))
+                return false;
+        }
+        return kind == Kind.UNION || (kind == Kind.RANGE || kind == Kind.ELEMENT_IN_RANGE || kind == Kind.EXISTS) && isAt(path);
+    }
+
+    /**
      * @param prefix of the values of a path
      */
     boolean isRangeAt(byte[] prefix)

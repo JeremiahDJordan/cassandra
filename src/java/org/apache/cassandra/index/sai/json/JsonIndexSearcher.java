@@ -225,7 +225,8 @@ final class JsonIndexSearcher implements Index.Searcher
         private boolean isClosed;
 
         private Rows(JsonIndexView view, List<AbstractBounds<PartitionPosition>> ranges, @Nullable RowKey after,
-                     Function<FilterConditions, List<SegmentCondition>> lookedFor, PageLimit limit, SearchLimit work, ReadExecutionController executionController, long started, boolean isPart) throws IOException
+                     Function<FilterConditions, List<SegmentCondition>> lookedFor, PageLimit limit, SearchLimit work,
+                     ReadExecutionController executionController, long started, boolean isPart) throws IOException
         {
             super(cfs, command, executionController);
             this.view = view;
