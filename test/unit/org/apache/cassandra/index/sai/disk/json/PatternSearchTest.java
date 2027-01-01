@@ -768,7 +768,7 @@ public class PatternSearchTest
     }
 
     @Test
-    public void testFrequentPiecesInFewRows() throws Throwable
+    public void testWalksAheadOfACountInFewRows() throws Throwable
     {
         int rows = 20_000;
         MemorySegment memory = new MemorySegment(new OpOrder(), BufferType.OFF_HEAP, Set.of("s"), null);
@@ -776,24 +776,27 @@ public class PatternSearchTest
             memory.add(ByteBufferUtil.bytes("{\"s\":\"the number " + row + "\"}"));
         long capacity = FilterCache.instance.capacity();
         FilterCache.instance.setCapacity(0);
-        Injections.Counter walks = Injections.newCounter("walks_over_strings_with_pieces")
+        Injections.Counter walks = Injections.newCounter("walks_ahead_of_a_count")
                                              .add(InvokePointBuilder.newInvokePoint().onClass(PatternMatches.class).onMethod("walkOverKeys"))
                                              .build();
         Injections.inject(walks);
         try (SegmentReader first = segment(memory); SegmentReader second = segment(memory))
         {
-            for (int end : new int[]{ 0, 10, rows })
+            for (boolean hasPieces : new boolean[]{ false, true })
             {
-                List<SegmentReader> segments = List.of(first.forSearch(null), second.forSearch(null));
-                List<SegmentCondition> conditions = List.of(SegmentCondition.matching("s", StringPattern.like("%the%", null), true, NO_LIMIT));
-                int[] runs = end == 0 ? new int[0] : new int[]{ 0, end };
-                walks.reset();
-                PatternMatches.findInAll(segments, List.of(runs, runs), conditions, NO_LIMIT);
-                long count = 0;
-                for (SegmentReader segment : segments)
-                    count += end == 0 ? 0 : RowSearch.count(segment, conditions, runs, new int[0], row -> {}, null, NO_LIMIT);
-                assertThat(count).isEqualTo(2L * end);
-                assertThat(walks.get()).as("rows " + end).isEqualTo(end == rows ? 2 : 0);
+                for (int end : new int[]{ 0, 10, rows })
+                {
+                    List<SegmentReader> segments = List.of(first.forSearch(null), second.forSearch(null));
+                    List<SegmentCondition> conditions = List.of(SegmentCondition.matching("s", StringPattern.like("%the%", null), hasPieces, NO_LIMIT));
+                    int[] runs = end == 0 ? new int[0] : new int[]{ 0, end };
+                    walks.reset();
+                    PatternMatches.findInAll(segments, List.of(runs, runs), conditions, NO_LIMIT);
+                    long count = 0;
+                    for (SegmentReader segment : segments)
+                        count += end == 0 ? 0 : RowSearch.count(segment, conditions, runs, new int[0], row -> {}, null, NO_LIMIT);
+                    assertThat(count).isEqualTo(2L * end);
+                    assertThat(walks.get()).as("rows %d, pieces %s", end, hasPieces).isEqualTo(end == rows ? 2 : 0);
+                }
             }
         }
         finally

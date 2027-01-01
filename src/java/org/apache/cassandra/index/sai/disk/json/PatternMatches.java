@@ -56,6 +56,8 @@ public final class PatternMatches implements Closeable
     private static final int SAMPLES = 4;
     private static final int KEYS_OF_SAMPLE = 32;
     private static final int ROWS_TESTED_AT_ONCE = 1024;
+    /** To test one row, as {@link SegmentMatches#costOfRows}. Its string is in a block of its own. */
+    static final int COST_OF_TEST = PageAware.PAGE_SIZE;
     @VisibleForTesting
     static volatile int minRowsKept = 1024;
     /** So many rows that have the rarest key of a pattern are read in the time of a block. */
@@ -472,6 +474,9 @@ public final class PatternMatches implements Closeable
                 try (SegmentCursor cursor = own.cursor(); PatternMatches matches = new PatternMatches(own, condition, cursor, 0, limit, null))
                 {
                     if (matches.grams != null && !matches.isWalkInstead(isAll, share))
+                        return;
+                    // the search looks up the strings of so few rows
+                    if (share < 1 && share * segment.rowCount() * COST_OF_TEST < matches.costOfRowsIn(share))
                         return;
                     if (!matches.isFound(isAll))
                         matches.walkOverKeys(isAll);
