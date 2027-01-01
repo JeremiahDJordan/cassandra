@@ -527,8 +527,7 @@ final class SegmentMatches implements Closeable
      */
     private double costOfTest()
     {
-        // a string is in a block of its own
-        return isPattern() ? PageAware.PAGE_SIZE : SearchSteps.ENTRY_OF_SEVERAL;
+        return isPattern() ? PatternMatches.COST_OF_TEST : SearchSteps.ENTRY_OF_SEVERAL;
     }
 
     private IllegalStateException unknownKind()
