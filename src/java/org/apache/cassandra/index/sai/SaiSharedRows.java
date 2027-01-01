@@ -83,6 +83,7 @@ public final class SaiSharedRows implements Closeable
     private static final Logger logger = LoggerFactory.getLogger(SaiSharedRows.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1L, TimeUnit.MINUTES);
     private static final int ROWS_BETWEEN_CHECKS = 1024;
+    private static final long MILLIS_BETWEEN_CHECKS = 50L;
     private static final int SYNC_CHUNK_ROWS = 2048;
     private static final int LOOKUPS_BETWEEN_CHECKS = 64;
     /** After this many chunks a background memtable sync goes to the end of the queue of the comparer. */
@@ -896,6 +897,9 @@ public final class SaiSharedRows implements Closeable
     private boolean memtableSyncScheduled;
     private boolean memtableSyncRequested;
     private long memtableSyncFailedUntil = nanoTime();
+    /** Since when searches wait for the comparison, {@code null} if none does. Guarded by backgroundLock. */
+    @Nullable
+    private Long comparedSince;
     private volatile boolean closed;
 
     public SaiSharedRows(ColumnFamilyStore cfs, SSTableContextManager contextManager)
@@ -1090,9 +1094,13 @@ public final class SaiSharedRows implements Closeable
     {
         if (failedGeneration == sstableGeneration.get())
             return;
-        needsRecheck = true;
-        if (!backgroundComparing.compareAndSet(false, true))
-            return;
+        synchronized (backgroundLock)
+        {
+            needsRecheck = true;
+            if (!backgroundComparing.compareAndSet(false, true))
+                return;
+            comparedSince = null;
+        }
         SharedRows.comparer.execute(this::runBackgroundCompare);
     }
 
@@ -1121,21 +1129,70 @@ public final class SaiSharedRows implements Closeable
                 {
                     releaseAll(active);
                 }
+                synchronized (backgroundLock)
+                {
+                    comparedSince = null;
+                    backgroundLock.notifyAll();
+                }
             }
         }
         finally
         {
+            boolean runsAgain;
             synchronized (backgroundLock)
             {
-                backgroundComparing.set(false);
+                runsAgain = !closed && needsRecheck && failedGeneration != sstableGeneration.get();
+                backgroundComparing.set(runsAgain);
+                comparedSince = null;
                 backgroundLock.notifyAll();
             }
-            if (!closed && needsRecheck && failedGeneration != sstableGeneration.get()
-                && backgroundComparing.compareAndSet(false, true))
-            {
+            if (runsAgain)
                 SharedRows.comparer.execute(this::runBackgroundCompare);
+        }
+    }
+
+    /**
+     * Waits for a comparison that is queued or running, see {@link SharedRows#maxWaitForComparisonNanos()}.
+     *
+     * @return {@code null} if the segments aren't compared after that
+     */
+    @Nullable
+    private SharedRows<SstableSegment>.View viewWhenCompared(List<SstableSegment> active, QueryContext queryContext)
+    {
+        try
+        {
+            synchronized (backgroundLock)
+            {
+                while (!closed)
+                {
+                    queryContext.checkpoint();
+                    boolean isComparing = backgroundComparing.get();
+                    SharedRows<SstableSegment>.View view = sharedRows.view(active);
+                    if (view != null || !isComparing || isAnyRemoved(active))
+                        return view;
+                    if (comparedSince == null)
+                        comparedSince = nanoTime();
+                    if (nanoTime() - comparedSince > SharedRows.maxWaitForComparisonNanos())
+                        return null;
+                    backgroundLock.wait(MILLIS_BETWEEN_CHECKS);
+                }
+                return null;
             }
         }
+        catch (InterruptedException e)
+        {
+            throw new UncheckedInterruptedException(e);
+        }
+    }
+
+    private static boolean isAnyRemoved(List<SstableSegment> segments)
+    {
+        for (int i = 0; i < segments.size(); i++)
+        {
+            if (segments.get(i).isRemoved())
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -1264,8 +1321,9 @@ public final class SaiSharedRows implements Closeable
 
     /**
      * Acquires a consistent {@link QuerySnapshot} for the given SSTables and live memtables.
-     * Returns {@code null} if shared-row tracking is not ready yet (kicking off background work)
-     * or cannot cover this view so the caller falls back to live reconciliation without blocking.
+     * Waits for the comparison of SSTables that aren't compared yet. Returns {@code null} if that isn't possible, if the
+     * rows of the memtables aren't looked up in time (kicking off background work), or if this can't cover the view, so
+     * the caller falls back to live reconciliation.
      */
     @Nullable
     public QuerySnapshot acquireSnapshot(Collection<SSTableReader> sstables,
@@ -1319,21 +1377,16 @@ public final class SaiSharedRows implements Closeable
             if (activeSegments.size() >= 2)
             {
                 view = sharedRows.view(activeSegments);
+                // Load saved lists from disk without comparing; if pairs are missing, compare in the background.
+                if (view == null && sharedRows.areCompared(activeSegments))
+                    view = sharedRows.view(activeSegments);
                 if (view == null)
                 {
-                    // Load saved lists from disk without comparing; if pairs are missing, compare in the background.
-                    if (!sharedRows.areCompared(activeSegments))
-                    {
-                        triggerBackgroundCompare();
-                        return null;
-                    }
-                    view = sharedRows.view(activeSegments);
-                    if (view == null)
-                    {
-                        triggerBackgroundCompare();
-                        return null;
-                    }
+                    triggerBackgroundCompare();
+                    view = viewWhenCompared(activeSegments, queryContext);
                 }
+                if (view == null)
+                    return null;
             }
 
             Map<Descriptor, List<SharedInMemory.Rows>> memExclusions = new HashMap<>();
