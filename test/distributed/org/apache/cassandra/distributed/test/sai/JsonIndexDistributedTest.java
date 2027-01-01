@@ -41,17 +41,23 @@ import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessageFilters;
 import org.apache.cassandra.distributed.shared.ClusterUtils;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
+import org.apache.cassandra.index.json.JsonIndexSettings;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.JsonTableModel.Query;
 import org.apache.cassandra.index.json.JsonTableModel.Row;
 import org.apache.cassandra.index.json.JsonTableModel.Write;
 import org.apache.cassandra.index.json.RandomJsonTable;
+import org.apache.cassandra.index.json.model.DocumentLimits;
 import org.apache.cassandra.index.sai.json.JsonIndex;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.net.Verb;
 
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The behaviour of a JSON index across restarts, replicas and writes between pages.
@@ -147,6 +153,44 @@ public class JsonIndexDistributedTest extends JsonIndexTestBase
                 SAIUtil.waitForIndexQueryableOnAllNodes(single, KEYSPACE, "t_idx");
                 compare(single, "t", table, model, random, "round " + round, 25, ConsistencyLevel.ONE);
             }
+        }
+    }
+
+    /**
+     * As while the limits are changed on one node after the other. Only the coordinator refuses a document.
+     */
+    @Test
+    public void testCoordinatorsWithOtherLimits()
+    {
+        createTable(cluster, "limits", "BLOCKING", "{}");
+        String insert = "INSERT INTO " + KEYSPACE + ".limits (id, doc) VALUES (?, '{\"n\": 1, \"list\": [1, 2, 3, 4, 5, 77]}')";
+        cluster.get(1).runOnInstance(() -> AbstractJsonIndex.settings = new LowLimits());
+        try
+        {
+            assertThatThrownBy(() -> cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL, "refused")).hasMessageContaining("Array of 6 elements, more than 5");
+            cluster.coordinator(2).execute(insert, ConsistencyLevel.ALL, "k");
+            for (int pass = 0; pass < 2; pass++)
+            {
+                for (int node = 1; node <= 3; node++)
+                {
+                    assertRows(cluster.coordinator(node).execute("SELECT id FROM " + KEYSPACE + ".limits WHERE expr(limits_idx, '{\"query\": {\"term\": {\"list\": 77}}}')", ConsistencyLevel.ALL), row("k"));
+                    assertRows(cluster.get(node).executeInternal("SELECT id FROM " + KEYSPACE + ".limits WHERE expr(limits_idx, '{\"query\": {\"term\": {\"list\": 77}}}')"), row("k"));
+                }
+                cluster.forEach(node -> node.flush(KEYSPACE));
+            }
+        }
+        finally
+        {
+            cluster.get(1).runOnInstance(() -> AbstractJsonIndex.settings = JsonIndexSettings.OF_NODE);
+        }
+    }
+
+    private static final class LowLimits implements JsonIndexSettings
+    {
+        @Override
+        public DocumentLimits documentLimits(String keyspace)
+        {
+            return DocumentLimits.ofWrites(10, 5, 10);
         }
     }
 

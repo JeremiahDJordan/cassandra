@@ -875,6 +875,10 @@ New features
       ON books (doc) USING 'org.apache.cassandra.index.sai.json.JsonIndex', this query returns the ten cheapest books
       with the tag walk: SELECT id FROM books WHERE doc.tags = 'walk' AND doc.price < 20 ORDER BY doc.price LIMIT 10.
       The options of the index and all rules are on the page "JSON indexes" of the documentation.
+      What a written document can have, as its members and the elements of an array, can be set by the options max_members,
+      max_array_elements and max_values of the index, by the system properties cassandra.index.json.max_members,
+      .max_array_elements and .max_values of the nodes, and for each keyspace by a class that is named in
+      cassandra.index.json.settings.class.
     - Conditions on the paths of a document can use the operators of columns, IS MISSING, collection_count() for the
       length of an array, and AND, OR and NOT. A value has the type that it shows, so doc.price = '12' doesn't find the
       number 12. A marker needs a type, as in doc.price < (double) ?. Conditions on a path go through arrays only at

@@ -33,13 +33,16 @@ public final class DocumentsOverLimits
 {
     private static final int ELEMENTS = 100_001;
     private static final String LONG_NAME = "p".repeat(1100);
+    /** So many elements with a path of this length have more characters in their paths than the index takes. */
+    private static final String NAME_OF_MANY = "m".repeat(950);
+    private static final int ELEMENTS_WITH_LONG_PATHS = 10_600;
 
     private DocumentsOverLimits()
     {
     }
 
     /**
-     * @return the documents over a limit for writes, all of whose values the index has
+     * @return the documents that are too deep for a write, or have more than 2,000 members, 1,000 elements of an array or 10,000 values, all of whose values the index has
      */
     public static Map<String, String> whole()
     {
@@ -48,6 +51,7 @@ public final class DocumentsOverLimits
         documents.put("array", document(2, "\"list\": " + numbers(1100, 1050)));
         documents.put("deep", document(3, nested(20)));
         documents.put("values", document(4, "\"lists\": [" + IntStream.range(0, 12).mapToObj(i -> numbers(1000, i)).collect(Collectors.joining(", ")) + ']'));
+        documents.put("many", document(7, "\"list\": " + numbers(ELEMENTS, 77777)));
         return documents;
     }
 
@@ -59,7 +63,7 @@ public final class DocumentsOverLimits
         Map<String, String> documents = new LinkedHashMap<>();
         documents.put("deepest", document(5, nested(120)));
         documents.put("path", document(6, '"' + LONG_NAME + "\": {\"q\": 1}"));
-        documents.put("parsed", document(7, "\"list\": " + numbers(ELEMENTS, 77777)));
+        documents.put("paths", document(8, '"' + NAME_OF_MANY + "\": " + numbers(ELEMENTS_WITH_LONG_PATHS, 88888)));
         return documents;
     }
 
@@ -96,7 +100,7 @@ public final class DocumentsOverLimits
         filters.add("{\"$or\": [{\"z\": 93}, {\"kind\": \"y\"}]}");
         filters.add("{\"lists.11.999\": 11}");
         for (String value : new String[]{ "\"m2050\": 2050", "\"list\": 1050", "\"list\": 77777", "\"list." + (ELEMENTS - 1) + "\": 77777", '"' + nestedPath(20) + "\": 20",
-                                          '"' + nestedPath(120) + "\": 120", '"' + LONG_NAME + ".q\": 1", "\"z\": 93" })
+                                          '"' + nestedPath(120) + "\": 120", '"' + LONG_NAME + ".q\": 1", '"' + NAME_OF_MANY + "\": 88888", '"' + NAME_OF_MANY + '.' + (ELEMENTS_WITH_LONG_PATHS - 1) + "\": 88888", "\"z\": 93" })
         {
             String path = value.substring(0, value.indexOf(':'));
             filters.add('{' + value + '}');

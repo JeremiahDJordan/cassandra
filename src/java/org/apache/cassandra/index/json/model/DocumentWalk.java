@@ -61,6 +61,7 @@ public final class DocumentWalk
     private final DocumentLimits limits;
     private final Visitor visitor;
     private boolean isWhole = true;
+    private long bytesOfPaths;
 
     private DocumentWalk(DocumentLimits limits, Visitor visitor)
     {
@@ -137,6 +138,12 @@ public final class DocumentWalk
             isWhole = false;
         if (!path.isEmpty())
         {
+            bytesOfPaths += path.bytes();
+            if (bytesOfPaths > DocumentLimits.MAX_BYTES_OF_PATHS)
+            {
+                isWhole = false;
+                return;
+            }
             if (isReserved || value.kind() == Kind.BINARY || isUnrepresentable(value))
             {
                 visitor.onExistence(path, value);

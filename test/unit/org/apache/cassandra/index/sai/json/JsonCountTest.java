@@ -43,6 +43,7 @@ import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.JsonSAITester;
 import org.apache.cassandra.index.json.MemtableSwitch;
 import org.apache.cassandra.index.json.matcher.JsonMatcher;
+import org.apache.cassandra.index.json.model.DocumentLimits;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.sai.disk.json.MemorySegment;
 import org.apache.cassandra.inject.ActionBuilder;
@@ -555,7 +556,7 @@ public class JsonCountTest extends JsonSAITester
     {
         create("standard");
         write("short", 10, "{\"title\": \"red\"}");
-        write("long", 10, "{\"values\": [" + "0,".repeat(100_000) + "0], \"title\": \"red\"}");
+        write("long", 10, "{\"values\": [" + "0,".repeat(DocumentLimits.MOST_VALUES) + "0], \"title\": \"red\"}");
         write("empty", 10, "{\"title\": \"!\"}");
         for (int pass = 0; pass < 2; pass++)
         {

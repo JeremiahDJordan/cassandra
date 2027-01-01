@@ -63,7 +63,7 @@ public class RandomDocumentsTest
             String description = "seed " + seed + ": " + text;
             assertThat(isAccepted(text, DocumentValidatorTest.limits())).as(description).isTrue();
 
-            Walk unlimited = new Walk(text, DocumentLimits.WRITE);
+            Walk unlimited = new Walk(text, DocumentLimits.write());
             Expected expected = new Expected(unlimited.root);
             if (expected.paths.isEmpty())
                 continue;
@@ -73,9 +73,9 @@ public class RandomDocumentsTest
             int count = expected.paths.size();
             assertLowerIsRejected(text, expected.depth, limits(expected, generator).maxDepth(expected.depth - 1));
             assertLowerIsRejected(text, expected.properties,
-                                  limits(expected, generator).maxProperties(expected.properties - 1));
+                                  limits(expected, generator).maxMembers(expected.properties - 1));
             assertLowerIsRejected(text, expected.arrayLength,
-                                  limits(expected, generator).maxArrayLength(expected.arrayLength - 1));
+                                  limits(expected, generator).maxArrayElements(expected.arrayLength - 1));
             assertLowerIsRejected(text, expected.pathLength,
                                   limits(expected, generator).maxPathLength(expected.pathLength - 1));
             assertLowerIsRejected(text, count, limits(expected, generator).maxIndexedValues(count - 1));
@@ -83,7 +83,7 @@ public class RandomDocumentsTest
             assertLowerIsRejected(text, generator.values,
                                   limits(expected, generator).maxParsedValues(generator.values - 1)
                                                              .maxIndexedValues(Math.min(count, generator.values - 1))
-                                                             .maxArrayLength(Math.min(Math.max(1, expected.arrayLength),
+                                                             .maxArrayElements(Math.min(Math.max(1, expected.arrayLength),
                                                                                       generator.values - 1)));
 
             Walk walk = new Walk(text, limits(expected, generator).build());
@@ -156,8 +156,8 @@ public class RandomDocumentsTest
     {
         return DocumentValidatorTest.limits()
                                     .maxDepth(expected.depth)
-                                    .maxProperties(expected.properties)
-                                    .maxArrayLength(Math.max(1, expected.arrayLength))
+                                    .maxMembers(expected.properties)
+                                    .maxArrayElements(Math.max(1, expected.arrayLength))
                                     .maxPathLength(Math.max(1, expected.pathLength))
                                     .maxIndexedValues(expected.paths.size())
                                     .maxParsedValues(generator.values);

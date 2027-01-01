@@ -239,7 +239,7 @@ final class RowDocuments implements DocumentSource
     }
 
     @Override
-    public void validate(RowDocument document, Set<String> patternPaths, @Nullable TextPaths textPaths, int minBytesToCount)
+    public void validate(RowDocument document, DocumentLimits limits, Set<String> patternPaths, @Nullable TextPaths textPaths, int minBytesToCount)
     {
         Document ofRow = (Document) document;
         for (ColumnData ofColumn : ofRow.data)
@@ -258,7 +258,7 @@ final class RowDocuments implements DocumentSource
     {
         ColumnMetadata column = map.column();
         // without the name of the column and a dot
-        int maxLength = DocumentLimits.WRITE.maxPathLength - column.name.toString().length() - 1;
+        int maxLength = DocumentLimits.write().maxPathLength - column.name.toString().length() - 1;
         if (map instanceof ComplexColumnData)
         {
             for (Cell<?> cell : (ComplexColumnData) map)

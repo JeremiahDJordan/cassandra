@@ -1125,6 +1125,10 @@ Rules for whole-row indexes:
 | Sole `vector<float, n>` column
 | Vector column searched by `knn` or `$vector` when a table has several.
 
+| `max_members`, `max_array_elements`, `max_values`
+| Limits of the keyspace
+| The <<limits,limits>> of a written document for this index, whole numbers between 1 and 1,000,000. Not for an index of whole rows.
+
 | `compression`
 | Uncompressed
 | JSON object of table compression settings. Defaults to 4 KB chunks, allows chunks up to 32 KB, and refuses encryption.
@@ -1149,11 +1153,11 @@ JSON indexes require `Murmur3Partitioner` and count toward the `sai_indexes_per_
 
 | Object members per document
 | 2,000
-| Validated on write.
+| Validated on write. Option `max_members`.
 
 | Array length
 | 1,000 elements
-| Validated on write.
+| Validated on write. Option `max_array_elements`.
 
 | Path length
 | 1,000 characters
@@ -1165,11 +1169,15 @@ JSON indexes require `Murmur3Partitioner` and count toward the `sai_indexes_per_
 
 | Indexed values per document
 | 10,000
-| Validated on write (100,000 when indexing existing rows).
+| Validated on write (1,000,000 when indexing existing rows). Option `max_values`. Objects and arrays count, too.
 
 | Parsed values per document
-| 100,000
-| Validated on write.
+| 10 for each indexed value, at least 100,000 and at most 1,000,000
+| Validated on write. Also counts the values in reserved fields such as `$vector` and in extended values such as `{"$date": 0}`.
+
+| Paths of all values per document
+| 10,000,000 bytes
+| Validated on write. The path of each indexed value counts, with 3 bytes for each array on the way, so many values far down in a document count much more than near its root. A row in an index of whole rows is accepted with more, but each search reads it.
 
 | Distinct words and trigrams per document
 | 1,000,000 or 32,000,000 bytes
@@ -1232,6 +1240,14 @@ JSON indexes require `Murmur3Partitioner` and count toward the `sai_indexes_per_
 | Applies to `LIKE`, `REGEX`, and fuzzy searches.
 |===
 
+The limits for members, array length and indexed values of a document come from the options of the index, else from the settings of its keyspace, else from the system properties of the node.
+Settings by keyspace need a class that implements `org.apache.cassandra.index.json.JsonIndexSettings`, named in `cassandra.index.json.settings.class`.
+
+The node that coordinates a write applies these limits, and replicas never refuse a document, so nodes can have different limits while they are changed.
+Documents that are stored already stay as they are if a limit is lowered, and searches find them.
+To change the options of an index, drop it and create it again, or set the limits for the keyspace or the nodes and restart them.
+A stored document that is over a limit for existing rows, as one from before the index can be, is indexed in part, and each search reads its row.
+
 === Cache of filters
 
 A node keeps the rows that match a list of values, a range or several words of a filter for the next searches with the same condition, from its second use on.
@@ -1282,6 +1298,10 @@ The metrics of the cache `JsonIndexUpdatedRowsCache` have its size and how often
 | `cassandra.sorted_reads.max_reads_of_differences`
 | `1000`
 | Key reads per token range for replica differences during sorted paging before switching replicas and failing.
+
+| `cassandra.index.json.max_members`, `cassandra.index.json.max_array_elements`, `cassandra.index.json.max_values`
+| `2000`, `1000`, `10000`
+| <<limits,Limits>> of a written document, if neither the index nor its keyspace has others.
 
 | `cassandra.index.json.search_step_limit`
 | 80% of range timeout (2.7 billion at 10 s)

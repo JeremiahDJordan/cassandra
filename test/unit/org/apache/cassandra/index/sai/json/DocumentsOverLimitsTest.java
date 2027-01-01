@@ -37,12 +37,15 @@ import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.JsonIndexSettings;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.JsonTableModel.Query;
 import org.apache.cassandra.index.json.JsonTableModel.Row;
 import org.apache.cassandra.index.json.JsonTableModel.Write;
 import org.apache.cassandra.index.json.SortedEntries;
+import org.apache.cassandra.index.json.model.DocumentLimits;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -121,7 +124,7 @@ public class DocumentsOverLimitsTest extends JsonSAITester
         assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(1);
         assertSameAsModel("after a merge");
 
-        write(Write.updateDoc("parsed", "{\"kind\": \"x\", \"n\": 7}", ++timestamp));
+        write(Write.updateDoc("paths", "{\"kind\": \"x\", \"n\": 7}", ++timestamp));
         write(Write.deleteRow("path", ++timestamp));
         assertSameAsModel("replaced in the memtable");
         flush();
@@ -132,7 +135,7 @@ public class DocumentsOverLimitsTest extends JsonSAITester
     public void testDocumentsInTheMemtable()
     {
         createTableWithoutIndex();
-        createJsonIndex();
+        index = createIndexWith("'max_members': '2000', 'max_array_elements': '1000', 'max_values': '10000'");
         write(Write.updateDoc("other", "{\"kind\": \"y\", \"n\": 0, \"z\": 1}", ++timestamp));
         for (Map<String, String> documents : List.of(DocumentsOverLimits.whole(), DocumentsOverLimits.notWhole()))
         {
@@ -145,8 +148,95 @@ public class DocumentsOverLimitsTest extends JsonSAITester
         flush();
         assertSameAsModel("flushed");
         // the memtable has the newer document
-        writeUnchecked("parsed", DocumentsOverLimits.notWhole().get("path"));
+        writeUnchecked("paths", DocumentsOverLimits.notWhole().get("path"));
         assertSameAsModel("replaced by another one");
+    }
+
+    private void assertRefused(String doc, String message)
+    {
+        assertThatThrownBy(() -> execute("INSERT INTO %s (id, doc) VALUES ('refused', ?)", doc)).isInstanceOf(InvalidRequestException.class).hasMessageContaining(message);
+    }
+
+    private String createIndexWith(String options)
+    {
+        return createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {" + options + '}');
+    }
+
+    /**
+     * An option of the index comes before the limits of its keyspace, and these before those of the node.
+     */
+    @Test
+    public void testLimitsOfIndexAndKeyspace()
+    {
+        String members = "{\"a\": 1, \"b\": 2, \"c\": 3, \"d\": 4}";
+        String elements = "{\"a\": [1, 2, 3, 4, 5]}";
+        createTableWithoutIndex();
+        index = createIndexWith("'max_members': '3', 'max_array_elements': '4', 'max_values': '5'");
+        assertRefused(members, "more than 3 object members");
+        assertRefused(elements, "Array of 5 elements, more than 4");
+        assertRefused("{\"a\": [1, 2], \"b\": [3, 4]}", "more than 5 values");
+        execute("INSERT INTO %s (id, doc) VALUES ('k', '{\"a\": [1, 2, 3, 4]}')");
+
+        try
+        {
+            AbstractJsonIndex.settings = new JsonIndexSettings()
+            {
+                @Override
+                public DocumentLimits documentLimits(String keyspace)
+                {
+                    return keyspace.equals(KEYSPACE) ? DocumentLimits.ofWrites(3, 4, 100) : JsonIndexSettings.super.documentLimits(keyspace);
+                }
+            };
+            createTableWithoutIndex();
+            createJsonIndex();
+            assertRefused(members, "more than 3 object members");
+            assertRefused(elements, "Array of 5 elements, more than 4");
+
+            createTableWithoutIndex();
+            index = createIndexWith("'max_members': '5'");
+            execute("INSERT INTO %s (id, doc) VALUES ('k', ?)", members);
+            assertRefused(elements, "Array of 5 elements, more than 4");
+        }
+        finally
+        {
+            AbstractJsonIndex.settings = JsonIndexSettings.OF_NODE;
+        }
+        execute("INSERT INTO %s (id, doc) VALUES ('k', ?)", elements);
+    }
+
+    /**
+     * Another coordinator has accepted the document, or the limits were higher.
+     */
+    @Test
+    public void testStoredDocumentsOverLowerLimits()
+    {
+        createTableWithoutIndex();
+        index = createIndexWith("'max_members': '100000', 'max_array_elements': '200000', 'max_values': '300000'");
+        write(Write.updateDoc("other", "{\"kind\": \"y\", \"n\": 0, \"z\": 1}", ++timestamp));
+        DocumentsOverLimits.whole().forEach((id, doc) -> {
+            if (!id.equals("deep"))
+                write(Write.updateDoc(id, doc, ++timestamp));
+        });
+        flush();
+        dropIndex("DROP INDEX %s." + index);
+        index = createIndexWith("'max_members': '3', 'max_array_elements': '3', 'max_values': '3'");
+        assertSameAsModel("built with lower limits");
+        writeUnchecked("array", DocumentsOverLimits.whole().get("members"));
+        assertSameAsModel("in memory");
+        flush();
+        compact();
+        assertSameAsModel("after a merge");
+    }
+
+    @Test
+    public void testInvalidLimits()
+    {
+        createTableWithoutIndex();
+        for (String limit : List.of("0", "-1", "1000001", "9999999999", "x", ""))
+        {
+            for (String option : List.of("max_members", "max_array_elements", "max_values"))
+                assertThatThrownBy(() -> createIndexWith('\'' + option + "': '" + limit + '\'')).hasStackTraceContaining("The option " + option + " must be a whole number between 1 and 1000000: " + limit);
+        }
     }
 
     /**
@@ -264,7 +354,7 @@ public class DocumentsOverLimitsTest extends JsonSAITester
             writeUnchecked("red" + i, "{\"title\": \"red\"}");
         writeUnchecked("green", "{\"title\": \"green\", \"long\": \"" + "a".repeat(4_200_000) + "\"}");
         writeUnchecked("red20", "{\"title\": \"red\"}");
-        writeUnchecked("blue", "{\"title\": \"blue\", \"many\": [1" + ",1".repeat(100_001) + "]}");
+        writeUnchecked("blue", "{\"title\": \"blue\", \"many\": [1" + ",1".repeat(DocumentLimits.MOST_VALUES) + "]}");
         // a search reads such documents for their place and as hits, which is more than the tests let a read have
         boolean areEnabled = DatabaseDescriptor.getReadThresholdsEnabled();
         DatabaseDescriptor.setReadThresholdsEnabled(false);

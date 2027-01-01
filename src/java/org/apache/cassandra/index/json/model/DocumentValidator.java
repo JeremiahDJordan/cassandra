@@ -31,8 +31,9 @@ import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 public final class DocumentValidator
 {
     private final DocumentLimits limits;
-    private int properties;
+    private int members;
     private int visitedValues;
+    private long bytesOfPaths;
 
     private DocumentValidator(DocumentLimits limits)
     {
@@ -63,9 +64,9 @@ public final class DocumentValidator
     {
         if (container.kind() == Kind.ARRAY)
         {
-            if (container.size() > limits.maxArrayLength)
+            if (container.size() > limits.maxArrayElements)
                 throw InvalidJsonException.at(path.escaped(), "Array of " + container.size() + " elements, more than " +
-                                                              limits.maxArrayLength);
+                                                              limits.maxArrayElements);
             ArrayValue array = (ArrayValue) container;
             for (int i = 0; i < array.size(); i++)
                 visit(path.element(i), array.element(i), depth + 1, false);
@@ -76,9 +77,9 @@ public final class DocumentValidator
         for (int i = 0; i < object.size(); i++)
         {
             String name = object.name(i);
-            properties++;
-            if (properties > limits.maxProperties)
-                throw new InvalidJsonException("The document has more than " + limits.maxProperties + " object members");
+            members++;
+            if (members > limits.maxMembers)
+                throw new InvalidJsonException("The document has more than " + limits.maxMembers + " object members");
             boolean reserved = path.isRoot() && SpecialNames.isReservedField(name);
             if (!reserved)
                 checkName(path, object, name);
@@ -101,6 +102,9 @@ public final class DocumentValidator
             if (visitedValues >= limits.maxIndexedValues)
                 throw new InvalidJsonException("The document has more than " + limits.maxIndexedValues + " values to index");
             visitedValues++;
+            bytesOfPaths += path.bytes();
+            if (bytesOfPaths > DocumentLimits.MAX_BYTES_OF_PATHS)
+                throw new InvalidJsonException("The paths of the values of the document take more than " + DocumentLimits.MAX_BYTES_OF_PATHS + " bytes together");
         }
         if (isContainer)
             contents(path, value, depth);

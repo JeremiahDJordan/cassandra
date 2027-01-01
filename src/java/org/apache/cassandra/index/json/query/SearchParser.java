@@ -68,7 +68,7 @@ public abstract class SearchParser
         ObjectValue root;
         try
         {
-            root = QueryExpressionParser.read(input, DocumentLimits.WRITE.maxNumberLength);
+            root = QueryExpressionParser.read(input, DocumentLimits.write().maxNumberLength);
         }
         catch (InvalidExpressionException e)
         {

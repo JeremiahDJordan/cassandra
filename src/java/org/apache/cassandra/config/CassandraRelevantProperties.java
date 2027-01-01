@@ -636,6 +636,10 @@ public enum CassandraRelevantProperties
      * Only the default storage provider goes by this, another one decides itself how it opens the files.
      */
     JSON_INDEX_MAPPED("cassandra.index.json.mapped", "true"),
+    /** The elements that one array of a document in a column with a JSON index can have at a write, if neither the index nor its keyspace has a limit of its own. */
+    JSON_INDEX_MAX_ARRAY_ELEMENTS("cassandra.index.json.max_array_elements", "1000"),
+    /** The same for the members of all objects of a document together. */
+    JSON_INDEX_MAX_MEMBERS("cassandra.index.json.max_members", "2000"),
     /**
      * What the filters of all queries on JSON indexes can hold on a node, such as 2GiB, by default an eighth of the heap. The terms
      * and open lists for the words of a $match count, the rows that a filter collects for a range or for words, and in memtables
@@ -648,6 +652,8 @@ public enum CassandraRelevantProperties
      * A search takes one for each 1,000 lists that it opens.
      */
     JSON_INDEX_MAX_RANKED_SEARCHES("cassandra.index.json.max_ranked_searches"),
+    /** As {@link #JSON_INDEX_MAX_ARRAY_ELEMENTS}, for the values of a document, with its objects and arrays. */
+    JSON_INDEX_MAX_VALUES("cassandra.index.json.max_values", "10000"),
     /** Whether a JSON index can have the whole rows of a table, whose searches can miss rows of which some cells have expired. */
     JSON_INDEX_ROWS("cassandra.index.json.rows", "false"),
     /**
@@ -658,6 +664,8 @@ public enum CassandraRelevantProperties
      * half of it.
      */
     JSON_INDEX_SEARCH_STEP_LIMIT("cassandra.index.json.search_step_limit"),
+    /** The class of a JsonIndexSettings that has other settings for the JSON indexes of some keyspaces. */
+    JSON_INDEX_SETTINGS_CLASS("cassandra.index.json.settings.class", ""),
     /** How long a coordinator uses the counts of the words of a ranked search again for equal searches. */
     JSON_INDEX_STATISTICS_VALIDITY_IN_MS("cassandra.index.json.statistics_validity_in_ms", "10000"),
     /** startup checks properties */

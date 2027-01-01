@@ -30,6 +30,7 @@ import java.util.function.Function;
 import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Iterables;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -129,13 +130,22 @@ public abstract class AbstractJsonIndex implements Index
     /** The column that {@code $vector} means, needed if the table has several with vectors. */
     public static final String VECTOR_COLUMN_OPTION = "vector_column";
 
+    /** {@link DocumentLimits} of this index for writes. */
+    public static final String MAX_MEMBERS_OPTION = "max_members";
+    public static final String MAX_ARRAY_ELEMENTS_OPTION = "max_array_elements";
+    public static final String MAX_VALUES_OPTION = "max_values";
+    public static final Set<String> LIMIT_OPTIONS = Set.of(MAX_MEMBERS_OPTION, MAX_ARRAY_ELEMENTS_OPTION, MAX_VALUES_OPTION);
+
     /** Of a search for vectors, as in SAI. */
     private static final int MAX_VECTOR_LIMIT = 1000;
 
     /** The bytes of a string that a sort compares. */
     public static final int SORT_KEY_BYTES = 256;
 
-    protected static final DocumentLimits LIMITS = DocumentLimits.WRITE;
+    protected static final DocumentLimits LIMITS = DocumentLimits.write();
+
+    @VisibleForTesting
+    public static volatile JsonIndexSettings settings = JsonIndexSettings.fromProperty();
 
     protected final ColumnFamilyStore baseCfs;
     /** {@code null} if the documents are the rows of the table. */
@@ -150,6 +160,12 @@ public abstract class AbstractJsonIndex implements Index
     private final int minBytesToCount;
     private final IndexMetadata metadata;
     @Nullable
+    private final Integer maxMembers;
+    @Nullable
+    private final Integer maxArrayElements;
+    @Nullable
+    private final Integer maxValues;
+    @Nullable
     private final IdType idType;
 
     protected AbstractJsonIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
@@ -162,6 +178,9 @@ public abstract class AbstractJsonIndex implements Index
         this.patternPaths = paths(metadata.options, PATTERN_PATHS_OPTION);
         this.setOfPatternPaths = Set.copyOf(patternPaths);
         this.textPaths = textPaths(metadata.options);
+        this.maxMembers = limit(metadata.options, MAX_MEMBERS_OPTION);
+        this.maxArrayElements = limit(metadata.options, MAX_ARRAY_ELEMENTS_OPTION);
+        this.maxValues = limit(metadata.options, MAX_VALUES_OPTION);
         this.minBytesToCount = KeyCount.minBytesToCount(textPaths(), !patternPaths.isEmpty());
         List<ColumnMetadata> keyColumns = table.partitionKeyColumns();
         this.idType = keyColumns.size() == 1 ? new IdType(keyColumns.get(0).type, LIMITS.maxNumberLength) : null;
@@ -179,6 +198,11 @@ public abstract class AbstractJsonIndex implements Index
         textPaths(options).close();
         if (options.containsKey(VECTOR_COLUMN_OPTION))
             VectorColumn.column(table, options.get(VECTOR_COLUMN_OPTION));
+        for (String option : LIMIT_OPTIONS)
+        {
+            if (limit(options, option) != null && options.get(IndexTarget.TARGET_OPTION_NAME).isEmpty())
+                throw new InvalidRequestException("The option " + option + " is for an index on a column with documents, not for one of whole rows");
+        }
         Map<String, String> unknown = new HashMap<>(options);
         unknown.remove(IndexTarget.TARGET_OPTION_NAME);
         unknown.remove(PATTERN_PATHS_OPTION);
@@ -186,10 +210,33 @@ public abstract class AbstractJsonIndex implements Index
         unknown.remove(TYPING_PATHS_OPTION);
         unknown.remove(PHRASE_PATHS_OPTION);
         unknown.remove(VECTOR_COLUMN_OPTION);
+        unknown.keySet().removeAll(LIMIT_OPTIONS);
         unknown.remove(LuceneAnalyzer.INDEX_ANALYZER);
         unknown.remove(LuceneAnalyzer.QUERY_ANALYZER);
         unknown.keySet().removeIf(AbstractJsonIndex::isOptionOfPath);
         return unknown;
+    }
+
+    /**
+     * @return {@code null} if the index doesn't have the option
+     */
+    @Nullable
+    private static Integer limit(Map<String, String> options, String name)
+    {
+        String option = options.get(name);
+        if (option == null)
+            return null;
+        try
+        {
+            int limit = Integer.parseInt(option.trim());
+            if (DocumentLimits.isValid(limit))
+                return limit;
+        }
+        catch (NumberFormatException e)
+        {
+            // as a number out of range
+        }
+        throw new InvalidRequestException("The option " + name + " must be a whole number between 1 and " + DocumentLimits.MOST_VALUES + ": " + option);
     }
 
     /**
@@ -632,11 +679,12 @@ public abstract class AbstractJsonIndex implements Index
         // without clusterings that is all, and to go through the rows takes time
         if (update.metadata().comparator.size() == 0 && !documents.canBeInvalid(update, minBytesToCount))
             return;
+        DocumentLimits limits = settings.documentLimits(update.metadata().keyspace).with(maxMembers, maxArrayElements, maxValues);
         for (Row row : update.rows())
         {
             RowDocument document = documents.documentOf(update.partitionKey(), row);
             if (document != null && !document.isDeletion())
-                documents.validate(document, setOfPatternPaths, textPaths(), minBytesToCount);
+                documents.validate(document, limits, setOfPatternPaths, textPaths(), minBytesToCount);
         }
     }
 

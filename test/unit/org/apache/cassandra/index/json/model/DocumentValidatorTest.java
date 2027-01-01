@@ -24,20 +24,21 @@ import com.google.common.base.Strings;
 import org.junit.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class DocumentValidatorTest
 {
     static final class LimitsBuilder
     {
-        private int maxDocumentBytes = DocumentLimits.WRITE.maxDocumentBytes;
-        private int maxDepth = DocumentLimits.WRITE.maxDepth;
-        private int maxProperties = DocumentLimits.WRITE.maxProperties;
-        private int maxArrayLength = DocumentLimits.WRITE.maxArrayLength;
-        private int maxPathLength = DocumentLimits.WRITE.maxPathLength;
-        private int maxNumberLength = DocumentLimits.WRITE.maxNumberLength;
-        private int maxIndexedValues = DocumentLimits.WRITE.maxIndexedValues;
-        private int maxParsedValues = DocumentLimits.WRITE.maxParsedValues;
+        private int maxDocumentBytes = DocumentLimits.write().maxDocumentBytes;
+        private int maxDepth = DocumentLimits.write().maxDepth;
+        private int maxMembers = DocumentLimits.write().maxMembers;
+        private int maxArrayElements = DocumentLimits.write().maxArrayElements;
+        private int maxPathLength = DocumentLimits.write().maxPathLength;
+        private int maxNumberLength = DocumentLimits.write().maxNumberLength;
+        private int maxIndexedValues = DocumentLimits.write().maxIndexedValues;
+        private int maxParsedValues = DocumentLimits.write().maxParsedValues;
 
         LimitsBuilder maxDocumentBytes(int limit)
         {
@@ -51,15 +52,15 @@ public class DocumentValidatorTest
             return this;
         }
 
-        LimitsBuilder maxProperties(int limit)
+        LimitsBuilder maxMembers(int limit)
         {
-            maxProperties = limit;
+            maxMembers = limit;
             return this;
         }
 
-        LimitsBuilder maxArrayLength(int limit)
+        LimitsBuilder maxArrayElements(int limit)
         {
-            maxArrayLength = limit;
+            maxArrayElements = limit;
             return this;
         }
 
@@ -89,7 +90,7 @@ public class DocumentValidatorTest
 
         DocumentLimits build()
         {
-            return new DocumentLimits(maxDocumentBytes, maxDepth, maxProperties, maxArrayLength,
+            return new DocumentLimits(maxDocumentBytes, maxDepth, maxMembers, maxArrayElements,
                                       maxPathLength, maxNumberLength, maxIndexedValues, maxParsedValues);
         }
     }
@@ -102,23 +103,20 @@ public class DocumentValidatorTest
     @Test
     public void testDefaults()
     {
-        assertThat(DocumentLimits.WRITE.maxDocumentBytes).isEqualTo(4_000_000);
-        assertThat(DocumentLimits.WRITE.maxDepth).isEqualTo(16);
-        assertThat(DocumentLimits.WRITE.maxProperties).isEqualTo(2_000);
-        assertThat(DocumentLimits.WRITE.maxArrayLength).isEqualTo(1_000);
-        assertThat(DocumentLimits.WRITE.maxPathLength).isEqualTo(1_000);
-        assertThat(DocumentLimits.WRITE.maxNumberLength).isEqualTo(100);
-        assertThat(DocumentLimits.WRITE.maxIndexedValues).isEqualTo(10_000);
-        assertThat(DocumentLimits.WRITE.maxParsedValues).isEqualTo(100_000);
+        assertThat(DocumentLimits.write().maxDocumentBytes).isEqualTo(4_000_000);
+        assertThat(DocumentLimits.write().maxDepth).isEqualTo(16);
+        assertThat(DocumentLimits.write().maxMembers).isEqualTo(2_000);
+        assertThat(DocumentLimits.write().maxArrayElements).isEqualTo(1_000);
+        assertThat(DocumentLimits.write().maxPathLength).isEqualTo(1_000);
+        assertThat(DocumentLimits.write().maxNumberLength).isEqualTo(100);
+        assertThat(DocumentLimits.write().maxIndexedValues).isEqualTo(10_000);
+        assertThat(DocumentLimits.write().maxParsedValues).isEqualTo(100_000);
 
         assertThat(DocumentLimits.INDEX.maxDocumentBytes).isEqualTo(4_000_000);
         assertThat(DocumentLimits.INDEX.maxDepth).isEqualTo(100);
-        assertThat(DocumentLimits.INDEX.maxProperties).isEqualTo(2_000);
-        assertThat(DocumentLimits.INDEX.maxArrayLength).isEqualTo(1_000);
         assertThat(DocumentLimits.INDEX.maxPathLength).isEqualTo(1_000);
         assertThat(DocumentLimits.INDEX.maxNumberLength).isEqualTo(100);
-        assertThat(DocumentLimits.INDEX.maxIndexedValues).isEqualTo(100_000);
-        assertThat(DocumentLimits.INDEX.maxParsedValues).isEqualTo(100_000);
+        assertThat(DocumentLimits.INDEX.maxParsedValues).isEqualTo(1_000_000);
     }
 
     @Test
@@ -127,9 +125,9 @@ public class DocumentValidatorTest
         // what the other limits do not count
         for (String text : List.of("{\"_id\":[1,2]}", "{\"$vector\":[1,2]}", "{\"\":[1,2]}"))
         {
-            accept(text, limits().maxParsedValues(4).maxIndexedValues(2).maxArrayLength(2));
-            accept(text, limits().maxParsedValues(3).maxIndexedValues(2).maxArrayLength(2));
-            reject(text, limits().maxParsedValues(2).maxIndexedValues(2).maxArrayLength(2),
+            accept(text, limits().maxParsedValues(4).maxIndexedValues(2).maxArrayElements(2));
+            accept(text, limits().maxParsedValues(3).maxIndexedValues(2).maxArrayElements(2));
+            reject(text, limits().maxParsedValues(2).maxIndexedValues(2).maxArrayElements(2),
                    "more than 2 values");
         }
     }
@@ -184,26 +182,26 @@ public class DocumentValidatorTest
     }
 
     @Test
-    public void testMaxProperties() throws Exception
+    public void testMaxMembers() throws Exception
     {
         for (String text : List.of("{\"a\":1,\"b\":[{\"c\":1}]}", "{\"\":{\"a\":1,\"b\":1}}",
                                    "{\"a\":{\"$date\":1},\"b\":1,\"c\":1}",
                                    "{\"$vector\":{\"x\":1,\"y\":2},\"b\":1,\"c\":1}"))
         {
-            accept(text, limits().maxProperties(4));
-            accept(text, limits().maxProperties(3));
-            reject(text, limits().maxProperties(2), "2 object members");
+            accept(text, limits().maxMembers(4));
+            accept(text, limits().maxMembers(3));
+            reject(text, limits().maxMembers(2), "2 object members");
         }
     }
 
     @Test
-    public void testMaxArrayLength() throws Exception
+    public void testMaxArrayElements() throws Exception
     {
         for (String text : List.of("{\"a\":[1,2,3]}", "{\"a\":[[1,2,3]]}", "{\"\":[1,2,3]}"))
         {
-            accept(text, limits().maxArrayLength(4));
-            accept(text, limits().maxArrayLength(3));
-            reject(text, limits().maxArrayLength(2), "3 elements");
+            accept(text, limits().maxArrayElements(4));
+            accept(text, limits().maxArrayElements(3));
+            reject(text, limits().maxArrayElements(2), "3 elements");
         }
     }
 
@@ -244,6 +242,33 @@ public class DocumentValidatorTest
             accept(text, limits().maxIndexedValues(3));
             reject(text, limits().maxIndexedValues(2), "2 values");
         }
+    }
+
+    @Test
+    public void testMaxBytesOfPaths() throws Exception
+    {
+        LimitsBuilder limits = limits().maxArrayElements(20_000).maxIndexedValues(20_000);
+        // the array has the path, too, and each step into one counts
+        String name = "n".repeat(1000);
+        accept("{\"" + name + "\":[" + "0,".repeat(9_968) + "0]}", limits);
+        reject("{\"" + name + "\":[" + "0,".repeat(9_969) + "0]}", limits, "more than 10000000 bytes together");
+        name = "\u4E2D".repeat(500);
+        accept("{\"" + name + "\":[" + "0,".repeat(6_651) + "0]}", limits);
+        reject("{\"" + name + "\":[" + "0,".repeat(6_652) + "0]}", limits, "more than 10000000 bytes together");
+    }
+
+    @Test
+    public void testLimitsOfWrites()
+    {
+        DocumentLimits limits = DocumentLimits.ofWrites(1, 1_000_000, 500_000);
+        assertThat(limits.maxParsedValues).isEqualTo(1_000_000);
+        assertThat(limits.with(7, null, 8).maxMembers).isEqualTo(7);
+        assertThat(limits.with(7, null, 8).maxArrayElements).isEqualTo(1_000_000);
+        assertThat(limits.with(7, null, 8).maxIndexedValues).isEqualTo(8);
+        // a vector has that many
+        assertThat(limits.with(7, null, 8).maxParsedValues).isEqualTo(100_000);
+        assertThatIllegalArgumentException().isThrownBy(() -> DocumentLimits.ofWrites(0, 1, 1));
+        assertThatIllegalArgumentException().isThrownBy(() -> DocumentLimits.ofWrites(1, 1, 1_000_001));
     }
 
     @Test
@@ -303,8 +328,8 @@ public class DocumentValidatorTest
     public void testIdAndReservedFieldsAreNotChecked() throws Exception
     {
         String content = "{\"$x\":1e400,\"d\":{\"$date\":\"x\"},\"long name\":[[[[1,2,3]]]]}";
-        LimitsBuilder limits = limits().maxDepth(1).maxArrayLength(1).maxPathLength(10)
-                                       .maxIndexedValues(1).maxProperties(1);
+        LimitsBuilder limits = limits().maxDepth(1).maxArrayElements(1).maxPathLength(10)
+                                       .maxIndexedValues(1).maxMembers(1);
         for (String name : List.of("_id", "$vector", "$vectorize", "$lexical"))
             accept("{\"" + name + "\":" + content + '}', limits);
         // no property and no value

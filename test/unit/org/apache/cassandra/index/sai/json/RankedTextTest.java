@@ -66,6 +66,7 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.json.JsonSAITester;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.TextModel;
+import org.apache.cassandra.index.json.model.DocumentLimits;
 import org.apache.cassandra.index.json.search.JsonSearchMetrics;
 import org.apache.cassandra.index.json.text.FilterCache;
 import org.apache.cassandra.index.json.text.MemoryText;
@@ -1300,18 +1301,28 @@ public class RankedTextTest extends JsonSAITester
     {
         createTitles();
         writeTitle("A", "red", 0);
-        String large = "{\"title\": \"zzz\", \"a\": [1" + ",1".repeat(100_001) + "]}";
-        for (int i = 0; i < 40; i++)
+        String large = "{\"title\": \"zzz\", \"a\": [1" + ",1".repeat(DocumentLimits.MOST_VALUES) + "]}";
+        for (int i = 0; i < 10; i++)
             new RowUpdateBuilder(currentTableMetadata(), System.currentTimeMillis() * 1000, "large" + i).add("doc", large).build().applyUnsafe();
         writeTitle("B", "green", 0);
         writeTitle("C", "green", 0);
         for (int i = 0; i < 5; i++)
             writeTitle("other" + i, "other", 0);
         String search = search("{}", "red green", "\"title\"", "any");
-        // fewer documents have red
-        assertThat(ids(search, 100)).hasSize(3).startsWith("A");
-        flush();
-        assertThat(ids(search, 100)).hasSize(3).startsWith("A");
+        // they are read to see that they don't match, which is more than the tests let a read have
+        boolean areEnabled = DatabaseDescriptor.getReadThresholdsEnabled();
+        DatabaseDescriptor.setReadThresholdsEnabled(false);
+        try
+        {
+            // fewer documents have red
+            assertThat(ids(search, 100)).hasSize(3).startsWith("A");
+            flush();
+            assertThat(ids(search, 100)).hasSize(3).startsWith("A");
+        }
+        finally
+        {
+            DatabaseDescriptor.setReadThresholdsEnabled(areEnabled);
+        }
     }
 
     /**

@@ -78,6 +78,8 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.util.Collections.singletonList;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_MAX_VALUES;
+import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_SETTINGS_CLASS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_INVALID_LEGACY_SSTABLE_ROOT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_LEGACY_SSTABLE_ROOT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.TEST_CASSANDRA_TESTTAG;
@@ -326,6 +328,25 @@ public class StartupChecksTest
         startupChecks.withTest(check);
 
         verifyFailure(startupChecks, "Invalid tables: abc.def");
+    }
+
+    @Test
+    public void testJsonIndexSettings() throws Exception
+    {
+        startupChecks = startupChecks.withTest(StartupChecks.checkJsonIndexSettings);
+        try (WithProperties properties = new WithProperties().set(JSON_INDEX_MAX_VALUES, 2_000_000))
+        {
+            verifyFailure(startupChecks, "cassandra.index.json.max_values must be a whole number between 1 and 1000000: 2000000");
+        }
+        try (WithProperties properties = new WithProperties().set(JSON_INDEX_MAX_VALUES, "many"))
+        {
+            verifyFailure(startupChecks, "cassandra.index.json.max_values must be a whole number between 1 and 1000000: many");
+        }
+        startupChecks.verify(options);
+        try (WithProperties properties = new WithProperties().set(JSON_INDEX_SETTINGS_CLASS, "org.example.Missing"))
+        {
+            verifyFailure(startupChecks, "org.example.Missing");
+        }
     }
 
     @Test

@@ -90,13 +90,13 @@ final class ColumnDocuments implements DocumentSource
     }
 
     @Override
-    public void validate(RowDocument document, Set<String> patternPaths, @Nullable TextPaths textPaths, int minBytesToCount)
+    public void validate(RowDocument document, DocumentLimits limits, Set<String> patternPaths, @Nullable TextPaths textPaths, int minBytesToCount)
     {
         ByteBuffer json = ((Document) document).cell.buffer();
         ParsedDocument parsed;
         try
         {
-            parsed = DocumentValidator.validate(json, DocumentLimits.WRITE);
+            parsed = DocumentValidator.validate(json, limits);
         }
         catch (InvalidJsonException e)
         {

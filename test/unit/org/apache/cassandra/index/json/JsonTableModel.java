@@ -59,7 +59,7 @@ public final class JsonTableModel
 
     /** The bytes of a string that a sort compares. */
     private static final int SORT_KEY_BYTES = 256;
-    private static final int MAX_NUMBER_LENGTH = DocumentLimits.WRITE.maxNumberLength;
+    private static final int MAX_NUMBER_LENGTH = DocumentLimits.write().maxNumberLength;
 
     public static final class Row
     {

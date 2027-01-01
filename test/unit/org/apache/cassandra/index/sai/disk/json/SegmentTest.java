@@ -65,6 +65,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.JsonTableModel;
+import org.apache.cassandra.index.json.model.DocumentLimits;
 import org.apache.cassandra.index.json.model.DocumentParser;
 import org.apache.cassandra.index.json.model.Encodings;
 import org.apache.cassandra.index.json.model.JsonValue;
@@ -3058,7 +3059,7 @@ public class SegmentTest
     public void testDocumentsOverLimits() throws Exception
     {
         String large = "{\"a\":\"" + "x".repeat(4_000_000) + "\"}";
-        String many = "{\"a\":[" + "0,".repeat(100_000) + "1]}";
+        String many = "{\"a\":[" + "0,".repeat(DocumentLimits.MOST_VALUES) + "1]}";
         String deep = "{\"b\":" + "{\"b\":".repeat(100) + "1" + "}".repeat(100) + '}';
         String longPath = "{\"" + "c".repeat(1001) + "\":1}";
         String whole = "{\"a\":[" + "0,".repeat(20_000) + "1],\"b\":" + "{\"b\":".repeat(90) + "1" + "}".repeat(90) + '}';

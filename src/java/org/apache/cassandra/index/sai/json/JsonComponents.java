@@ -82,6 +82,8 @@ final class JsonComponents implements ComponentsContext
         Map<String, String> options = new HashMap<>(index.getIndexMetadata().options);
         // only searches use the vector column
         options.remove(JsonIndex.VECTOR_COLUMN_OPTION);
+        // and only writes the limits
+        options.keySet().removeAll(JsonIndex.LIMIT_OPTIONS);
         this.definition = IndexMetadata.fromSchemaMetadata(name, index.getIndexMetadata().kind, options);
     }
 

@@ -161,7 +161,7 @@ public class DocumentWalkTest
     @Test
     public void testPropertiesAndArrayLengthDoNotCut() throws Exception
     {
-        limits.maxProperties(1).maxArrayLength(1);
+        limits.maxMembers(1).maxArrayElements(1);
         assertThat(walk("{\"a\":[1,2],\"b\":1}")).isTrue();
         assertThat(visitor.visited).hasSize(4);
     }
@@ -181,9 +181,9 @@ public class DocumentWalkTest
             assertThat(visitor.visited).isEmpty();
         }
 
-        limits.maxDocumentBytes(100).maxParsedValues(3).maxIndexedValues(3).maxArrayLength(3);
+        limits.maxDocumentBytes(100).maxParsedValues(3).maxIndexedValues(3).maxArrayElements(3);
         assertThat(walk(text)).isTrue();
-        limits.maxParsedValues(2).maxIndexedValues(2).maxArrayLength(2);
+        limits.maxParsedValues(2).maxIndexedValues(2).maxArrayElements(2);
         assertThat(walk(text)).isFalse();
         assertThat(visitor.document).isNull();
     }

@@ -30,6 +30,7 @@ import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.json.model.DocumentLimits;
 import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.schema.ColumnMetadata;
 
@@ -80,7 +81,7 @@ public interface DocumentSource
      * @param minBytesToCount a shorter document isn't analyzed
      * @throws InvalidRequestException if the document can't be written
      */
-    void validate(RowDocument document, Set<String> patternPaths, @Nullable TextPaths textPaths, int minBytesToCount);
+    void validate(RowDocument document, DocumentLimits limits, Set<String> patternPaths, @Nullable TextPaths textPaths, int minBytesToCount);
 
     /**
      * @return whether a write can change a part of a document, so that only the memtable has the whole one after it

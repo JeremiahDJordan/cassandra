@@ -25,7 +25,9 @@ import javax.annotation.Nullable;
  */
 public final class ValuePath
 {
-    public static final ValuePath ROOT = new ValuePath(null, "", -1, 0, 0);
+    /** Into an array. */
+    private static final int BYTES_OF_STEP = 3;
+    public static final ValuePath ROOT = new ValuePath(null, "", -1, 0, 0, 0);
 
     @Nullable
     private final ValuePath parent;
@@ -34,6 +36,7 @@ public final class ValuePath
     private final int position;
     private final int names;
     private final int length;
+    private final int bytes;
     private String escaped;
     private String ofAny;
     @Nullable
@@ -44,23 +47,25 @@ public final class ValuePath
                       @Nullable String name,
                       int position,
                       int names,
-                      int length)
+                      int length,
+                      int bytes)
     {
         this.parent = parent;
         this.name = name;
         this.position = position;
         this.names = names;
         this.length = length;
+        this.bytes = bytes;
     }
 
     public ValuePath member(String name)
     {
-        return new ValuePath(this, name, -1, names + 1, lengthWith(name));
+        return new ValuePath(this, name, -1, names + 1, lengthWith(name), bytes + (names > 0 ? 1 : 0) + Utf8.length(name, Integer.MAX_VALUE));
     }
 
     public ValuePath element(int position)
     {
-        return new ValuePath(this, null, position, names, length);
+        return new ValuePath(this, null, position, names, length, bytes + BYTES_OF_STEP);
     }
 
     /**
@@ -70,6 +75,14 @@ public final class ValuePath
     int lengthWith(String name)
     {
         return length + (names > 0 ? 1 : 0) + name.length();
+    }
+
+    /**
+     * @return how many bytes an index needs for the path of this value in a key
+     */
+    int bytes()
+    {
+        return bytes;
     }
 
     @Nullable
