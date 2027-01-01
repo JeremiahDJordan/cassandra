@@ -1375,6 +1375,34 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * What a count holds depends on how many rows have several parts, not on all rows.
+     */
+    @Test
+    public void testCountOfManyRowsBesideFewWithSeveralParts() throws Throwable
+    {
+        createRowsInParts(20_000, 2);
+        long read = rowsRead();
+        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, "80KiB"))
+        {
+            assertThat(count("{\"a\": 1}")).isEqualTo(20_000);
+            assertThat(rowsRead()).isEqualTo(read);
+        }
+    }
+
+    private void createRowsInParts(int rows, int withTwoParts) throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < rows; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, 1, ?)", id, id);
+        flush();
+        for (int id = 0; id < withTwoParts; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, 1, ?)", id, id);
+        flush();
+    }
+
+    /**
      * Only the rows are read of which something that the filter asks for can have expired.
      */
     @Test

@@ -2629,20 +2629,18 @@ final class DividedRows
             asked.add(SegmentCondition.canHaveExpired(ofRow, nowInSec, work));
             asked.add(SegmentCondition.isGone(nowInSec, true, work));
         }
-        // each condition is looked for once in a source
+        // each condition is looked for once in a source, and has a bit for each of the divided rows there
         int[][] rows = new int[sources.size()][];
         BitSet[][] matching = new BitSet[asked.size()][sources.size()];
-        BitSet[] listed = new BitSet[sources.size()];
+        long divided = 0;
         for (int source = 0; source < rows.length; source++)
         {
             rows[source] = hasRows(source) ? rowsInRanges(source) : new int[0];
-            listed[source] = new BitSet();
-            for (int row : rows[source])
-                listed[source].set(row);
+            divided += rows[source].length;
             for (int c = 0; c < matching.length; c++)
             {
-                work.hold(this, matching[c], (source + 1L) * rowCount() / Byte.SIZE / rows.length);
-                matching[c][source] = new BitSet();
+                work.hold(this, matching[c], divided / Byte.SIZE);
+                matching[c][source] = new BitSet(rows[source].length);
                 if (rows[source].length > 0)
                     addMatching(source, asked.get(c), rows[source], matching[c][source]);
             }
@@ -2653,19 +2651,16 @@ final class DividedRows
             ofColumns.add(List.of(SegmentCondition.exists(column), SegmentCondition.hasDeletion(List.of(column))));
         // the parts of the rows that were counted from a part in a source before
         BitSet[] seen = new BitSet[sources.size()];
-        Arrays.setAll(seen, source -> new BitSet());
-        work.hold(this, seen, 2 * rowCount() / Byte.SIZE);
+        Arrays.setAll(seen, source -> new BitSet(rows[source].length));
+        work.hold(this, seen, divided / Byte.SIZE);
         long found = 0;
         long left = 0;
         for (int source = 0; source < rows.length; source++)
         {
             BitSet before = seen[source];
             IntArrayList unseen = new IntArrayList();
-            for (int row : rows[source])
-            {
-                if (!before.get(row))
-                    unseen.add(row);
-            }
+            for (int place = before.nextClearBit(0); place < rows[source].length; place = before.nextClearBit(place + 1))
+                unseen.add(rows[source][place]);
             int[] firstParts = unseen.toArray();
             for (int start = 0; start < firstParts.length; start += LOOKUPS_AT_ONCE)
             {
@@ -2676,6 +2671,7 @@ final class DividedRows
                 BitSet deleted = new BitSet();
                 BitSet notWhole = new BitSet();
                 int[][] parts = locate(Arrays.asList(keys), deleted, notWhole);
+                int[][] places = new int[parts.length][keys.length];
                 BitSet unread = new BitSet();
                 // those that match, but perhaps aren't there
                 BitSet unproven = new BitSet();
@@ -2683,27 +2679,32 @@ final class DividedRows
                 {
                     for (int other = 0; other < parts.length; other++)
                     {
-                        if (parts[other][i] < 0)
-                            continue;
-                        seen[other].set(parts[other][i]);
+                        places[other][i] = parts[other][i] < 0 ? -1 : Arrays.binarySearch(rows[other], parts[other][i]);
+                        if (places[other][i] >= 0)
+                            seen[other].set(places[other][i]);
                         // nobody has looked what this part says
-                        if (!listed[other].get(parts[other][i]))
+                        else if (parts[other][i] >= 0)
                             notWhole.set(i);
                     }
                     if (deleted.get(i) && leaveOutDeleted(parts, i))
                         continue;
-                    if (nowInSec != NOTHING_EXPIRES && hasPart(matching[expired], parts, i))
+                    for (int other = 0; other < parts.length; other++)
+                    {
+                        if (parts[other][i] < 0)
+                            places[other][i] = -1;
+                    }
+                    if (nowInSec != NOTHING_EXPIRES && hasPart(matching[expired], places, i))
                     {
                         // an expired value still hides an older one of another part
-                        if (!areAllIn(matching[expired + 1], parts, i))
+                        if (notWhole.get(i) || !areAllIn(matching[expired + 1], places, i))
                             unread.set(i);
                         continue;
                     }
-                    Boolean matches = notWhole.get(i) ? null : matches(conditions, values, matching, parts, i, deleted.get(i));
+                    Boolean matches = notWhole.get(i) ? null : matches(conditions, values, matching, places, i, deleted.get(i));
                     // what is left of a deleted row can have older values, too
                     if (matches == null || matches && deleted.get(i))
                         unread.set(i);
-                    else if (matches && isThere(values, matching, parts, i))
+                    else if (matches && isThere(values, matching, places, i))
                         found++;
                     else if (matches)
                         unproven.set(i);
@@ -2727,22 +2728,31 @@ final class DividedRows
 
     /**
      * @param rows ascending
+     * @param found gets the places of those that match
      */
     private void addMatching(int source, SegmentCondition condition, int[] rows, BitSet found) throws IOException
     {
         if (source < view.segments().size())
         {
             IntArrayList matching = matching(source, condition, rows);
-            for (int i = 0; i < matching.size(); i++)
-                found.set(matching.get(i));
+            for (int i = 0, place = 0; i < matching.size(); i++)
+            {
+                while (rows[place] != matching.get(i))
+                    place++;
+                found.set(place);
+            }
             return;
         }
         // not all rows of a large memtable for a few
         MemorySearch.Shard shard = view.searchedShard(source - view.segments().size());
         SegmentCondition isOneOfThem = SegmentCondition.union(List.of(SegmentCondition.rows(Collections.emptyMap(), Collections.singletonMap(shard, () -> rows))));
         RowIterator matching = shard.rows(List.of(isOneOfThem, condition), true, work).iterator();
-        for (int row = matching.next(); row != RowIterator.END; row = matching.next())
-            found.set(row);
+        for (int row = matching.next(), place = 0; row != RowIterator.END; row = matching.next())
+        {
+            while (rows[place] != row)
+                place++;
+            found.set(place);
+        }
     }
 
     private static boolean hasPart(BitSet[] matching, int[][] parts, int row)
@@ -2897,8 +2907,8 @@ final class DividedRows
     }
 
     /**
-     * @param matching for each of the conditions of {@link #count} the rows of each source
-     * @param parts of {@link #locate}
+     * @param matching for each of the conditions of {@link #count} the places of those that match among the divided rows of each source
+     * @param parts for each source such a place of each row, -1 if it has no part there
      * @param isDeleted whether a part deletes the row, which can have been written again
      * @return {@code null} if only a read tells
      */
