@@ -45,13 +45,10 @@ import org.apache.cassandra.io.util.PageAware;
  */
 final class SegmentMatches implements Closeable
 {
-    /** How many rows of a list cost as much to read as a test of one row in the column. */
-    private static final int ROWS_READ_FOR_ONE_TESTED = 1024;
-    private static final int ROWS_COLLECTED_FOR_ONE_TESTED = 256;
-    /** The same if the rows are asked for one after the other, so that many of them are in a page of the column that was read already. */
-    private static final int ROWS_COLLECTED_FOR_ONE_IN_ORDER = 32;
-    /** The same if the rows are those of many lists, which are marked in a set of bits. */
+    /** So many rows of many lists are marked in a set of bits in the time of a look for one row in a list. */
     private static final int ROWS_MARKED_FOR_ONE_TESTED = 128;
+    /** So many rows with words are read in the time in which the words are opened again. */
+    private static final int ROWS_FOR_OPENING_WORDS = 256;
     /** So many are marked in the time that a search for words needs for one that it finds and that doesn't match. */
     private static final int ROWS_MARKED_FOR_ONE_DROPPED = 2;
     /** A search that goes on for longer than a page needs collects the rows of a range after all, which costs as much for each as a step of the walk. */
@@ -64,9 +61,7 @@ final class SegmentMatches implements Closeable
     private static final int MAX_VALUES_COMPARED = 64;
     /** So many are looked for in one segment, about. */
     static final int ROWS_FOR_A_PAGE = 64;
-    /** So many keys can be looked up in the time that it takes to read a row and compare its document. */
-    private static final int LOOKUPS_FOR_ONE_ROW = 16;
-    /** So many blocks of words can be gone through for a pattern in that time. */
+    /** So many blocks of words can be gone through for a pattern in the time that it takes to read a row and compare its document. */
     private static final int BLOCKS_FOR_ONE_ROW = 4;
     /** More rows are never left to be read, as the number of those that match tells how to search for words. */
     private static final int MAX_ROWS_LEFT = 1000;
@@ -77,12 +72,8 @@ final class SegmentMatches implements Closeable
     /** So many rows are tested at once by the members of an intersection. */
     private static final int MAX_BATCH = 1024;
 
-    /** So many rows of a run are tested in a page of the column that is read once. */
-    private static final int ROWS_OF_RUN_FOR_ONE_TESTED = 256;
     /** What it costs to go to a run in one list, in entries of a list that are read. */
     private static final int ENTRIES_FOR_A_JUMP = 64;
-    /** To test a row of a run against another condition, in entries of a list that are read. */
-    private static final int ENTRIES_FOR_A_TEST = 4;
 
     private final SegmentReader segment;
     private final SegmentCondition condition;
@@ -291,7 +282,7 @@ final class SegmentMatches implements Closeable
      */
     static boolean isLeftToRows(SegmentCondition condition, long rowsLeft)
     {
-        return rowsLeft <= MAX_ROWS_LEFT && condition.lookups() > LOOKUPS_FOR_ONE_ROW * rowsLeft || rowsLeft <= MAX_ROWS_WITHOUT_WALK && condition.isLongWalk();
+        return rowsLeft <= MAX_ROWS_LEFT && (long) condition.lookups() * SearchSteps.LOOKUP_IN_ORDER > SearchSteps.ROW_READ * rowsLeft || rowsLeft <= MAX_ROWS_WITHOUT_WALK && condition.isLongWalk();
     }
 
     /**
@@ -372,7 +363,7 @@ final class SegmentMatches implements Closeable
     private double costOfTest()
     {
         // a string is in a block of its own
-        return isPattern() ? PageAware.PAGE_SIZE : ENTRIES_FOR_A_TEST;
+        return isPattern() ? PageAware.PAGE_SIZE : SearchSteps.ENTRY_OF_SEVERAL;
     }
 
     private IllegalStateException unknownKind()
@@ -652,14 +643,6 @@ final class SegmentMatches implements Closeable
             default:
                 return cost * share;
         }
-    }
-
-    /**
-     * Rows of a run are beside each other, so to test many takes few reads.
-     */
-    private long testsThatRead(long tests)
-    {
-        return runs == null ? tests : Math.min(tests, 2 + runs.rows / ROWS_OF_RUN_FOR_ONE_TESTED);
     }
 
     boolean isEmpty()
@@ -1180,7 +1163,7 @@ final class SegmentMatches implements Closeable
                 return collected.filter(rows, size);
             case RANGE:
                 tested += size;
-                if ((column() == null || isCollectingCheaper(candidates)) && collected() != null)
+                if ((column() == null || isCollectingCheaper(testsOf(candidates), candidates)) && collected() != null)
                     return collected.filter(rows, size);
                 return filterByRanks(rows, size);
             case ANY_OF:
@@ -1237,7 +1220,7 @@ final class SegmentMatches implements Closeable
 
     private boolean isTestedByLists(long candidates) throws IOException
     {
-        return !elements.isEmpty() || entries / ROWS_READ_FOR_ONE_TESTED + 2 < testsThatRead(candidates) || column() == null;
+        return !elements.isEmpty() || column() == null || costOfReading(entries, pages(entries, segment.rowCount())) < costOfTests(candidates, candidates);
     }
 
     /**
@@ -1260,7 +1243,7 @@ final class SegmentMatches implements Closeable
                 members.get(0).askForTests(rows, size, candidates);
                 break;
             case RANGE:
-                if (column() != null && !isCollectingCheaper(candidates))
+                if (column() != null && !isCollectingCheaper(testsOf(candidates), candidates))
                     ranksAsked = column.askForRanks(rows, 0, size);
                 break;
             case ANY_OF:
@@ -1396,8 +1379,9 @@ final class SegmentMatches implements Closeable
                 return collected.contains(row);
             case RANGE:
                 tested++;
-                if ((collected != null || column() == null || fitsInMemory() && count / ROWS_COLLECTED_FOR_ONE_IN_ORDER + 2 < testsThatRead(Math.max(tested, segment.rowCount() / count)))
-                    && collected() != null)
+                // nobody says how many rows come
+                long tests = Math.max(tested, segment.rowCount() / count);
+                if ((column() == null || isCollectingCheaper(tests, tests)) && collected() != null)
                     return collected.contains(row);
                 return isWanted(column.rank(row));
             case PATTERN:
@@ -1421,7 +1405,7 @@ final class SegmentMatches implements Closeable
     private boolean hasText(int row) throws IOException
     {
         // to open the rows again would be another walk through the words
-        if (collected == null && !areTooMany && row < textTarget && (condition.isLongWalk() || fitsInMemory() && count / ROWS_COLLECTED_FOR_ONE_TESTED < tested))
+        if (collected == null && !areTooMany && row < textTarget && (condition.isLongWalk() || fitsInMemory() && count / ROWS_FOR_OPENING_WORDS < tested))
             collectLists();
         if (collected != null)
             return collected.contains(row);
@@ -1635,31 +1619,54 @@ final class SegmentMatches implements Closeable
     /**
      * @return how many rows of a range are collected on the way if so many candidates are tested
      */
-    long rowsCollectedForTests(long candidates)
+    long rowsCollectedForTests(long candidates) throws IOException
     {
-        return isRange() && collected == null && count / ROWS_COLLECTED_FOR_ONE_TESTED + 2 < testsThatRead(candidates) ? count : 0;
+        return isRange() && collected == null && column() != null && isCollectingCheaper(candidates, candidates) ? count : 0;
     }
 
     /**
-     * A test in the column can take a read of the disk for each row, but the rows of a range are read in one go. A page doesn't need all
-     * candidates, but at least as many as it takes to find one that is in the range, and it needs more if so many were tested already.
+     * A page doesn't need all candidates, but at least as many as it takes to find one that is in the range, and it needs more if so many were tested already.
      */
-    private boolean isCollectingCheaper(long candidates)
+    private long testsOf(long candidates)
+    {
+        return testsForPage > 0 ? testsForPage : Math.min(candidates, Math.max(tested, segment.rowCount() / count));
+    }
+
+    /**
+     * @param tests how many of the candidates will be tested, about, which go on through the rows
+     */
+    private boolean isCollectingCheaper(long tests, long candidates) throws IOException
     {
         if (collected != null)
             return true;
-        boolean isCheaper = count / ROWS_COLLECTED_FOR_ONE_TESTED + 2 < Math.min(testsThatRead(candidates), Math.max(tested, segment.rowCount() / count));
-        if (isCheaper && testsForPage > 0)
-        {
-            // the tests go on through the ranks. The keys of a range are beside each other, and so are the lists of the values with more than a few rows
-            double rowsLeft = Math.min(1, (double) testsForPage / candidates) * segment.rowCount();
-            double pages = Math.min(testsForPage, rowsLeft * PackedNumbers.bits(column.values) / (PageAware.PAGE_SIZE * Byte.SIZE));
-            long lists = Math.min(lastRank - firstRank + 1, count / SegmentWriter.MAX_ROWS_IN_BLOCK);
-            long pagesOfLists = lists == 0 ? 0 : 1 + count * PackedNumbers.bits(segment.rowCount()) / (PageAware.PAGE_SIZE * Byte.SIZE);
-            long pagesOfKeys = 1 + (lastBlock - firstBlock) / PageAware.PAGE_SIZE;
-            return testsForPage * SearchSteps.ROW_TESTED + pages * SearchSteps.PAGE_READ > count + (double) (pagesOfKeys + pagesOfLists) * SearchSteps.PAGE_READ;
-        }
-        return isCheaper;
+        // the keys of a range are beside each other, and so are the lists of the values with more than a few rows
+        double pages = 1 + (lastBlock - firstBlock) / PageAware.PAGE_SIZE;
+        if (count >= SegmentWriter.MAX_ROWS_IN_BLOCK && count > lastRank - firstRank + 1)
+            pages += pages(count, segment.rowCount());
+        return costOfReading(count, pages) < costOfTests(tests, candidates);
+    }
+
+    private static double costOfReading(long entries, double pages)
+    {
+        return (double) entries * SearchSteps.ENTRY + pages * SearchSteps.PAGE_READ;
+    }
+
+    /**
+     * @return the steps of tests by the ranks of the rows, and those for the pages that have the ranks
+     */
+    private double costOfTests(long tests, long candidates)
+    {
+        double share = Math.min(1, (double) tests / Math.max(1, candidates));
+        double pages = Math.min(tests, pages(share * (runs == null ? segment.rowCount() : runs.rows), column.values));
+        return tests * SearchSteps.ROW_TESTED + pages * SearchSteps.PAGE_READ;
+    }
+
+    /**
+     * @return the pages for so many numbers beside each other, each in as many bits as the largest one needs
+     */
+    private static double pages(double numbers, long largest)
+    {
+        return Math.ceil(numbers * PackedNumbers.bits(largest) / (PageAware.PAGE_SIZE * Byte.SIZE));
     }
 
     /**
