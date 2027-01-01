@@ -396,7 +396,9 @@ final class RowDocuments implements DocumentSource
                 else
                     add((Cell<?>) ofColumn, hash);
             }
-            return hash[0];
+            // what the index has of the time when nothing of the row is left depends on the other columns, too
+            long expiry = expiry(false);
+            return expiry == expiry(true) ? hash[0] : 31 * hash[0] + expiry;
         }
 
         private void add(Cell<?> cell, long[] hash)
@@ -442,7 +444,7 @@ final class RowDocuments implements DocumentSource
                 document.addDeletion("");
             if (row.primaryKeyLivenessInfo().isEmpty() && !hasValue())
                 document.setNoValue();
-            long ofRow = expiry();
+            long ofRow = expiry(false);
             if (ofRow != NEVER)
                 document.addExpiry("", ofRow);
             for (ColumnData ofColumn : data)
@@ -484,14 +486,17 @@ final class RowDocuments implements DocumentSource
         }
 
         /**
+         * @param isOfIndexed whether the columns that aren't indexed are left out
          * @return when nothing of it is there any more
          */
-        private long expiry()
+        private long expiry(boolean isOfIndexed)
         {
             LivenessInfo liveness = row.primaryKeyLivenessInfo();
             long last = liveness.isEmpty() ? 0 : liveness.isExpiring() ? liveness.localExpirationTime() : NEVER;
             for (ColumnData ofColumn : data)
             {
+                if (isOfIndexed && !isIndexed(ofColumn.column()))
+                    continue;
                 for (Cell<?> cell : cells(ofColumn))
                     last = Math.max(last, cell.isTombstone() ? 0 : expiry(cell));
             }
