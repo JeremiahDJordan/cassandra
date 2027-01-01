@@ -2016,6 +2016,39 @@ public class SegmentTest
     }
 
     /**
+     * The values of a list are in nearly all blocks of keys of the path, in some of them, or before or after all others. Another path has the blocks before or behind them.
+     */
+    @Test
+    public void testListsOfManyValues() throws Exception
+    {
+        int values = 4000;
+        for (String path : new String[]{ "b", "a", "c" })
+        {
+            String[] documents = new String[6000];
+            int[][] valuesOfRows = new int[documents.length][];
+            for (int row = 0; row < documents.length; row++)
+            {
+                valuesOfRows[row] = random.ints(random.nextInt(3), 100, 100 + values).toArray();
+                documents[row] = "{\"b0\":" + row + (path.equals("b") ? ",\"a\":\"x" + row + "\",\"c\":" + row : "") +
+                                 (valuesOfRows[row].length == 0 ? "" : ",\"" + path + "\":" + Arrays.toString(valuesOfRows[row])) + '}';
+            }
+            try (SegmentReader segment = open(new SegmentFiles(write(1024, documents))))
+            {
+                for (int size : new int[]{ 1, 2, 3, 30, 300, 3000 })
+                {
+                    for (int last : new int[]{ 100, 400, 200 + values })
+                    {
+                        Set<Integer> wanted = random.ints(size, last == 100 ? 0 : 90, last).boxed().collect(Collectors.toSet());
+                        int[] expected = IntStream.range(0, documents.length).filter(row -> Arrays.stream(valuesOfRows[row]).anyMatch(wanted::contains)).toArray();
+                        SegmentCondition condition = SegmentCondition.anyOf(path, wanted.stream().map(SegmentTest::number).toArray(JsonValue[]::new));
+                        assertArrayEquals(path + ", " + size + " up to " + last, expected, foundRows(segment, rows(documents.length), List.of(condition), 0, documents.length));
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Rows that are listed are a condition like others as long as they are in a union, also if no other member has rows in the segment.
      */
     @Test
