@@ -1104,8 +1104,8 @@ public class TextQueryTest
     public void testDefinitionHasEachField() throws Exception
     {
         Supplier<Object> query = () -> new TextQuery(new int[]{ 0 }, new float[]{ 1 }, List.of(TextQuery.Word.written("shoe".getBytes(StandardCharsets.UTF_8), 1, 1, false, 1)), true, 0);
-        // the words are looked at below, a phrase has no definition, and the share is computed from the others
-        checkEachField(TextQuery.class, query, changed -> (TextQuery) changed, Set.of("words", "phrase", "rankedPhrases", "shareOfDefaults"));
+        // the words are looked at below, a phrase has no definition, the share is computed from the others, and the words of the patterns are kept for one search
+        checkEachField(TextQuery.class, query, changed -> (TextQuery) changed, Set.of("words", "phrase", "rankedPhrases", "shareOfDefaults", "termsOfPatterns"));
         // made from the others, or that of a client, see below
         checkEachField(TextQuery.Word.class,
                        () -> TextQuery.Word.written("shoe".getBytes(StandardCharsets.UTF_8), 1, 1, false, 1),

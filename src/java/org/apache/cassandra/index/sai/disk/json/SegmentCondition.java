@@ -1335,7 +1335,7 @@ public final class SegmentCondition
      */
     public static SegmentCondition text(TextQuery query, SearchLimit work)
     {
-        return new SegmentCondition(query, work);
+        return new SegmentCondition(query.isLongWalk() ? query.ofOneSearch() : query, work);
     }
 
     private static byte[] next(byte[] key)
