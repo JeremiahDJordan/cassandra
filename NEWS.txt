@@ -898,7 +898,8 @@ New features
     - "track_total_hits": true in an OpenSearch search of expr() gives the exact number of all matches with the first page
       of the rows, under the key total_hits in the custom payload of the response. It needs the consistency level ONE,
       LOCAL_ONE or NODE_LOCAL and native protocol v4. The query has the time of aggregation_request_timeout, but not more
-      than native_transport_timeout.
+      than native_transport_timeout. A search of several named partitions without a sort gives them in the order of
+      their tokens then, and not of their keys, so a LIMIT can give other rows.
     - A sorted search can be paged and reads at the consistency level of the query. A search ranked by words needs a
       LIMIT of at most 1,000. A query can have 64 conditions on documents and 65,501 bytes for them, and a document
       4,000,000 bytes and 16 levels.
