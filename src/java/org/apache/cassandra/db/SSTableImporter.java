@@ -44,6 +44,7 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -64,6 +65,7 @@ import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.ValidationMetadata;
 import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.DseUpgradeGuards;
 import org.apache.cassandra.service.StorageService;
@@ -619,9 +621,15 @@ public class SSTableImporter
             throw new CorruptIndexException("Damaged SAI components of " + (components.context() == null ? "all indexes" : "index " + components.context().getIndexName()),
                                             components.descriptor().toString());
 
-        // Opening an index always checks the metadata checksum.
-        if (!validateChecksum)
-            components.onDiskFormat().validateIndexComponent(components.get(components.metadataComponent()), true);
+        if (validateChecksum)
+            return;
+
+        // Opening an index always checks the metadata checksum, and reads checksums of pages in format JA.
+        components.onDiskFormat().validateIndexComponent(components.get(components.metadataComponent()), true);
+        if (components.has(IndexComponentType.GROUP_PAGE_CHECKSUMS))
+            components.onDiskFormat().validateIndexComponent(components.get(IndexComponentType.GROUP_PAGE_CHECKSUMS), true);
+        if (components.has(IndexComponentType.PAGE_CHECKSUMS))
+            FileUtils.closeQuietly(components.onDiskFormat().openPerIndexFiles(components, null).values());
     }
 
     /**
