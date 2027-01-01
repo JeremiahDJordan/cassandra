@@ -61,6 +61,10 @@ import org.apache.cassandra.service.ClientState;
 import org.assertj.core.util.Streams;
 import org.awaitility.core.ConditionTimeoutException;
 
+import org.apache.cassandra.db.SortedReadCommand;
+import org.apache.cassandra.distributed.api.IMessageFilters;
+import org.apache.cassandra.distributed.impl.Instance;
+
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.awaitility.Awaitility.await;
 
@@ -342,6 +346,17 @@ public class SAIUtil
             assert status == Index.Status.BUILD_FAILED
                 : "Index " + index + " not failed on node " + nodeAddress + " (status = " + status + ')';
         });
+    }
+
+    /**
+     * @param ofRows whether the matcher is for the requests for rows by key, or for those for hits
+     */
+    public static IMessageFilters.Matcher sortedReads(Cluster cluster, boolean ofRows, IMessageFilters.Matcher matcher)
+    {
+        return (from, to, message) -> {
+            boolean isOfRows = cluster.get(from).callsOnInstance(() -> ((SortedReadCommand) Instance.deserializeMessage(message).payload).rowKeys() != null).call();
+            return isOfRows == ofRows && matcher.matches(from, to, message);
+        };
     }
 
     /**

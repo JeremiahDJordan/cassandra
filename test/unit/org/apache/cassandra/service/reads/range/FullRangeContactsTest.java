@@ -366,6 +366,31 @@ public class FullRangeContactsTest
         assertTrue(reads[1] + " and " + reads[2], reads[1] >= 20 && reads[2] >= 20);
     }
 
+    /**
+     * The other nodes of its rack are still asked, as their load would go to the other racks.
+     */
+    @Test
+    public void testSortedReadsWithADownNode() throws Throwable
+    {
+        List<InetAddressAndPort> nodes = createRacks(99, 3);
+        List<InetAddressAndPort> others = new ArrayList<>(nodesOfRack(nodes, 0));
+        InetAddressAndPort down = others.remove(1);
+        deadNodes.add(down);
+        try
+        {
+            for (ConsistencyLevel level : new ConsistencyLevel[]{ ConsistencyLevel.ONE, ConsistencyLevel.QUORUM })
+            {
+                Set<InetAddressAndPort> contacts = contactsOf(keyspaces.get(3), level);
+                assertTrue(contacts.containsAll(others));
+                assertFalse(contacts.contains(down));
+            }
+        }
+        finally
+        {
+            deadNodes.remove(down);
+        }
+    }
+
     @Test
     public void testSortedReadsAvoidSlowNodes() throws Throwable
     {
