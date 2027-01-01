@@ -119,6 +119,30 @@ public class ApacheVectorIndexWriterTest extends Cassandra5ModeIndexTester
     }
 
     @Test
+    public void testClientCreatingIndexUnderVersionWithoutVectors() throws Throwable
+    {
+        requireNetwork();
+        Version current = Version.current(KEYSPACE);
+        SAIUtil.setCurrentVersion(Version.AA);
+        try
+        {
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, v vector<float, 2>)");
+            executeNet("CREATE INDEX client_vector_index ON %s(v) USING 'sai'");
+            waitForTableIndexesQueryable();
+            execute("INSERT INTO %s (pk, v) VALUES (0, [1.0, 0.0])");
+            execute("INSERT INTO %s (pk, v) VALUES (1, [0.0, 1.0])");
+            flush();
+
+            assertWrittenInApacheFormat("client_vector_index");
+            assertRows(execute("SELECT pk FROM %s ORDER BY v ANN OF [1.0, 0.1] LIMIT 1"), row(0));
+        }
+        finally
+        {
+            SAIUtil.setCurrentVersion(current);
+        }
+    }
+
+    @Test
     public void testIndexRefusedOnSSTablesWithoutJVector() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, s text, v vector<float, 2>)");

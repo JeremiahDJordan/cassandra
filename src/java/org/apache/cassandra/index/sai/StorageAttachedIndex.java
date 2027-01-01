@@ -612,6 +612,10 @@ public class StorageAttachedIndex implements Index
         if (!StorageAttachedIndex.class.getName().equals(index.getIndexClassName()))
             return;
 
+        // Apache Cassandra's format, which has vectors, is written whatever version is selected
+        if (Version.writesApacheFormat())
+            return;
+
         Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, index);
         Version selected = Version.current(table.keyspace);
         if (!selected.canWrite(TypeUtil.cellValueType(target.left, target.right)))
