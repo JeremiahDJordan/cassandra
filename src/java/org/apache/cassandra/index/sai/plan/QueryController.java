@@ -24,6 +24,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -50,6 +51,7 @@ import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Multimap;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.apache.cassandra.db.CellSourceIdentifier;
 import org.apache.cassandra.db.Clustering;
@@ -165,6 +167,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                                                                   "partition-aware version aa. Select SAI version " +
                                                                   "%s or later, flush the table and run nodetool " +
                                                                   "upgradesstables -a.";
+    private static final int MAX_VIEWS_TAKEN = 5;
+    private static final int MAX_VIEWS_RENEWED = 3;
     private static final Logger logger = LoggerFactory.getLogger(QueryController.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
 
@@ -250,7 +254,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private final Map<Pair<IndexContext, Pair<Expression, Plan.DataScope>>, Integer> mergedKeySources = new HashMap<>();
 
     private final Map<IndexContext, QueryView> queryViews = new HashMap<>();
+    /** Views that {@link #renewRankingViews()} replaced. Iterators of the query can still read from them. */
+    private final List<QueryView> replacedViews = new ArrayList<>();
     private boolean queryViewsClosed;
+    private int rankingViewsRenewed;
     @Nullable
     private OrderedSSTables cachedV10OrderSSTables;
     @Nullable
@@ -660,19 +667,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         closeKeyFilter();
 
         if (orderer != null && orderer.isBM25())
-        {
-            Version requiredVersion = Orderer.minimumBM25Version(orderer.bm25Options, orderer.isMultiColumnBM25());
-            if (orderer.isMultiColumnBM25())
-            {
-                List<IndexContext> contexts = orderer.bm25Contexts();
-                for (int i = 0; i < contexts.size(); i++)
-                    validateBM25Support(contexts.get(i), getOrderingQueryView(contexts.get(i)), requiredVersion);
-            }
-            else
-            {
-                validateBM25Support(orderer.context, getOrderingQueryView(), requiredVersion);
-            }
-        }
+            validateBM25Support();
 
         Plan.KeysIteration keysIterationPlan = buildKeysIterationPlan();
         Plan.RowsIteration rowsIteration = planFactory.fetch(keysIterationPlan);
@@ -1415,32 +1410,103 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * Creates a consistent view of indexes.
+     * Creates a consistent view of indexes. The columns of a BM25 search get theirs together.
      * Invocations are memorized - multiple calls for the same context return the same view.
      * The views are kept for the lifetime of this {@code QueryController}.
      */
     QueryView getQueryView(IndexContext context) throws QueryView.Builder.MissingIndexException
     {
         QueryView view = queryViews.get(context);
-        while (view == null)
+        if (view == null)
         {
-            QueryView taken = new QueryView.Builder(context, mergeRange, this::isInRanges, keyInFilters).build();
+            boolean isRankedWithOthers = orderer != null && orderer.isMultiColumnBM25() && orderer.bm25Contexts().contains(context);
+            takeQueryViews(isRankedWithOthers ? orderer.bm25Contexts() : Collections.singletonList(context));
+            view = queryViews.get(context);
+        }
+        return view;
+    }
+
+    /**
+     * An SSTable is added to the indexes one after another, so the views of several can differ for a moment.
+     */
+    private void takeQueryViews(List<IndexContext> contexts)
+    {
+        for (int tries = 1; ; tries++)
+        {
+            Map<IndexContext, QueryView> taken = new HashMap<>();
+            boolean isKept = false;
             try
             {
-                if (isUsable(taken, context))
-                    view = taken;
+                for (int i = 0; i < contexts.size(); i++)
+                {
+                    if (!taken.containsKey(contexts.get(i)))
+                        taken.put(contexts.get(i), takeQueryView(contexts.get(i)));
+                }
+                isKept = taken.size() == 1
+                         || tries == MAX_VIEWS_TAKEN
+                         || MultiColumnBM25Executor.consistentViewFragment(taken.values().toArray(new QueryView[0])) != null;
+                if (isKept)
+                {
+                    queryViews.putAll(taken);
+                    return;
+                }
             }
             finally
             {
-                if (view == null)
+                if (!isKept)
+                    taken.values().forEach(QueryView::close);
+            }
+            queryContext.checkpoint();
+            Uninterruptibles.sleepUninterruptibly(tries, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private QueryView takeQueryView(IndexContext context)
+    {
+        while (true)
+        {
+            QueryView taken = new QueryView.Builder(context, mergeRange, this::isInRanges, keyInFilters).build();
+            boolean isUsable = false;
+            try
+            {
+                isUsable = isUsable(taken, context);
+                if (isUsable)
+                    return taken;
+            }
+            finally
+            {
+                if (!isUsable)
                     taken.close();
             }
-
-            if (view == null)
-                queryContext.checkpoint();
+            queryContext.checkpoint();
         }
-        queryViews.put(context, view);
-        return view;
+    }
+
+    /**
+     * Takes new views of the columns of a BM25 search, for one that can't use those it has because an SSTable or a memtable
+     * is gone. Only before the search has given a row, as the reader has to use the same views.
+     *
+     * @return false if they are the current ones, or have been replaced too often
+     */
+    boolean renewRankingViews()
+    {
+        List<IndexContext> contexts = orderer.bm25Contexts();
+        boolean isCurrent = true;
+        for (int i = 0; i < contexts.size(); i++)
+            isCurrent &= getOrderingQueryView(contexts.get(i)).saiView == contexts.get(i).getView();
+        if (isCurrent || rankingViewsRenewed == MAX_VIEWS_RENEWED)
+            return false;
+
+        rankingViewsRenewed++;
+        Tracing.logAndTrace(logger, "SSTables or memtables of the search are gone, starting again with the current ones");
+        for (int i = 0; i < contexts.size(); i++)
+        {
+            QueryView replaced = queryViews.remove(contexts.get(i));
+            if (replaced != null)
+                replacedViews.add(replaced);
+        }
+        validateBM25Support();
+        return true;
     }
 
     /**
@@ -2420,6 +2486,21 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
     }
 
+    private void validateBM25Support()
+    {
+        Version requiredVersion = Orderer.minimumBM25Version(orderer.bm25Options, orderer.isMultiColumnBM25());
+        if (orderer.isMultiColumnBM25())
+        {
+            List<IndexContext> contexts = orderer.bm25Contexts();
+            for (int i = 0; i < contexts.size(); i++)
+                validateBM25Support(contexts.get(i), getOrderingQueryView(contexts.get(i)), requiredVersion);
+        }
+        else
+        {
+            validateBM25Support(orderer.context, getOrderingQueryView(), requiredVersion);
+        }
+    }
+
     private void validateBM25Support(IndexContext context, QueryView view, Version minVersion)
     {
         for (MemtableIndex index : view.memtableIndexes)
@@ -2803,6 +2884,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 entries.next().getValue().close();
                 entries.remove();
             }
+            replacedViews.forEach(QueryView::close);
+            replacedViews.clear();
         }
     }
 

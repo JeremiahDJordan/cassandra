@@ -221,7 +221,8 @@ public final class MultiColumnBM25Executor
         }
 
         ColumnFamilyStore.ViewFragment consistentView = consistentViewFragment(views);
-        if (consistentView != null && softLimit > 0 && softLimit != Integer.MAX_VALUE)
+        boolean hasLimit = softLimit > 0 && softLimit != Integer.MAX_VALUE;
+        if (consistentView != null && hasLimit)
         {
             CloseableIterator<PrimaryKeyWithSortKey> fast = tryExecuteFastPath(controller,
                                                                                cfs,
@@ -240,6 +241,8 @@ public final class MultiColumnBM25Executor
             if (fast != null)
                 return fast;
         }
+        if (fieldCount > 1 && hasLimit && controller.renewRankingViews())
+            return execute(controller, cfs, command, orderer, mergeRange, queryContext, executionController, softLimit, candidates);
 
         return executeReconciledLive(controller,
                                      cfs,
@@ -704,7 +707,7 @@ public final class MultiColumnBM25Executor
      * Returns {@code null} if a concurrent flush or compaction caused view skew between columns.
      */
     @Nullable
-    private static ColumnFamilyStore.ViewFragment consistentViewFragment(QueryView[] views)
+    static ColumnFamilyStore.ViewFragment consistentViewFragment(QueryView[] views)
     {
         ColumnFamilyStore.ViewFragment base = views[0].viewFragment;
         Set<SSTableReader> baseSstables = Collections.newSetFromMap(new IdentityHashMap<>());
