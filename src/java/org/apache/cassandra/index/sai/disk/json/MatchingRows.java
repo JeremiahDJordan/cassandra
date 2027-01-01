@@ -111,4 +111,27 @@ final class MatchingRows
         Arrays.fill(marks, 0, words, 0);
         return marks;
     }
+
+    /**
+     * Marks all rows from one to before another.
+     *
+     * @param from from the row of the first bit on, as the end
+     */
+    static void markAll(long[] marks, int from, int end)
+    {
+        if (from >= end)
+            return;
+        int first = from >> 6;
+        int last = end - 1 >> 6;
+        long bitsOfFirst = -1L << from;
+        long bitsOfLast = -1L >>> -end;
+        if (first == last)
+        {
+            marks[first] |= bitsOfFirst & bitsOfLast;
+            return;
+        }
+        marks[first] |= bitsOfFirst;
+        Arrays.fill(marks, first + 1, last, -1L);
+        marks[last] |= bitsOfLast;
+    }
 }
