@@ -109,9 +109,9 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
     private static final int HAS_RANGES_WITH_ROWS = 0x08;
     private static final int HAS_AFTER = 0x10;
     private static final int HAS_DIGESTS = 0x20;
-    // 0x40 is kept for the number of all matches
+    private static final int WANTS_TOTAL = 0x40;
     private static final int MAY_REFUSE = 0x80;
-    private static final int KNOWN_FLAGS = 0xBF;
+    private static final int KNOWN_FLAGS = 0xFF;
 
     private final Form form;
     /** That of the query, or one for each named partition or row. */
@@ -141,6 +141,8 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
     private final SortedOrder order;
     /** Whether the coordinator can ask another replica if this one is busy. */
     private final boolean mayRefuse;
+    /** Whether the answer has the number of all rows that match. */
+    private final boolean wantsTotal;
     /** {@code null} for rows, which are all given. */
     @Nullable
     private final ReadAccount account;
@@ -165,7 +167,8 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
                               long maxRowBytes,
                               long page,
                               @Nullable SortedOrder order,
-                              boolean mayRefuse)
+                              boolean mayRefuse,
+                              boolean wantsTotal)
     {
         super(Kind.SORTED, false, digestVersion, false, metadata, nowInSec, columnFilter, rowFilter, limits, indexQueryPlan, trackWarnings, null);
         Preconditions.checkArgument(!dataRanges.isEmpty(), "Nothing to read");
@@ -181,6 +184,7 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
         this.page = page;
         this.order = order;
         this.mayRefuse = mayRefuse;
+        this.wantsTotal = wantsTotal;
         this.account = form == Form.ROWS ? null : new ReadAccount(nowInSec, metadata.enforceStrictLiveness());
     }
 
@@ -198,7 +202,7 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
     {
         return new SortedReadCommand(Form.RANGES, digestVersion, query.metadata(), query.nowInSec(), query.columnFilter(), query.rowFilter(), query.limits(),
                                      query.indexQueryPlan(), query.isTrackingWarnings(), List.of(dataRange), ranges, rangesWithRows, null, null,
-                                     Math.min(hits, query.limits().count()), after, maxRowBytes, page, null, false);
+                                     Math.min(hits, query.limits().count()), after, maxRowBytes, page, null, false, false);
     }
 
     /**
@@ -210,7 +214,7 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
     {
         return new SortedReadCommand(Form.PARTITIONS, digestVersion, query.metadata(), query.nowInSec(), query.columnFilter(), query.rowFilter(), query.limits(),
                                      query.indexQueryPlan(), query.isTrackingWarnings(), dataRanges(partitions, filter), null, null, partitionsWithRows, null,
-                                     Math.min(hits, query.limits().count()), after, maxRowBytes, page, null, false);
+                                     Math.min(hits, query.limits().count()), after, maxRowBytes, page, null, false, false);
     }
 
     /**
@@ -220,7 +224,7 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
     {
         return new SortedReadCommand(Form.ROWS, 0, query.metadata(), query.nowInSec(), query.columnFilter(), RowFilter.none(), DataLimits.NONE,
                                      null, query.isTrackingWarnings(), dataRanges(query.metadata(), keys), null, null, null, keys,
-                                     0, null, maxRowBytes, page, null, false);
+                                     0, null, maxRowBytes, page, null, false, false);
     }
 
     private static List<DataRange> dataRanges(List<DecoratedKey> partitions, ClusteringIndexFilter filter)
@@ -310,7 +314,7 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
         return !isStopped && super.complete();
     }
 
-    private DecoratedKey partition(int number)
+    public DecoratedKey partition(int number)
     {
         return (DecoratedKey) dataRanges.get(number).keyRange().left;
     }
@@ -447,7 +451,7 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
     private SortedReadCommand with(DataLimits limits)
     {
         return new SortedReadCommand(form, digestVersion(), metadata(), nowInSec(), columnFilter(), rowFilter(), limits, indexQueryPlan(), isTrackingWarnings(),
-                                     dataRanges, ranges, rangesWithRows, partitionsWithRows, rowKeys, hits, after, maxRowBytes, page, order, mayRefuse);
+                                     dataRanges, ranges, rangesWithRows, partitionsWithRows, rowKeys, hits, after, maxRowBytes, page, order, mayRefuse, wantsTotal);
     }
 
     /**
@@ -456,7 +460,27 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
     public SortedReadCommand withOrder(SortedOrder order, boolean mayRefuse)
     {
         return new SortedReadCommand(form, digestVersion(), metadata(), nowInSec(), columnFilter(), rowFilter(), limits(), indexQueryPlan(), isTrackingWarnings(),
-                                     dataRanges, ranges, rangesWithRows, partitionsWithRows, rowKeys, hits, after, maxRowBytes, page, order, mayRefuse);
+                                     dataRanges, ranges, rangesWithRows, partitionsWithRows, rowKeys, hits, after, maxRowBytes, page, order, mayRefuse, wantsTotal);
+    }
+
+    /**
+     * @return the command for the first hits of its ranges or partitions, with the number of all rows that match there
+     */
+    public SortedReadCommand withTotal()
+    {
+        Preconditions.checkState(canHaveTotal(form, after, digestVersion()), "Only the first hits of one replica have a total");
+        return new SortedReadCommand(form, digestVersion(), metadata(), nowInSec(), columnFilter(), rowFilter(), limits(), indexQueryPlan(), isTrackingWarnings(),
+                                     dataRanges, ranges, rangesWithRows, partitionsWithRows, rowKeys, hits, after, maxRowBytes, page, order, mayRefuse, true);
+    }
+
+    private static boolean canHaveTotal(Form form, @Nullable SortedPlace after, int digestVersion)
+    {
+        return form != Form.ROWS && after == null && digestVersion == 0;
+    }
+
+    public boolean wantsTotal()
+    {
+        return wantsTotal;
     }
 
     public SortedOrder order()
@@ -573,7 +597,7 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
         while (found.size() < hits && placeBytes < maxPlaceBytes)
         {
             if (!partitions.hasNext())
-                return SortedReadResponse.ofHits(found, true, placed == null ? account.rows() : placed.rowsLeftOut());
+                return answer(found, true, placed);
 
             try (UnfilteredRowIterator partition = partitions.next())
             {
@@ -591,7 +615,16 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
                 placeBytes += place.serializedSize();
             }
         }
-        return SortedReadResponse.ofHits(found, false, placed == null ? account.rows() : placed.rowsLeftOut());
+        return answer(found, false, placed);
+    }
+
+    private SortedReadResponse answer(List<SortedReadResponse.Hit> found, boolean isLast, @Nullable PlacedRows placed)
+    {
+        if (placed == null)
+            return SortedReadResponse.ofHits(found, isLast, account.rows());
+        // the count can read rows, too
+        long[] totals = wantsTotal ? placed.totals() : null;
+        return SortedReadResponse.ofHits(found, isLast, placed.rowsLeftOut(), totals);
     }
 
     private SortedReadResponse rows(UnfilteredPartitionIterator partitions, boolean isLocal)
@@ -850,6 +883,7 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
                | (rangesWithRows != null ? HAS_RANGES_WITH_ROWS : 0)
                | (after != null ? HAS_AFTER : 0)
                | (digestVersion() != 0 ? HAS_DIGESTS : 0)
+               | (wantsTotal ? WANTS_TOTAL : 0)
                | (mayRefuse ? MAY_REFUSE : 0);
     }
 
@@ -995,10 +1029,11 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
             SortedPlace after = (flags & HAS_AFTER) == 0 ? null : SortedPlace.deserialize(in, metadata.partitioner);
             long maxRowBytes = in.readUnsignedVInt();
             int hitDigestVersion = (flags & HAS_DIGESTS) == 0 ? 0 : in.readUnsignedVInt32();
+            check((flags & WANTS_TOTAL) == 0 || canHaveTotal(form, after, hitDigestVersion), "A sorted read that can't have a total");
             long page = in.readUnsignedVInt();
             SortedOrder order = readOrder(in, indexQueryPlan);
             return new SortedReadCommand(form, hitDigestVersion, metadata, nowInSec, columnFilter, rowFilter, limits, indexQueryPlan, false,
-                                         dataRanges, ranges, rangesWithRows, partitionsWithRows, rowKeys, hits, after, maxRowBytes, page, order, (flags & MAY_REFUSE) != 0);
+                                         dataRanges, ranges, rangesWithRows, partitionsWithRows, rowKeys, hits, after, maxRowBytes, page, order, (flags & MAY_REFUSE) != 0, (flags & WANTS_TOTAL) != 0);
         }
 
         @Nullable
