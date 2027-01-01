@@ -40,6 +40,7 @@ final class TextReader
 
     private final TextWordsReader words;
     private final TextLengths lengths;
+    private final RowBits bits;
     private final int rows;
     private final int end;
     private final SearchLimit work;
@@ -48,17 +49,21 @@ final class TextReader
     private final HeldTerms held;
     @Nullable
     private TextWordsReader.Lookup lookup;
+    /** As the cursor that several lists use one after the other. */
+    @Nullable
+    private RowBits.Reader reusableBits;
     private int unspent;
 
     /**
      * @param stepsOfEntry when a list of rows moves to one of its entries
      * @param held by a filter, {@code null} for a ranked search
      */
-    TextReader(TextWordsReader words, TextLengths lengths, int rows, int end, SearchLimit work, int stepsOfEntry,
+    TextReader(TextWordsReader words, TextLengths lengths, RowBits bits, int rows, int end, SearchLimit work, int stepsOfEntry,
                @Nullable HeldTerms held)
     {
         this.words = words;
         this.lengths = lengths;
+        this.bits = bits;
         this.rows = rows;
         this.end = end;
         this.work = work;
@@ -141,7 +146,8 @@ final class TextReader
      */
     Rows countedRows(V10SectionB.Entry entry, boolean readFrequencies) throws IOException
     {
-        return new Rows(words.openList(entry, readFrequencies));
+        int frequent = readFrequencies ? -1 : bits.find(entry);
+        return frequent < 0 ? new Rows(words.openList(entry, readFrequencies)) : new Rows(bits.reader().moveTo(frequent, entry), entry.docFreq);
     }
 
     /**
@@ -160,6 +166,13 @@ final class TextReader
      */
     Rows countedRows(V10SectionB.Entry entry, V10PageCursor reusableCursor, boolean readFrequencies) throws IOException
     {
+        int frequent = readFrequencies ? -1 : bits.find(entry);
+        if (frequent >= 0)
+        {
+            if (reusableBits == null)
+                reusableBits = bits.reader();
+            return new Rows(reusableBits.moveTo(frequent, entry), entry.docFreq);
+        }
         return new Rows(words.openList(entry, reusableCursor, readFrequencies));
     }
 
@@ -176,7 +189,13 @@ final class TextReader
 
     final class Rows implements TextSource.WordRows, TextPhrase.RowsOfWord
     {
+        /** {@code null} if there are bits. */
+        @Nullable
         private final V10PostingList in;
+        /** Of a very frequent word, if nobody asks for more than its rows. */
+        @Nullable
+        private final RowBits.Reader bits;
+        private final int size;
         private final int rowsOfBlock;
         private int row = -1;
         /** Bytes of positions that steps were counted for. */
@@ -186,8 +205,20 @@ final class TextReader
 
         private Rows(V10PostingList in)
         {
+            this(in, null, in.size());
+        }
+
+        private Rows(RowBits.Reader bits, int size)
+        {
+            this(null, bits, size);
+        }
+
+        private Rows(@Nullable V10PostingList in, @Nullable RowBits.Reader bits, int size)
+        {
             this.in = in;
-            this.rowsOfBlock = (int) Math.min(rows, ENTRIES_OF_BLOCK * (long) rows / Math.max(1, in.size()));
+            this.bits = bits;
+            this.size = size;
+            this.rowsOfBlock = (int) Math.min(rows, ENTRIES_OF_BLOCK * (long) rows / Math.max(1, size));
         }
 
         private int moved(int target, int steps)
@@ -195,6 +226,12 @@ final class TextReader
             step(steps);
             row = target < end ? target : END;
             return row;
+        }
+
+        private int movedInBits(int target, int steps) throws IOException
+        {
+            int found = target < end ? bits.firstFrom(target) : END;
+            return moved(found, steps + bits.takePagesRead() * SearchSteps.BLOCK);
         }
 
         @Override
@@ -205,18 +242,20 @@ final class TextReader
 
         long cost()
         {
-            return in.size();
+            return size;
         }
 
         @Override
         public int next() throws IOException
         {
-            return moved(in.nextPosting(), stepsOfEntry);
+            return bits != null ? movedInBits(row + 1, stepsOfEntry) : moved(in.nextPosting(), stepsOfEntry);
         }
 
         @Override
         public int advance(int target) throws IOException
         {
+            if (bits != null)
+                return movedInBits(target, stepsOfEntry);
             int steps = target - row > rowsOfBlock ? SearchSteps.BLOCK : stepsOfEntry;
             return moved(target < end ? in.advance(target) : END, steps);
         }
@@ -228,10 +267,15 @@ final class TextReader
         public int mark(long[] marks, int first, int endOfMarks, int current) throws IOException
         {
             int last = Math.min(endOfMarks, end);
+            if (bits != null && row < last)
+            {
+                bits.mark(marks, first, row, last);
+                return movedInBits(last, 1);
+            }
             while (row < last)
             {
                 int next = (int) Math.min(last, row + BLOCKS_MARKED_AT_ONCE * Math.max(1L, rowsOfBlock));
-                int steps = 1 + (int) ((long) (next - row) * in.size() / rows);
+                int steps = 1 + (int) ((long) (next - row) * size / rows);
                 moved(in.markInto(row, next, marks, first, null), steps * SearchSteps.ENTRY);
             }
             return row;
@@ -273,7 +317,8 @@ final class TextReader
 
         void release()
         {
-            in.release();
+            if (in != null)
+                in.release();
         }
     }
 }

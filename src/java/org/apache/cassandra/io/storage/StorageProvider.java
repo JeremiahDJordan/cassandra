@@ -331,6 +331,7 @@ public interface StorageProvider
                 case JSON_TEXT_WORDS:
                 case JSON_TEXT_LENGTHS:
                 case JSON_TEXT_STARTS:
+                case JSON_TEXT_BITS:
                     return builder.mmapped(DatabaseDescriptor.getIndexAccessMode()).withChunkCache(ChunkCache.instance);
             }
             return builder.mmapped(true);

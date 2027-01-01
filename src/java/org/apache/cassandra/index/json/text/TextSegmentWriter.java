@@ -145,6 +145,8 @@ public final class TextSegmentWriter
         private final IndexOutput lengthsOut;
         private final IndexOutput startsOut;
         private final StartCounts.Writer starts;
+        private final IndexOutput bitsOut;
+        private final RowBits.Writer bits;
         private long[] fileLengths;
         private long[] fileChecksums;
 
@@ -158,6 +160,8 @@ public final class TextSegmentWriter
             lengthsOut = closer.register(files.create(TextFiles.LENGTHS));
             startsOut = closer.register(files.create(TextFiles.STARTS));
             starts = new StartCounts.Writer(startsOut, end - first);
+            bitsOut = closer.register(files.create(TextFiles.BITS));
+            bits = new RowBits.Writer(bitsOut, end - first);
             TextWordsWriter.writeDataHeader(lengthsOut);
         }
 
@@ -173,8 +177,9 @@ public final class TextSegmentWriter
             {
                 words.finish(tree);
                 starts.finish();
-                fileLengths = new long[]{ words.rowsLength(), words.wordsLength(), tree.getFilePointer(), lengthsOut.getFilePointer(), startsOut.getFilePointer() };
-                fileChecksums = new long[]{ words.rowsChecksum(), words.wordsChecksum(), tree.getChecksum(), lengthsOut.getChecksum(), startsOut.getChecksum() };
+                bits.finish();
+                fileLengths = new long[]{ words.rowsLength(), words.wordsLength(), tree.getFilePointer(), lengthsOut.getFilePointer(), startsOut.getFilePointer(), bitsOut.getFilePointer() };
+                fileChecksums = new long[]{ words.rowsChecksum(), words.wordsChecksum(), tree.getChecksum(), lengthsOut.getChecksum(), startsOut.getChecksum(), bitsOut.getChecksum() };
                 IndexOutput positions = words.positionsOutput();
                 if (positions != null)
                 {
@@ -191,10 +196,11 @@ public final class TextSegmentWriter
             files.sync(TextFiles.TREE);
             files.sync(TextFiles.LENGTHS);
             files.sync(TextFiles.STARTS);
+            files.sync(TextFiles.BITS);
             if (paths.havePositions())
                 files.sync(TextFiles.POSITIONS);
             TextSegmentWriter.this.writeMeta(files, encodedLengths.length, documents, sums, lengthMetas, words.blocksEnd(), words.treeRoot(), words.numBlocks(),
-                                             starts, fileLengths, fileChecksums);
+                                             starts, bits, fileLengths, fileChecksums);
         }
     }
 
@@ -228,8 +234,12 @@ public final class TextSegmentWriter
                 rows.end = output.end;
                 rows.given = 0;
                 rows.starts = output.starts;
+                rows.bits = output.bits;
+                output.bits.startWord();
                 output.starts.startWord(path, word.bytes, word.offset, paths.isOfMembers(path) ? MemberWords.startOfWord(word.bytes, word.offset, word.offset + word.length) : word.offset, word.length);
+                long list = output.words.rowsLength();
                 output.words.add(path, word.bytes, word.offset, word.length, rows, paths.hasPositions(path));
+                output.bits.endWord(list, path, word.bytes, word.offset, word.length);
                 output.starts.endWord(word.bytes, word.offset, word.length, rows.given);
             }
         }
@@ -243,6 +253,7 @@ public final class TextSegmentWriter
                            long treeRoot,
                            int numBlocks,
                            StartCounts.Writer starts,
+                           RowBits.Writer bits,
                            long[] fileLengths,
                            long[] fileChecksums) throws IOException
     {
@@ -267,6 +278,7 @@ public final class TextSegmentWriter
             out.writeZLong(treeRoot);
             out.writeVInt(numBlocks);
             starts.writeFirstKeys(out);
+            bits.writeWords(out);
             for (int i = 0; i < fileLengths.length; i++)
             {
                 out.writeVLong(fileLengths[i]);
@@ -507,6 +519,7 @@ public final class TextSegmentWriter
         private int first;
         private int end;
         private StartCounts.Writer starts;
+        private RowBits.Writer bits;
 
         private MergedRows(int inputs)
         {
@@ -546,6 +559,7 @@ public final class TextSegmentWriter
                 return END;
             given++;
             starts.addRow(row - first);
+            bits.addRow(row - first);
             return row - first;
         }
 

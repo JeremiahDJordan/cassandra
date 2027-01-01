@@ -17,6 +17,7 @@ package org.apache.cassandra.index.json.text;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -39,6 +40,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
+import java.util.zip.CRC32;
 import javax.annotation.Nullable;
 
 import com.google.common.base.Strings;
@@ -1922,6 +1924,135 @@ public class TextSegmentTest
             allRows(found);
             long least = entries * 10L / 25 * SearchSteps.ENTRY_OF_SEVERAL;
             assertThat(spent[0] - before).isBetween(least - 4096, least * 3);
+        }
+    }
+
+    /**
+     * Words in one of eight rows or more have bits beside their lists, which filters read.
+     */
+    @Test
+    public void testRowsOfFrequentWords() throws Exception
+    {
+        long seed = System.nanoTime();
+        Random random = new Random(seed);
+        TextPaths withPositions = new TextPaths(List.of(new TextPaths.Definition("a", "whitespace", null).withPositions(), new TextPaths.Definition("b", "whitespace", null)));
+        for (TextPaths paths : List.of(this.paths, withPositions))
+        {
+            // the last page of bits is a whole one or a part
+            int rows = paths == withPositions ? 40_003 : 3 << 15;
+            Map<String, BitSet> expected = new TreeMap<>();
+            for (String word : List.of("all", "few", "gap", "half", "most"))
+                expected.put(word, new BitSet(rows));
+            for (int i = 0; i < 25; i++)
+                expected.put("x" + i, new BitSet(rows));
+            expected.get("all").set(0, rows);
+            // rows follow each other, so that some pages have all of them and some none
+            expected.get("few").set(rows / 2, rows / 2 + rows / 8 + 1);
+            // from two sources by turns
+            List<TextSource> sources = List.of(new TextBatch(paths), new TextBatch(paths));
+            for (int row = 0; row < rows; row++)
+            {
+                expected.get("gap").set(row, random.nextInt(9) == 0);
+                expected.get("half").set(row, random.nextBoolean());
+                expected.get("most").set(row, random.nextInt(20) != 0);
+                for (int i = 0; i < 25; i++)
+                    expected.get("x" + i).set(row, random.nextInt(i % 2 == 0 ? 6 : 200) == 0);
+                StringBuilder text = new StringBuilder();
+                for (Map.Entry<String, BitSet> word : expected.entrySet())
+                    text.append(word.getValue().get(row) ? word.getKey() + ' ' : "");
+                ((TextBatch) sources.get(row % 2)).add(row / 2, Texts.document(paths, "{\"a\": \"" + text + "\", \"b\": \"all\"}"));
+            }
+            // the first output has few rows
+            int[] bounds = { 0, 100, rows };
+            MemoryFiles[] files = { new MemoryFiles(), new MemoryFiles() };
+            TextSegmentWriter.write(files, paths, bounds, CheckedSources.of(sources, UNLIMITED), List.of(row -> 2 * row, row -> 2 * row + 1), UNLIMITED);
+            for (int output = 0; output < 2; output++)
+            {
+                try (TextSegment segment = TextSegment.open(files[output], paths))
+                {
+                    segment.validate(UNLIMITED);
+                    checkRowsOfFrequentWords(segment, paths, expected, bounds[output], random, "output " + output + ", seed " + seed);
+                }
+            }
+        }
+    }
+
+    /**
+     * With the checksum of what is there, so that only the lists tell of it.
+     */
+    @Test
+    public void testOtherBitsThanRows() throws Exception
+    {
+        TextBatch batch = batch(IntStream.range(0, 1000).mapToObj(row -> row % 3 == 0 ? "x y" : "x"));
+        MemoryFiles files = new MemoryFiles();
+        TextSegmentWriter.write(files, paths, batch.rows(), CheckedSources.of(List.of(batch), UNLIMITED), List.of(row -> row), UNLIMITED);
+        byte[] bits = files.bytes(TextFiles.BITS);
+        ByteBuffer meta = ByteBuffer.wrap(files.bytes(TextFiles.META)).order(ByteOrder.LITTLE_ENDIAN);
+        int place = 0;
+        while (meta.getLong(place) != crc(bits, bits.length))
+            place++;
+        bits[bits.length / 2] ^= 1;
+        files.replace(TextFiles.BITS, bits);
+        meta.putLong(place, crc(bits, bits.length));
+        int end = meta.capacity() - Long.BYTES;
+        meta.putLong(end, crc(meta.array(), end));
+        files.replace(TextFiles.META, meta.array());
+        try (TextSegment segment = TextSegment.open(files, paths))
+        {
+            assertThatExceptionOfType(CorruptTextException.class).isThrownBy(() -> segment.validate(UNLIMITED))
+                                                                 .withMessageContaining("Other bits than the list");
+        }
+    }
+
+    private static long crc(byte[] bytes, int length)
+    {
+        CRC32 crc = new CRC32();
+        crc.update(bytes, 0, length);
+        return crc.getValue();
+    }
+
+    private void checkRowsOfFrequentWords(TextSegment segment, TextPaths paths, Map<String, BitSet> expected, int first, Random random, String message) throws Exception
+    {
+        int rows = segment.rows();
+        Map<String, BitSet> inSegment = new TreeMap<>();
+        expected.forEach((word, all) -> inSegment.put(word, all.get(first, first + rows)));
+        if (rows > 1000)
+        {
+            int path = paths.query("all", Map.of("a", 1f), Texts.words(false)).path(0);
+            for (Map.Entry<String, BitSet> word : inSegment.entrySet())
+            {
+                assertThat(segment.hasBits(segment.words().find(path, word.getKey().getBytes(StandardCharsets.UTF_8)))).as(word.getKey() + ", " + message)
+                                                                                                                       .isEqualTo(8L * word.getValue().cardinality() >= rows);
+            }
+        }
+        for (String text : List.of("all", "few", "gap", "half", "most", "half few", "most half gap", "few gap", "x%"))
+        {
+            for (boolean isAll : new boolean[]{ true, false })
+            {
+                boolean isPattern = text.endsWith("%");
+                List<String> words = isPattern ? inSegment.keySet().stream().filter(word -> word.startsWith("x")).collect(Collectors.toList()) : List.of(text.split(" "));
+                BitSet matching = new BitSet(rows);
+                matching.set(0, isAll && !isPattern ? rows : 0);
+                for (String word : words)
+                {
+                    if (isAll && !isPattern)
+                        matching.and(inSegment.get(word));
+                    else
+                        matching.or(inSegment.get(word));
+                }
+                List<Integer> wanted = matching.stream().boxed().collect(Collectors.toList());
+                TextQuery query = isPattern ? paths.wordLike(text, null, false, List.of("a")) : paths.query(text, Map.of("a", 1f), Texts.words(isAll));
+                String description = text + ", all: " + isAll + ", " + message;
+                // many words are also read one after the other
+                for (SearchLimit limit : List.of(UNLIMITED, ONE_LIST_BESIDE_WINDOWS))
+                {
+                    assertThat(allRows(segment.rows(query, limit))).as(description).isEqualTo(wanted);
+                    assertThat(markedRows(segment.rows(query, limit), random)).as(description).isEqualTo(wanted);
+                }
+                long seedOfJumps = random.nextLong();
+                assertThat(rows(segment.rows(query, UNLIMITED), new Random(seedOfJumps))).as(description)
+                                                                                         .isEqualTo(rows(expectedRows(matching.stream().toArray()), new Random(seedOfJumps)));
+            }
         }
     }
 
