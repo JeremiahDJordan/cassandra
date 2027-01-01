@@ -360,6 +360,90 @@ public class SortedReadLocalTest extends SAITester
     }
 
     /**
+     * They are in the metrics of the table, but the thresholds only count those of the hits.
+     */
+    @Test
+    public void testRowsThatAreNotHits()
+    {
+        // newer formats sort the rows that match without their values
+        SAIUtil.setCurrentVersion(Version.EC);
+        try
+        {
+            assertRowsThatAreNotHits();
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
+        }
+    }
+
+    private void assertRowsThatAreNotHits()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, x int)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex'");
+        int rows = 3000;
+        for (int i = 0; i < rows; i++)
+            execute("INSERT INTO %s (k, v, x) VALUES (?, ?, ?)", i, i, i % 2);
+        flush();
+        // of the values by which the rows that match are sorted
+        String unplanned = " WITH optimizer_options = {'query_optimization_level': '0'}";
+        run(command(query("SELECT * FROM %s WHERE x = 1 ORDER BY v LIMIT 5" + unplanned), 5, null, 0, 0));
+        assertThat(mostLiveRows()).isBetween(rows / 2L, rows - 1L);
+        // of rows that have another place in the order since the flush
+        for (int i = 0; i < rows - 5; i++)
+            execute("UPDATE %s SET v = ? WHERE k = ?", rows + i, i);
+        run(command(query("SELECT * FROM %s ORDER BY v LIMIT 5"), 5, null, 0, 0));
+        assertThat(mostLiveRows()).isGreaterThanOrEqualTo(rows);
+
+        for (int i = 0; i < 40; i++)
+            execute("DELETE FROM %s WHERE k = ?", i);
+        GuardrailsOptions guardrails = DatabaseDescriptor.getGuardrailsConfig();
+        int warn = guardrails.getTombstoneWarnThreshold();
+        int fail = guardrails.getTombstoneFailThreshold();
+        guardrails.setTombstonesThreshold(5, 10);
+        try
+        {
+            long before = getCurrentColumnFamilyStore().metric.tombstoneScannedCounter.getCount();
+            SortedReadResponse response = run(command(query("SELECT * FROM %s ORDER BY v LIMIT 5"), 5, null, 0, 0));
+            assertThat(response.hits).hasSize(5);
+            assertThat(response.rowsLeftOut).isGreaterThanOrEqualTo(rows - 5);
+            assertThat(getCurrentColumnFamilyStore().metric.tombstoneScannedCounter.getCount() - before).isEqualTo(40);
+        }
+        finally
+        {
+            guardrails.setTombstonesThreshold(warn, fail);
+        }
+    }
+
+    /**
+     * The static value matches for all rows of the partition, whose keys and values are read to sort them.
+     */
+    @Test
+    public void testRowsOfStaticMatch()
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, s int static, PRIMARY KEY (k, c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        execute("UPDATE %s SET s = 1 WHERE k = 1");
+        for (int i = 0; i < 200; i++)
+            execute("INSERT INTO %s (k, c, v) VALUES (1, ?, ?)", i, i);
+        String filterFirst = " WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}";
+        SortedReadResponse response = run(command(query("SELECT * FROM %s WHERE s = 1 ORDER BY v LIMIT 1" + filterFirst), 1, null, 0, 0));
+        assertThat(response.hits).hasSize(1);
+        assertThat(response.rowsLeftOut).isGreaterThanOrEqualTo(400);
+    }
+
+    /**
+     * @return those of the largest read until now
+     */
+    private long mostLiveRows()
+    {
+        return getCurrentColumnFamilyStore().metric.liveScannedHistogram.tableOrKeyspaceHistogram().getSnapshot().getMax();
+    }
+
+    /**
      * The thresholds are those of the request, not of each of its rows.
      */
     @Test
