@@ -18,13 +18,16 @@ package org.apache.cassandra.service.reads.range;
 
 import java.net.UnknownHostException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 import com.google.common.collect.HashMultimap;
@@ -58,17 +61,20 @@ import org.apache.cassandra.locator.DynamicEndpointSnitch;
 import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.SimpleSnitch;
 import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.reads.sorted.SortedReadPlan;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_FAILURE_DETECTOR_PROPERTY;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -260,6 +266,202 @@ public class FullRangeContactsTest
         {
             DatabaseDescriptor.setEndpointSnitch(new TestSnitch());
         }
+    }
+
+    /**
+     * The plan of a sorted read has the replicas that the plans for each range have, in another order.
+     */
+    @Test
+    public void testSortedReadsOfRandomClusters() throws Throwable
+    {
+        long seed = System.nanoTime();
+        Random random = new Random(seed);
+        int found = 0;
+        for (int i = 0; i < 100; i++)
+        {
+            List<InetAddressAndPort> nodes = createCluster(random);
+            DynamicEndpointSnitch snitch = createDynamicSnitch(random, nodes);
+            DatabaseDescriptor.setEndpointSnitch(snitch);
+            try
+            {
+                changeStates(random, nodes);
+                for (Keyspace keyspace : keyspaces)
+                {
+                    for (ConsistencyLevel level : LEVELS)
+                        found += assertSameReplicas("seed " + seed + ", cluster " + i + ", keyspace " + keyspace.getName() + ", " + level, keyspace, level) ? 1 : 0;
+                }
+            }
+            finally
+            {
+                DatabaseDescriptor.setEndpointSnitch(new TestSnitch());
+                snitch.close();
+            }
+        }
+        assertTrue(found > 100);
+    }
+
+    private static boolean assertSameReplicas(String message, Keyspace keyspace, ConsistencyLevel level)
+    {
+        SortedReadPlan plan = sortedReadPlan(keyspace, level);
+        if (contactsByRange(keyspace, level) == null)
+        {
+            assertNull(message, plan);
+            return false;
+        }
+        assertNotNull(message, plan);
+        PartitionRangeReadCommand command = command(keyspace, DataRange.allData(Murmur3Partitioner.instance));
+        Iterator<SortedReadPlan.Range> ranges = plan.ranges.iterator();
+        SortedReadPlan.Range range = ranges.next();
+        assertTrue(message, range.bounds.left.isMinimum());
+        ReplicaPlanIterator expected = new ReplicaPlanIterator(command.dataRange().keyRange(), command.indexQueryPlan(), keyspace, level);
+        while (expected.hasNext())
+        {
+            ReplicaPlan.ForRangeRead ofRange = expected.next();
+            if (!range.bounds.right.isMinimum() && range.bounds.right.compareTo(ofRange.range().left) <= 0)
+            {
+                SortedReadPlan.Range next = ranges.next();
+                assertEquals(message, range.bounds.right, next.bounds.left);
+                range = next;
+            }
+            assertEquals(message, ofRange.readCandidates().endpoints(), endpoints(range.replicas.candidates));
+            assertEquals(message, ofRange.contacts().size(), range.replicas.contacts);
+            // those with a complete index come first
+            assertEquals(message, countComplete(keyspace, ofRange.contacts().endpoints()), countComplete(keyspace, endpoints(range.replicas.candidates.subList(0, range.replicas.contacts))));
+        }
+        assertTrue(message, range.bounds.right.isMinimum());
+        assertFalse(message, ranges.hasNext());
+        return true;
+    }
+
+    private static int countComplete(Keyspace keyspace, Set<InetAddressAndPort> nodes)
+    {
+        int complete = 0;
+        for (InetAddressAndPort node : nodes)
+        {
+            boolean isComplete = true;
+            for (String index : INDEXES)
+                isComplete &= IndexStatusManager.instance.getIndexStatus(node, keyspace.getName(), index) == Index.Status.BUILD_SUCCEEDED;
+            complete += isComplete ? 1 : 0;
+        }
+        return complete;
+    }
+
+    @Test
+    public void testSortedReadsOfWholeRacks() throws Throwable
+    {
+        List<InetAddressAndPort> nodes = createRacks(99, 3);
+        Keyspace keyspace = keyspaces.get(3);
+        int[] reads = new int[3];
+        for (int i = 0; i < 100; i++)
+        {
+            assertEquals(Set.copyOf(nodesOfRack(nodes, 0)), contactsOf(keyspace, ConsistencyLevel.ONE));
+            Set<InetAddressAndPort> contacts = contactsOf(keyspace, ConsistencyLevel.QUORUM);
+            assertEquals(66, contacts.size());
+            for (int rack = 0; rack < 3; rack++)
+                reads[rack] += contacts.containsAll(nodesOfRack(nodes, rack)) ? 1 : 0;
+        }
+        // the other racks are chosen at random
+        assertEquals(100, reads[0]);
+        assertEquals(100, reads[1] + reads[2]);
+        assertTrue(reads[1] + " and " + reads[2], reads[1] >= 20 && reads[2] >= 20);
+    }
+
+    @Test
+    public void testSortedReadsAvoidSlowNodes() throws Throwable
+    {
+        List<InetAddressAndPort> nodes = createRacks(12, 3);
+        Keyspace keyspace = keyspaces.get(3);
+        DatabaseDescriptor.setDynamicBadnessThreshold(1);
+        // one slow node takes its rack out
+        assertContactsWithSlowNodes(keyspace, nodes, Set.of(nodes.get(4)), contacts -> assertTrue(Collections.disjoint(contacts, nodesOfRack(nodes, 1))));
+        // with one in each rack, only ranges that have two of them need one
+        Set<InetAddressAndPort> slow = Set.of(nodes.get(3), nodes.get(4), nodes.get(5));
+        assertContactsWithSlowNodes(keyspace, nodes, slow, contacts -> {
+            for (SortedReadPlan.Range range : sortedReadPlan(keyspace, ConsistencyLevel.QUORUM).ranges)
+            {
+                Set<InetAddressAndPort> candidates = new HashSet<>(endpoints(range.replicas.candidates));
+                candidates.retainAll(slow);
+                Set<InetAddressAndPort> asked = new HashSet<>(endpoints(range.replicas.candidates.subList(0, range.replicas.contacts)));
+                asked.retainAll(slow);
+                assertEquals(Math.max(0, candidates.size() - 1), asked.size());
+            }
+        });
+    }
+
+    private static void assertContactsWithSlowNodes(Keyspace keyspace, List<InetAddressAndPort> nodes, Set<InetAddressAndPort> slow, Consumer<Set<InetAddressAndPort>> check)
+    {
+        DynamicEndpointSnitch snitch = new DynamicEndpointSnitch(new TestSnitch(), "FullRangeContactsTest" + slow.size());
+        try
+        {
+            for (InetAddressAndPort node : nodes)
+                snitch.receiveTiming(node, slow.contains(node) ? 1000 : 10, MILLISECONDS);
+            snitch.updateScores();
+            DatabaseDescriptor.setEndpointSnitch(snitch);
+            for (int i = 0; i < 4; i++)
+                check.accept(contactsOf(keyspace, ConsistencyLevel.QUORUM));
+        }
+        finally
+        {
+            DatabaseDescriptor.setEndpointSnitch(new TestSnitch());
+            snitch.close();
+        }
+    }
+
+    private static SortedReadPlan sortedReadPlan(Keyspace keyspace, ConsistencyLevel level)
+    {
+        return SortedReadPlanner.planWholeRing(command(keyspace, DataRange.allData(Murmur3Partitioner.instance)), keyspace, level, 0);
+    }
+
+    private static Set<InetAddressAndPort> contactsOf(Keyspace keyspace, ConsistencyLevel level)
+    {
+        Set<InetAddressAndPort> contacts = new HashSet<>();
+        for (SortedReadPlan.Range range : sortedReadPlan(keyspace, level).ranges)
+            contacts.addAll(endpoints(range.replicas.candidates.subList(0, range.replicas.contacts)));
+        return contacts;
+    }
+
+    private static Set<InetAddressAndPort> endpoints(List<Replica> replicas)
+    {
+        Set<InetAddressAndPort> endpoints = new HashSet<>();
+        for (Replica replica : replicas)
+            endpoints.add(replica.endpoint());
+        return endpoints;
+    }
+
+    /**
+     * @return the nodes, each in the next rack, and the first of them this one
+     */
+    private static List<InetAddressAndPort> createRacks(int count, int racks) throws UnknownHostException
+    {
+        Random random = new Random(1);
+        List<InetAddressAndPort> nodes = new ArrayList<>();
+        Multimap<InetAddressAndPort, Token> tokens = HashMultimap.create();
+        locations.clear();
+        deadNodes.clear();
+        IndexStatusManager.instance.peerIndexStatus.clear();
+        for (int i = 0; i < count; i++)
+        {
+            InetAddressAndPort node = i == 0 ? FBUtilities.getBroadcastAddressAndPort() : InetAddressAndPort.getByName("127.0.0." + (i + 1));
+            nodes.add(node);
+            locations.put(node, new String[]{ "dc0", "rack" + i % racks });
+            for (int j = 0; j < 16; j++)
+                tokens.put(node, Murmur3Partitioner.instance.getRandomToken(random));
+        }
+        TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadata();
+        tokenMetadata.clearUnsafe();
+        tokenMetadata.updateNormalTokens(tokens);
+        return nodes;
+    }
+
+    private static List<InetAddressAndPort> nodesOfRack(List<InetAddressAndPort> nodes, int rack)
+    {
+        List<InetAddressAndPort> ofRack = new ArrayList<>();
+        for (InetAddressAndPort node : nodes)
+        {
+            if (locations.get(node)[1].equals("rack" + rack))
+                ofRack.add(node);
+        }
+        return ofRack;
     }
 
     private static List<InetAddressAndPort> createCluster(Random random) throws UnknownHostException
