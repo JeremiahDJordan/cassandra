@@ -110,6 +110,9 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.SchemaProvider;
 import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.sensors.read.TrackingRowIterator;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.ClientState;
@@ -284,6 +287,15 @@ public abstract class ReadCommand extends AbstractReadQuery
     public int rowLimit()
     {
         return limits().rows();
+    }
+
+    /**
+     * @return for the rows that an index reads and doesn't give to this command, {@code null} if they are only in the metrics of the index
+     */
+    @Nullable
+    public ReadAccount readAccount()
+    {
+        return null;
     }
 
     /**
@@ -1088,10 +1100,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             {
                 recordReadLatency(metric, nanoTime() - startTimeNanos);
 
-                metric.incLiveRows(liveRows);
-                metric.incTombstones(tombstones.get(), tombstones.checkAndTriggerWarning());
-
-                Tracing.trace("Read {} live rows and {} tombstone ones", liveRows, tombstones.get());
+                recordScannedRows(metric, liveRows, tombstones.get(), tombstones.checkAndTriggerWarning());
             }
         }
 
@@ -1989,6 +1998,45 @@ public abstract class ReadCommand extends AbstractReadQuery
                    + command.selectionSerializedSize(version)
                    + command.indexSerializedSize(version);
         }
+    }
+
+    private void recordScannedRows(TableMetrics metric, long liveRows, long tombstones, boolean triggersWarning)
+    {
+        ReadAccount account = readAccount();
+        if (account != null)
+        {
+            liveRows += account.liveRows();
+            tombstones += account.tombstones();
+            RequestSensors sensors = RequestTracker.instance.get();
+            if (sensors != null)
+            {
+                sensors.incrementSensor(Context.from(this), Type.READ_BYTES, account.bytes());
+                sensors.syncAllSensors();
+            }
+            account.clear();
+        }
+        metric.incLiveRows(liveRows);
+        metric.incTombstones(tombstones, triggersWarning);
+
+        Tracing.trace("Read {} live rows and {} tombstone ones", liveRows, tombstones);
+    }
+
+    /**
+     * Counts the rows of the {@link #readAccount} of a read that has failed before it gave the first one.
+     */
+    protected void recordRowsOfFailedRead()
+    {
+        if (readAccount().rows() > 0)
+            recordScannedRows(Keyspace.openAndGetStore(metadata()).metric, 0, 0, false);
+    }
+
+    /**
+     * Counts rows that aren't read by a search or from the storage of this command, for the log of slow queries.
+     */
+    protected UnfilteredPartitionIterator withExecutionInfo(UnfilteredPartitionIterator rows)
+    {
+        ReadCommandExecutionInfo info = setupExecutionInfo(null);
+        return info == null ? rows : info.countReturned(info.countFetched(rows, nowInSec()), nowInSec());
     }
 
     @Nullable

@@ -27,7 +27,11 @@ import javax.annotation.concurrent.NotThreadSafe;
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.ReadAccount;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.index.sai.disk.vector.RerankFloor;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.plan.Orderer;
@@ -48,6 +52,8 @@ public class QueryContext
     private static final int CHECKPOINT_INTERVAL = 1024;
 
     private final ReadCommand command;
+    @Nullable
+    private final ReadAccount account;
     @Nullable
     private Prefetches vectorPrefetches;
 
@@ -166,6 +172,7 @@ public class QueryContext
     public QueryContext(ReadCommand command)
     {
         this.command = command;
+        this.account = command == null ? null : command.readAccount();
         this.queryStartTimeNanos = MonotonicClock.Global.approxTime.now();
     }
 
@@ -232,6 +239,40 @@ public class QueryContext
     {
         checkThreadOwnership();
         rowsFetched += val;
+    }
+
+    /**
+     * @param partition of the read of a row by its key
+     * @return the same, which counts for the command if that wants to know all rows that are read for it
+     */
+    public UnfilteredRowIterator countRead(UnfilteredRowIterator partition)
+    {
+        return account == null ? partition : account.countRead(partition);
+    }
+
+    /**
+     * Counts a row that was read from a source only to find its key, in the same way.
+     */
+    public void countRead(Row row)
+    {
+        if (account == null)
+            return;
+        checkThreadOwnership();
+        account.countRead(row);
+        rowsFetched++;
+    }
+
+    /**
+     * Counts a value that was read from a source to sort its row, in the same way.
+     */
+    public void countRead(@Nullable Cell<?> value)
+    {
+        if (account == null || value == null)
+            return;
+        checkThreadOwnership();
+        account.countRead(value);
+        rowsFetched++;
+        cellsFetched++;
     }
 
     public void addEstimateFailure()

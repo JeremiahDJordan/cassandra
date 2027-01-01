@@ -218,9 +218,9 @@ public class SortedReadCommandTest extends CQLTester
     @Test
     public void testDamagedResponse() throws IOException
     {
-        byte[] bytes = serialize(SortedReadResponse.serializer, SortedReadResponse.ofHits(List.of(new SortedReadResponse.Hit(place(), null, null)), true), MessagingService.current_version);
+        byte[] bytes = serialize(SortedReadResponse.serializer, SortedReadResponse.ofHits(List.of(new SortedReadResponse.Hit(place(), null, null)), true, 0), MessagingService.current_version);
         // the flags of the answer, and of its hit
-        for (int position : new int[]{ 0, bytes.length - 1 })
+        for (int position : new int[]{ 0, bytes.length - 2 })
         {
             byte[] damaged = bytes.clone();
             damaged[position] = 4;
@@ -246,7 +246,8 @@ public class SortedReadCommandTest extends CQLTester
                                                     new SortedReadResponse.Hit(place(), null, null));
         for (int version : VERSIONS)
         {
-            SortedReadResponse read = roundTrip(SortedReadResponse.ofHits(hits, true), version);
+            SortedReadResponse read = roundTrip(SortedReadResponse.ofHits(hits, true, 300), version);
+            assertThat(read.rowsLeftOut).isEqualTo(300);
             assertThat(read.isLast).isTrue();
             assertThat(read.rows).isEmpty();
             assertThat(read.hits).extracting(hit -> hit.place).containsOnly(place()).hasSize(4);
