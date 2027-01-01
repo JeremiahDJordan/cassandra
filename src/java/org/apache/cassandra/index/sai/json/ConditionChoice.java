@@ -77,7 +77,7 @@ final class ConditionChoice
     @VisibleForTesting
     static volatile long readsWithoutIndex = -1;
 
-    private final List<SegmentCondition> all;
+    private List<SegmentCondition> all;
     private List<SegmentCondition> lookedUp;
     /** The part of the rows that the conditions keep which are left to the documents. */
     private double share = 1;
@@ -273,6 +273,16 @@ final class ConditionChoice
         if (isChanged)
             changed();
         return isChanged;
+    }
+
+    /**
+     * Goes on with another condition that the same rows match.
+     */
+    void replaceAll(SegmentCondition condition)
+    {
+        all = List.of(condition);
+        lookedUp = all;
+        changed();
     }
 
     /**
