@@ -292,6 +292,9 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     Set<String> columnsOfPlace(SortOrder sort, JsonIndexView view)
     {
         Set<String> columns = new LinkedHashSet<>();
+        // the paths of other documents don't begin with a column
+        if (!documents.areMerged())
+            return columns;
         for (SortOrder.Field field : sort.isByPath() ? sort.fields() : List.<SortOrder.Field>of())
             columns.add(EscapedPaths.join(EscapedPaths.split(field.path).subList(0, 1)));
         for (int i = 0; sort.search() != null && i < sort.search().pathCount(); i++)
