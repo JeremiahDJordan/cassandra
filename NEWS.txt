@@ -754,6 +754,12 @@ Upgrading
       are unchanged, and the result of a batch can change when its table moves to Accord. Without USING TIMESTAMP,
       they keep what they write in a partition or range that they delete, with or without conditions. Conditional ones
       also keep a single row that they delete and write. (CASSANDRA-XXXXX)
+    - Queries by a legacy secondary index no longer miss rows in these cases: an index on a partition key or
+      clustering column, once the TTL of a row's INSERT had passed, although a later write without a TTL or with a
+      longer one kept the row; an index on a partition key column, for a partition without rows whose static
+      columns were deleted and written again before a flush; an index on the keys of a map, for a key whose value
+      was replaced at the same timestamp. An index that misses such rows already needs to be dropped and created
+      again. nodetool rebuild_index isn't enough, as it keeps the wrong entries. (CASSANDRA-XXXXX)
 
 Deprecation
 -----------
