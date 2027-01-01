@@ -78,6 +78,8 @@ public final class SegmentFiles
         TEXT_LENGTHS(TextFiles.LENGTHS, IndexComponentType.JSON_TEXT_LENGTHS, true),
         /** The most frequent words for the first characters of words. */
         TEXT_STARTS(TextFiles.STARTS, IndexComponentType.JSON_TEXT_STARTS, true),
+        /** A bit for each row for very frequent words. */
+        TEXT_BITS(TextFiles.BITS, IndexComponentType.JSON_TEXT_BITS, true),
         /** The {@link SegmentHead head} and the small parts that each search needs. It is written last. */
         META("Meta", IndexComponentType.JSON_META);
 
