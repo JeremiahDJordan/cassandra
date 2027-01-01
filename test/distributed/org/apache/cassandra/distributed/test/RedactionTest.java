@@ -428,7 +428,7 @@ public class RedactionTest extends TestBaseImpl
             coordinator.execute(format("INSERT INTO %s.%s (k, c, i, v) VALUES ('secret_k2', ?, 'i1', ?)"), ConsistencyLevel.ONE, c, value);
 
         assertReadSizeWarning("SELECT * FROM %s.%s WHERE k IN ('secret_k', 'secret_k2') AND (i = 'i1' OR i = 'i2')",
-                              "SELECT * FROM %s.%s WHERE k IN (?, ?) AND i = ? OR i = ?",
+                              "SELECT * FROM %s.%s WHERE k IN (?, ?) AND (i = ? OR i = ?)",
                               "with tokens: \\[[^,]+, [^,]+\\]");
         assertReadSizeWarning("SELECT * FROM %s.%s WHERE k = 'secret_k2' AND i = 'i1'",
                               "SELECT * FROM %s.%s WHERE k = ? AND i = ?",
