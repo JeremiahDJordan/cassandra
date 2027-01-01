@@ -301,6 +301,7 @@ public final class MultiColumnBM25Executor
                                 null,
                                 false,
                                 Collections.emptyList(),
+                                Collections.emptySet(),
                                 query,
                                 prepared,
                                 mergeRange,
@@ -399,17 +400,7 @@ public final class MultiColumnBM25Executor
                                                                        QueryContext queryContext,
                                                                        @Nullable List<PrimaryKey> candidates)
     {
-        KeyRangeIterator matches = null;
-        if (candidates == null)
-        {
-            List<KeyRangeIterator> ofTerms = new ArrayList<>();
-            for (int w = 0; w < prepared.fieldWordCount(0); w++)
-            {
-                for (WeightedTerm term : prepared.wordTerms(0, w))
-                    ofTerms.add(index.search(queryContext, new Expression(query.context(0)).add(Operator.ANALYZER_MATCHES, term.term), mergeRange));
-            }
-            matches = KeyRangeUnionIterator.build(ofTerms);
-        }
+        KeyRangeIterator matches = candidates == null ? memtableMatches(new MemtableIndex[]{ index }, query, prepared, mergeRange, queryContext) : null;
         try
         {
             Memtable memtable = index.getMemtable();
@@ -437,6 +428,121 @@ public final class MultiColumnBM25Executor
         {
             FileUtils.closeQuietly(matches);
         }
+    }
+
+    /**
+     * @param indexes of one memtable by column, {@code null} for a column without one
+     * @return the rows with a word of the query in one of the columns
+     */
+    private static KeyRangeIterator memtableMatches(MemtableIndex[] indexes,
+                                                    MultiColumnBM25Query query,
+                                                    MultiColumnBM25Query.Prepared prepared,
+                                                    AbstractBounds<PartitionPosition> mergeRange,
+                                                    QueryContext queryContext)
+    {
+        List<KeyRangeIterator> ofTerms = new ArrayList<>();
+        try
+        {
+            for (int f = 0; f < indexes.length; f++)
+            {
+                if (indexes[f] == null)
+                    continue;
+                for (int w = 0; w < prepared.fieldWordCount(f); w++)
+                {
+                    for (WeightedTerm term : prepared.wordTerms(f, w))
+                        ofTerms.add(indexes[f].search(queryContext, new Expression(query.context(f)).add(Operator.ANALYZER_MATCHES, term.term), mergeRange));
+                }
+            }
+            return KeyRangeUnionIterator.build(ofTerms);
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(ofTerms);
+            throw t;
+        }
+    }
+
+    /**
+     * Finds the rows of memtables whose indexes don't give the scores. Such a row can have other columns elsewhere, so its
+     * score is that of the live row, and the SSTables leave it out.
+     *
+     * @return the candidates that are in one of the memtables, or without candidates the rows that match there, in order
+     */
+    private static List<PrimaryKey> rowsToScoreLive(QueryController controller,
+                                                    ColumnFamilyStore cfs,
+                                                    Map<Memtable, MemtableIndex[]> indexesByMemtable,
+                                                    MultiColumnBM25Query query,
+                                                    MultiColumnBM25Query.Prepared prepared,
+                                                    AbstractBounds<PartitionPosition> mergeRange,
+                                                    QueryContext queryContext,
+                                                    @Nullable List<PrimaryKey> sortedCandidates)
+    {
+        List<PrimaryKey> rows = new ArrayList<>();
+        if (sortedCandidates != null)
+        {
+            boolean hasClustering = cfs.metadata().hasClustering();
+            for (PrimaryKey pk : sortedCandidates)
+            {
+                queryContext.checkpoint();
+                for (Memtable memtable : indexesByMemtable.keySet())
+                {
+                    if (!existsIn(memtable, pk, hasClustering))
+                        continue;
+                    rows.add(pk);
+                    break;
+                }
+            }
+            return rows;
+        }
+
+        List<KeyRangeIterator> iterators = new ArrayList<>(indexesByMemtable.size());
+        try
+        {
+            for (MemtableIndex[] indexes : indexesByMemtable.values())
+                iterators.add(memtableMatches(indexes, query, prepared, mergeRange, queryContext));
+            KeyRangeIterator matches = KeyRangeUnionIterator.build(iterators);
+            iterators = new ArrayList<>(List.of(matches));
+            // the other words can be in columns that are in SSTables
+            if (matches.hasNext() && needsSeveralWords(query, prepared))
+            {
+                iterators.add(buildCandidateIterator(controller, query, prepared, queryContext));
+                matches = atLeast(2, iterators, queryContext);
+                iterators = new ArrayList<>(List.of(matches));
+            }
+            while (matches.hasNext())
+            {
+                queryContext.checkpoint();
+                rows.add(matches.next());
+            }
+            return rows;
+        }
+        finally
+        {
+            FileUtils.closeQuietly(iterators);
+        }
+    }
+
+    /**
+     * @return whether the memtable has a version of the row or a deletion of it
+     */
+    private static boolean existsIn(Memtable memtable, PrimaryKey pk, boolean hasClustering)
+    {
+        Partition partition = memtable.getPartition(pk.partitionKey());
+        return partition != null
+               && (!partition.partitionLevelDeletion().isLive()
+                   || partition.getRow(hasClustering ? pk.clustering() : Clustering.EMPTY) != null);
+    }
+
+    private static boolean needsSeveralWords(MultiColumnBM25Query query, MultiColumnBM25Query.Prepared prepared)
+    {
+        if (!query.isPerFieldMode())
+            return prepared.fewestWords(0, query.minimumShouldMatch()) > 1;
+        for (int f = 0; f < query.fieldCount(); f++)
+        {
+            if (query.isFieldMatchable(f) && prepared.fewestWords(f, query.fieldMinimumShouldMatch(f)) <= 1)
+                return false;
+        }
+        return true;
     }
 
     private static MultiColumnBM25Query.Prepared prepareWithExpansions(MultiColumnBM25Query query,
@@ -729,15 +835,14 @@ public final class MultiColumnBM25Executor
             }
         }
 
-        // Require at least one fast-path source (JA SSTable or compact memtable) and compact memtables
-        // when SSTables are present so SharedInMemory tracks memtable-SSTable overlap incrementally.
+        // Require at least one fast-path source (JA SSTable or compact memtable).
         if (jaFastSstables.isEmpty() && (dirtyMemtables.isEmpty() || !allMemtablesCompact))
             return null;
-        if (!allSstables.isEmpty() && !dirtyMemtables.isEmpty() && !allMemtablesCompact)
-            return null;
+        // The rows of memtables that can't be scored by their indexes are scored live instead.
+        List<Memtable> scoredMemtables = allMemtablesCompact ? dirtyMemtables : Collections.emptyList();
 
         boolean needSharedRows = fieldCount > 1
-                                 && (allSstables.size() >= 2 || (!allSstables.isEmpty() && !dirtyMemtables.isEmpty()));
+                                 && (allSstables.size() >= 2 || (!allSstables.isEmpty() && !scoredMemtables.isEmpty()));
         SaiSharedRows.QuerySnapshot sharedSnapshot = null;
         if (needSharedRows)
         {
@@ -747,7 +852,7 @@ public final class MultiColumnBM25Executor
                 return null;
             try
             {
-                sharedSnapshot = sharedRows.acquireSnapshot(allSstables, memtableIndexesList, queryContext);
+                sharedSnapshot = sharedRows.acquireSnapshot(allSstables, allMemtablesCompact ? memtableIndexesList : Collections.emptyMap(), queryContext);
             }
             catch (IOException e)
             {
@@ -767,6 +872,10 @@ public final class MultiColumnBM25Executor
             int maxDividedCandidates = Math.max(1024, controller.maxFilterThenSortKeys());
             Map<PrimaryKey, RowAccumulator> dividedUpperBounds = new HashMap<>();
             List<ExcludedJaSstable> excludedJaSstables = new ArrayList<>();
+            List<PrimaryKey> liveScored = allMemtablesCompact
+                                          ? Collections.emptyList()
+                                          : rowsToScoreLive(controller, cfs, memtableIndexesByField, query, prepared, mergeRange, queryContext, sortedCandidates);
+            Set<PrimaryKey> liveScoredSet = liveScored.isEmpty() ? Collections.emptySet() : new HashSet<>(liveScored);
 
             // 1. Score clean Format JA SSTables directly via V10MultiColumnBm25Scorer, skipping excluded
             //    rows before heap.offer and checking live memtable/shadowed-row rescore on top-K hits.
@@ -787,6 +896,7 @@ public final class MultiColumnBM25Executor
                                 sharedSnapshot,
                                 hasSharedExclusions,
                                 dirtyMemtables,
+                                liveScoredSet,
                                 query,
                                 prepared,
                                 mergeRange,
@@ -819,10 +929,10 @@ public final class MultiColumnBM25Executor
             Set<PrimaryKey> memtableSharedKeys = sharedSnapshot == null
                                                  ? Collections.emptySet()
                                                  : sharedSnapshot.memtableSharedKeys();
-            List<DirtyMemtableSource> memtableSources = new ArrayList<>(dirtyMemtables.size());
-            for (int m = 0; m < dirtyMemtables.size(); m++)
+            List<DirtyMemtableSource> memtableSources = new ArrayList<>(scoredMemtables.size());
+            for (int m = 0; m < scoredMemtables.size(); m++)
             {
-                Memtable memtable = dirtyMemtables.get(m);
+                Memtable memtable = scoredMemtables.get(m);
                 DirtyMemtableSource source = prepareDirtyMemtableSource(memtable,
                                                                         memtableIndexesByField.get(memtable),
                                                                         sharedSnapshot,
@@ -834,8 +944,8 @@ public final class MultiColumnBM25Executor
             }
 
             // 3. Collect divided upper bounds word-outer, rarest-first, gating creation to pigeonhole seed words.
-            MemtableOverlap memtableOverlap = dirtyMemtables.size() > 1
-                                              ? new MemtableOverlap(dirtyMemtables, cfs.metadata().hasClustering(), maxDividedCandidates)
+            MemtableOverlap memtableOverlap = scoredMemtables.size() > 1
+                                              ? new MemtableOverlap(scoredMemtables, cfs.metadata().hasClustering(), maxDividedCandidates)
                                               : null;
             if (!collectDividedCandidates(excludedJaSstables,
                                           fallbackSources,
@@ -874,6 +984,24 @@ public final class MultiColumnBM25Executor
                                 softLimit,
                                 sortedCandidates,
                                 cleanIterators);
+            }
+
+            if (!liveScored.isEmpty())
+            {
+                dividedUpperBounds.keySet().removeAll(liveScoredSet);
+                ReconciledLiveIterator live = new ReconciledLiveIterator(controller,
+                                                                         cfs,
+                                                                         command,
+                                                                         consistentView,
+                                                                         query,
+                                                                         prepared,
+                                                                         mergeRange,
+                                                                         queryContext,
+                                                                         executionController,
+                                                                         softLimit,
+                                                                         liveScored);
+                if (live.fillBatch())
+                    cleanIterators.add(live);
             }
 
             // Build upper-bound max-heap for divided/TTL rows that can reach minimumShouldMatch.
@@ -1009,6 +1137,7 @@ public final class MultiColumnBM25Executor
                                         @Nullable SaiSharedRows.QuerySnapshot sharedSnapshot,
                                         boolean hasSharedExclusions,
                                         List<Memtable> dirtyMemtables,
+                                        Set<PrimaryKey> scoredElsewhere,
                                         MultiColumnBM25Query query,
                                         MultiColumnBM25Query.Prepared prepared,
                                         AbstractBounds<PartitionPosition> mergeRange,
@@ -1170,6 +1299,7 @@ public final class MultiColumnBM25Executor
                                                         sstable,
                                                         hasSharedExclusions ? sharedSnapshot : null,
                                                         dirtyMemtables,
+                                                        scoredElsewhere,
                                                         sstableNeedsTombstoneRescore,
                                                         query,
                                                         prepared,
@@ -2040,15 +2170,10 @@ public final class MultiColumnBM25Executor
 
         private boolean existsInOther(PrimaryKey pk, Memtable self)
         {
-            DecoratedKey dk = pk.partitionKey();
-            Clustering<?> clustering = hasClustering ? pk.clustering() : Clustering.EMPTY;
             for (int i = 0; i < dirtyMemtables.size(); i++)
             {
                 Memtable other = dirtyMemtables.get(i);
-                if (other == self)
-                    continue;
-                Partition part = other.getPartition(dk);
-                if (part != null && (!part.partitionLevelDeletion().isLive() || part.getRow(clustering) != null))
+                if (other != self && existsIn(other, pk, hasClustering))
                     return true;
             }
             return false;
@@ -2177,6 +2302,7 @@ public final class MultiColumnBM25Executor
         @Nullable
         private final SaiSharedRows.QuerySnapshot snapshot;
         private final List<Memtable> dirtyMemtables;
+        private final Set<PrimaryKey> scoredElsewhere;
         private final MultiColumnBM25Query query;
         private final MultiColumnBM25Query.Prepared prepared;
         @Nullable
@@ -2191,6 +2317,7 @@ public final class MultiColumnBM25Executor
         @Nullable
         private SharedRows.RowList rowList;
         private int nextExcluded = -1;
+        private final Set<PrimaryKey> scoredLive = new HashSet<>();
         @Nullable
         private ColumnFilter bm25Columns;
         @Nullable
@@ -2203,6 +2330,7 @@ public final class MultiColumnBM25Executor
                             SSTableReader sstable,
                             @Nullable SaiSharedRows.QuerySnapshot snapshot,
                             List<Memtable> dirtyMemtables,
+                            Set<PrimaryKey> scoredElsewhere,
                             boolean sstableNeedsTombstoneRescore,
                             MultiColumnBM25Query query,
                             MultiColumnBM25Query.Prepared prepared,
@@ -2215,6 +2343,7 @@ public final class MultiColumnBM25Executor
             this.sstable = sstable;
             this.snapshot = snapshot;
             this.dirtyMemtables = dirtyMemtables;
+            this.scoredElsewhere = scoredElsewhere;
             this.query = query;
             this.prepared = prepared;
             this.executionController = executionController;
@@ -2249,6 +2378,8 @@ public final class MultiColumnBM25Executor
         @Override
         public float adjustScoreForPrimaryKey(PrimaryKey pk, float sstableScore)
         {
+            if (scoredElsewhere.contains(pk))
+                return Float.NaN;
             DecoratedKey dk = pk.partitionKey();
             Clustering<?> clustering = hasClustering ? pk.clustering() : Clustering.EMPTY;
             boolean touched = false;
@@ -2313,17 +2444,26 @@ public final class MultiColumnBM25Executor
                 bm25Columns = bm25ColumnFilter(query);
                 docAnalyzers = prepared.createDocAnalyzers();
             }
-            return readAndScoreLiveRow(controller,
-                                       cfs,
-                                       consistentView,
-                                       bm25Columns,
-                                       prepared,
-                                       docAnalyzers,
-                                       nowInSec,
-                                       enforceStrictLiveness,
-                                       executionController,
-                                       queryContext,
-                                       pk);
+            float score = readAndScoreLiveRow(controller,
+                                              cfs,
+                                              consistentView,
+                                              bm25Columns,
+                                              prepared,
+                                              docAnalyzers,
+                                              nowInSec,
+                                              enforceStrictLiveness,
+                                              executionController,
+                                              queryContext,
+                                              pk);
+            if (!Float.isNaN(score))
+                scoredLive.add(pk);
+            return score;
+        }
+
+        @Override
+        public boolean isScoreOfLiveRow(PrimaryKey pk)
+        {
+            return scoredLive.contains(pk);
         }
 
         @Override
