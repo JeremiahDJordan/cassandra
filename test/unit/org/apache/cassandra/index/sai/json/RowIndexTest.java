@@ -41,6 +41,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -1391,6 +1392,9 @@ public class RowIndexTest extends JsonIndexTester
         filters.put("{\"b\": {\"$exists\": false}}", row -> !row.has("b"));
         filters.put("{\"a\": {\"$ne\": 3}}", row -> !isBetween(row, "a", 3, 3));
         filters.put("{\"$not\": {\"b\": {\"$gte\": 20}}}", row -> !isBetween(row, "b", 20, Integer.MAX_VALUE));
+        filters.put("{\"s\": {\"$like\": \"n1%\"}}", row -> row.has("s") && row.getString("s").startsWith("n1"));
+        filters.put("{\"s\": {\"$like\": \"%1%\"}}", row -> row.has("s") && row.getString("s").contains("1"));
+        filters.put("{\"s\": {\"$like\": \"n%7\"}, \"a\": 7}", row -> row.has("s") && row.getString("s").endsWith("7") && isBetween(row, "a", 7, 7));
         filters.put("{\"t\": 2}", row -> hasAny(row, 2));
         // a row can have both
         filters.put("{\"t\": {\"$in\": [2, 11]}}", row -> hasAny(row, 2, 11));
@@ -1443,6 +1447,96 @@ public class RowIndexTest extends JsonIndexTester
     private static boolean hasAny(UntypedResultSet.Row row, Integer... elements)
     {
         return row.has("t") && !Collections.disjoint(row.getSet("t", Int32Type.instance), List.of(elements));
+    }
+
+    /**
+     * A key has the first 128 bytes of a string.
+     */
+    @Test
+    public void testCountOfStringsWithAStart() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, s text, l list<text>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        String start = "é".repeat(63);
+        execute("INSERT INTO %s (id, s) VALUES (1, ?)", start);
+        execute("INSERT INTO %s (id, s) VALUES (2, ?)", start + "ab");
+        execute("INSERT INTO %s (id, s) VALUES (3, ?)", start + "abc");
+        execute("INSERT INTO %s (id, s) VALUES (4, ?)", start + "abd" + start);
+        execute("INSERT INTO %s (id, s) VALUES (5, ?)", start + "b");
+        execute("INSERT INTO %s (id, l) VALUES (6, ?)", List.of(start + "abc", start + "abd"));
+        beforeAndAfterFlush(() -> {
+            assertCount(5, true, "{\"s\": {\"$like\": \"é%\"}}");
+            assertCount(3, true, "{\"s\": {\"$like\": \"" + start + "ab%\"}}");
+            assertCount(1, true, "{\"s\": {\"$like\": \"" + start + "abc%\"}}");
+            assertCount(1, true, "{\"l\": {\"$like\": \"" + start + "a%\"}}");
+            assertCount(1, true, "{\"l\": {\"$like\": \"" + start + "abd%\"}}");
+        });
+    }
+
+    /**
+     * The index knows which elements there are, but not in which of the arrays if it looks up a row or if they are many.
+     */
+    @Test
+    public void testCountOfElementsWithAStart() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, l list<text>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 3000; id++)
+            execute("INSERT INTO %s (id, a, l) VALUES (?, ?, ?)", id, id, List.of(id == 5 ? "pear" : id % 3 == 0 ? "banana" : "apple" + id));
+        flush();
+        assertCount(0, true, "{\"a\": 7, \"l\": {\"$like\": \"p%\"}}");
+        assertCount(1, true, "{\"a\": 5, \"l\": {\"$like\": \"p%\"}}");
+        assertCount(1, true, "{\"l\": {\"$like\": \"p%\"}}");
+        assertThat(count("{\"l\": {\"$like\": \"a%\"}}")).isEqualTo(1999);
+    }
+
+    /**
+     * Only strings that are longer than their keys are read, unless these tell that any end matches.
+     */
+    @Test
+    public void testCountsOfPatternsWithLongStrings() throws Throwable
+    {
+        long seed = System.nanoTime();
+        Random random = new Random(seed);
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, s text, l list<text>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        RowSearch.rowsOfWindow = random.nextBoolean() ? 100 : 1 << 20;
+        int longStrings = 0;
+        for (int id = 0; id < 1500; id++)
+        {
+            String string = randomString(random, random.nextInt(10) == 0 ? 120 + random.nextInt(20) : random.nextInt(9));
+            List<String> list = id % 50 != 0 ? null : List.of(randomString(random, 3), randomString(random, 125 + random.nextInt(6)));
+            longStrings += string.length() >= 128 || list != null ? 1 : 0;
+            execute("INSERT INTO %s (id, a, s, l) VALUES (?, ?, ?, ?)", id, id % 3, string, list);
+        }
+        int mostReads = longStrings;
+        flush();
+        for (String pattern : List.of("%ab%", "%ccc", "a%b", "_b%", "%a_c%", "abc%", "%a%b%c"))
+        {
+            Pattern expression = Pattern.compile(pattern.replace("%", ".*").replace('_', '.'));
+            for (boolean isOfStrings : new boolean[]{ true, false })
+            {
+                Predicate<UntypedResultSet.Row> matches = row -> isOfStrings ? expression.matcher(row.getString("s")).matches()
+                                                                             : row.has("l") && row.getList("l", UTF8Type.instance).stream().anyMatch(text -> expression.matcher(text).matches());
+                String condition = (isOfStrings ? "{\"s\"" : "{\"l\"") + ": {\"$like\": \"" + pattern + "\"}}";
+                long read = rowsRead();
+                assertCounts(Map.of(condition, matches));
+                assertThat(rowsRead() - read).as(condition + ", seed " + seed).isLessThanOrEqualTo(mostReads);
+                assertCounts(Map.of("{\"$and\": [{\"a\": 1}, " + condition + "]}", row -> row.getInt("a") == 1 && matches.test(row),
+                                    "{\"$or\": [{\"a\": 1}, " + condition + "]}", row -> row.getInt("a") == 1 || matches.test(row)));
+            }
+        }
+    }
+
+    private static String randomString(Random random, int length)
+    {
+        StringBuilder string = new StringBuilder();
+        for (int i = 0; i < length; i++)
+            string.append((char) ('a' + random.nextInt(3)));
+        return string.toString();
     }
 
     /**

@@ -114,6 +114,8 @@ public final class SegmentCondition
     /** Whether it is about the whole value at a path, of which a segment can have a part. */
     private boolean needsWholeValue;
     private boolean isExact = true;
+    /** Whether it is exact but for the rows that {@link SegmentMatches#addDoubtful} tells. */
+    private boolean hasKnownDoubts;
     /** A search can leave a condition to the documents in just one of its segments. */
     boolean wasSkipped;
 
@@ -262,6 +264,7 @@ public final class SegmentCondition
         copy.isLeftToDocuments = isLeftToDocuments;
         copy.needsWholeValue = needsWholeValue;
         copy.isExact = isExact;
+        copy.hasKnownDoubts = hasKnownDoubts;
         return copy;
     }
 
@@ -313,8 +316,13 @@ public final class SegmentCondition
         this.walked = pattern == null ? null : ConcurrentHashMap.newKeySet();
         this.grams = pattern == null ? Collections.emptyList() : new ArrayList<>();
         this.members = members;
+        boolean areKnown = true;
         for (SegmentCondition member : members)
+        {
             isExact &= member.isExact;
+            areKnown &= member.isExact || member.hasKnownDoubts;
+        }
+        hasKnownDoubts = !isExact && areKnown;
     }
 
     private SegmentCondition(Kind kind, String path)
@@ -333,6 +341,7 @@ public final class SegmentCondition
     public SegmentCondition notExact()
     {
         isExact = false;
+        hasKnownDoubts = false;
         return this;
     }
 
@@ -342,6 +351,14 @@ public final class SegmentCondition
     public boolean isExact()
     {
         return isExact && !wasSkipped;
+    }
+
+    /**
+     * @return whether no other rows than the right ones match, or the matches in a segment tell about which of them only the documents decide
+     */
+    public boolean canBeCounted()
+    {
+        return (isExact || hasKnownDoubts) && !wasSkipped;
     }
 
     /**
@@ -857,6 +874,7 @@ public final class SegmentCondition
         prefix = SegmentMatches.withKind(prefix, SegmentKeys.VALUE);
         SegmentCondition condition = new SegmentCondition(Kind.PATTERN, prefix, null, null, pattern, work, Collections.emptyList());
         condition.isExact = false;
+        condition.hasKnownDoubts = true;
         if (hasGrams && !pattern.isPrefix())
         {
             for (byte[] gram : pattern.grams())

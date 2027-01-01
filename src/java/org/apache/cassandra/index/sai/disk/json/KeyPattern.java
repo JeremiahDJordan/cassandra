@@ -42,6 +42,7 @@ final class KeyPattern
     private int read;
     private boolean isDead;
     private boolean isOver;
+    private boolean isDoubtful;
     /** Of the part of the pattern that a string must have to match, or 0. */
     private final int partLength;
     /** Where the part ends in the last key, 0 if it isn't there. */
@@ -143,7 +144,17 @@ final class KeyPattern
                 return false;
             }
         }
-        return length >= start.length && (length - stringAt >= SegmentKeys.MAX_STRING_BYTES || pattern.isMatch(states[length]));
+        boolean isCut = length - stringAt >= SegmentKeys.MAX_STRING_BYTES;
+        isDoubtful = isCut && !pattern.isMatchWithAnyEnd(states[length]);
+        return length >= start.length && (isCut || pattern.isMatch(states[length]));
+    }
+
+    /**
+     * @return whether only the document tells if the string of the last key that was accepted matches
+     */
+    boolean isDoubtful()
+    {
+        return isDoubtful;
     }
 
     private boolean testPartFirst(byte[] bytes, int from, int shared, int length)
@@ -163,10 +174,10 @@ final class KeyPattern
         read = Math.max(stringAt, Math.min(read, shared));
         if (endOfPart == 0 || endOfPart > shared)
             endOfPart = pattern.endOfPart(key, Math.max(stringAt, shared - partLength + 1), length);
-        if (length - stringAt >= SegmentKeys.MAX_STRING_BYTES)
-            return true;
+        boolean isCut = length - stringAt >= SegmentKeys.MAX_STRING_BYTES;
+        isDoubtful = isCut;
         if (endOfPart == 0)
-            return false;
+            return isCut;
         while (read < length)
         {
             int state = pattern.step(states[read], key[read]);
@@ -174,7 +185,8 @@ final class KeyPattern
                 return false;
             states[++read] = state;
         }
-        return pattern.isMatch(states[length]);
+        isDoubtful = isCut && !pattern.isMatchWithAnyEnd(states[length]);
+        return isCut || pattern.isMatch(states[length]);
     }
 
     /**

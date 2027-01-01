@@ -25,6 +25,7 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import org.agrona.collections.IntArrayList;
 import org.apache.lucene.util.BitSet;
 
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -73,6 +74,12 @@ public final class RowSearch implements Closeable
     private long tested;
     private long matching;
     private final SearchLimit work;
+
+    /** Gets rows one by one. */
+    public interface Rows
+    {
+        void add(int row) throws IOException;
+    }
 
     private RowSearch(SegmentReader segment, TableRows tableRows, List<SegmentMatches> matches, PostingList rows, PostingList list, int[] runs, boolean isExact, SearchLimit work)
     {
@@ -129,8 +136,9 @@ public final class RowSearch implements Closeable
      *
      * @param conditions as for {@link #open}
      * @param without rows that aren't counted, ascending
+     * @param doubtful gets the rows that aren't counted because only their documents tell whether they match
      */
-    public static long count(SegmentReader segment, List<SegmentCondition> conditions, int[] runs, int[] without, SearchLimit work)
+    public static long count(SegmentReader segment, List<SegmentCondition> conditions, int[] runs, int[] without, Rows doubtful, SearchLimit work)
     throws IOException
     {
         List<SegmentMatches> matches = Collections.emptyList();
@@ -141,7 +149,7 @@ public final class RowSearch implements Closeable
             long known = wanted == null ? countOfLists(segment, matches, without, work) : -1;
             if (known >= 0)
                 return known;
-            return matches.get(0).isEmpty() ? 0 : countOfMarks(segment, matches, runs, without, work);
+            return matches.get(0).isEmpty() ? 0 : countOfMarks(segment, matches, runs, without, doubtful, work);
         }
         finally
         {
@@ -150,13 +158,17 @@ public final class RowSearch implements Closeable
         }
     }
 
-    private static long countOfMarks(SegmentReader segment, List<SegmentMatches> matches, int[] runs, int[] without, SearchLimit work) throws IOException
+    private static long countOfMarks(SegmentReader segment, List<SegmentMatches> matches, int[] runs, int[] without, Rows doubtful, SearchLimit work)
+    throws IOException
     {
+        for (SegmentMatches match : matches)
+            match.keepDoubtful();
         SegmentMatches.askForCandidates(matches);
         MatchingRows matching = new MatchingRows(matches);
         long[] marks = new long[0];
         long count = 0;
         int nextWithout = 0;
+        IntArrayList unknown = new IntArrayList();
         for (int run = 0; run < runs.length; run += 2)
         {
             int end;
@@ -170,6 +182,17 @@ public final class RowSearch implements Closeable
                     nextWithout++;
                 for (; nextWithout < without.length && without[nextWithout] < end; nextWithout++)
                     marks[without[nextWithout] - from >> 6] &= ~(1L << without[nextWithout] - from);
+                unknown.clear();
+                for (SegmentMatches match : matches)
+                    match.addDoubtful(from, end, unknown);
+                for (int i = 0; i < unknown.size(); i++)
+                {
+                    int place = unknown.getInt(i) - from;
+                    if ((marks[place >> 6] & 1L << place) == 0)
+                        continue;
+                    marks[place >> 6] &= ~(1L << place);
+                    doubtful.add(from + place);
+                }
                 int found = 0;
                 for (int i = 0; i < words; i++)
                     found += Long.bitCount(marks[i]);
