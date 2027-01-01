@@ -805,7 +805,7 @@ public final class MemorySearch
             if (rowsMatching == 0)
                 return Collections.emptyList();
             // collecting makes a list of the values by row, which the page isn't worth if so few tests can be enough
-            budget = way == Way.COLUMN ? 0 : Math.max(Math.min(limit, rowsMatching), (long) (SortedSearch.PART_FOR_WALK * rowsMatching / ROWS_PER_TEST));
+            budget = way == Way.COLUMN ? 0 : Math.max(Math.min(limit, rowsMatching), rowsMatching / ROWS_PER_TEST);
         }
         if (budget > 0)
         {

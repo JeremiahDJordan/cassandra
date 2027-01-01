@@ -2233,12 +2233,12 @@ public class SegmentTest
                 {
                     // From the far end only 80 rows match before a gap, so the next page crosses it.
                     boolean high = isDescending == matchesFirst;
-                    int from = high ? 12_000 - 804 : 0;
+                    int from = high ? 12_000 - 1604 : 0;
                     int group = high ? 7 : 0;
-                    List<SegmentCondition> conditions = List.of(SegmentCondition.range("score", number(from), true, number(from + 804), false),
+                    List<SegmentCondition> conditions = List.of(SegmentCondition.range("score", number(from), true, number(from + 1604), false),
                                                                 SegmentCondition.anyOf("group", number(group)));
                     List<Integer> matching = IntStream.range(0, documents.length)
-                                                      .filter(row -> values[row] / 20 >= from && values[row] / 20 < from + 804 && values[row] / 1000 % 8 == group)
+                                                      .filter(row -> values[row] / 20 >= from && values[row] / 20 < from + 1604 && values[row] / 1000 % 8 == group)
                                                       .boxed().sorted(isDescending ? byValue.reversed() : byValue).collect(Collectors.toList());
                     SortedSearch.Start start = null;
                     for (int first = 0; first < 2 * limit; first += limit)
@@ -2249,7 +2249,7 @@ public class SegmentTest
                         SortedSearch search = new SortedSearch(inputs, "a", isDescending, conditions, start, limit, steps::addAndGet);
                         List<SortedSearch.Hit> page = search.search();
                         assertEquals(matching.subList(first, first + limit), rowsOf(page));
-                        // the 251 tests would load about 100 pages of the scores, but the 16,000 rows of the range are in a few pages, so these are collected
+                        // the 251 tests would load about 100 pages of the scores, but the 32,000 rows of the range are in a few pages, so these are collected
                         if (matchesFirst)
                             assertThat(steps.get()).isLessThan(collected.get() / 3);
                         else
@@ -2285,11 +2285,12 @@ public class SegmentTest
             SortedSearch last = new SortedSearch(inputs, "a", false, List.of(SegmentCondition.anyOf("group", number(99))), null, 5);
             assertThat(last.search()).extracting(hit -> values[hit.row]).containsExactly(99_000, 99_001, 99_002, 99_003, 99_004);
             assertThat(last.collected()).isEqualTo(1000);
-            assertThat(last.tested()).isPositive().isLessThan(700);
+            // the walk would take longer than to collect so few rows
+            assertThat(last.tested()).isZero();
 
             SortedSearch spread = new SortedSearch(inputs, "a", false, List.of(SegmentCondition.anyOf("spread", number(99))), null, 5);
             assertThat(spread.search()).extracting(hit -> values[hit.row]).containsExactly(99, 199, 299, 399, 499);
-            assertThat(spread.tested()).isLessThan(700);
+            assertThat(spread.tested()).isZero();
         }
     }
 
@@ -2304,13 +2305,13 @@ public class SegmentTest
         for (int row = 0; row < documents.length; row++)
         {
             values[row] = row * 7919 % documents.length;
-            documents[row] = "{\"a\":" + values[row] + ",\"group\":" + values[row] / 500 % 10 + '}';
+            documents[row] = "{\"a\":" + values[row] + ",\"group\":" + values[row] / 300 % 10 + '}';
         }
         try (SegmentReader segment = open(new SegmentFiles(write(1024, documents))))
         {
             List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(documents.length), 0));
             SortedSearch search = new SortedSearch(inputs, "a", false, List.of(SegmentCondition.anyOf("group", number(1))), null, 32);
-            assertThat(search.search()).extracting(hit -> values[hit.row]).isEqualTo(IntStream.range(500, 532).boxed().collect(Collectors.toList()));
+            assertThat(search.search()).extracting(hit -> values[hit.row]).isEqualTo(IntStream.range(300, 332).boxed().collect(Collectors.toList()));
             assertThat(search.collected()).isZero();
         }
     }
@@ -2397,7 +2398,7 @@ public class SegmentTest
     public void testSortedPageInLastBatchOfOneValue() throws Exception
     {
         int limit = 8;
-        String[] documents = new String[1024];
+        String[] documents = new String[4096];
         List<Integer> matching = new ArrayList<>();
         for (int row = 0; row < documents.length; row++)
         {
