@@ -44,6 +44,8 @@ public final class SearchSteps
     public static final int JUMP = 400;
     /** Of a row that the index tests against another condition. */
     public static final int ROW_TESTED = 30;
+    /** Of a row whose place in an order is read together with those of the rows after it. */
+    public static final int RANK_READ = 5;
     /** Of a word or a key that is looked up in one segment. */
     public static final int LOOKUP = 1000;
     /** The same if many keys are looked up in their order. */
