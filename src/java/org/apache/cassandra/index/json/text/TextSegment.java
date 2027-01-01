@@ -538,6 +538,23 @@ public final class TextSegment implements TextSource, RowText, Closeable
         return stored[0] != null ? stored[0] : RowText.super.countsOfStart(path, start, steps);
     }
 
+    /**
+     * @param start that {@link StartCounts#canHave}
+     * @return how many rows have a word that begins with it, or -1 if that isn't stored
+     */
+    int rowsOfStart(int path, byte[] start) throws IOException
+    {
+        try (TextInput.Chunks chunks = TextInput.chunksOfSearch())
+        {
+            StartCounts.Counts stored = starts.find(path, start);
+            if (stored == null)
+                return -1;
+            if (stored.rows > rows)
+                throw new CorruptIndexException(stored.rows + " of " + rows + " rows with a start", TextFiles.STARTS);
+            return stored.rows;
+        }
+    }
+
     @Override
     public RowIterator rowsWith(int path, byte[] word) throws IOException
     {

@@ -36,6 +36,8 @@ public final class TextMatches
     /** By the first of the words that stand for each other, the rows of those with a pattern as far as they are known. */
     private final RowsOfWords[] rowsOfPatterns;
     private final HeldTerms held;
+    /** Whether the number of rows that match was found beside their words. */
+    private boolean isCountStored;
 
     TextMatches(TextSegment segment, TextQuery query, SearchLimit work)
     {
@@ -71,6 +73,15 @@ public final class TextMatches
 
     private long expected(long rowsLeft) throws IOException
     {
+        byte[] start = query.onlyStart();
+        if (start != null)
+        {
+            work.spend(SearchSteps.LOOKUP);
+            int rowsOfStart = segment.rowsOfStart(query.path(0), start);
+            isCountStored = rowsOfStart >= 0;
+            if (isCountStored)
+                return rowsOfStart;
+        }
         if (query.isAnyWord() || !query.hasPatterns() || query.phrase() != null)
             return segment.expectedRows(query, work);
         long all = segment.rows();
@@ -93,10 +104,12 @@ public final class TextMatches
     }
 
     /**
-     * @return whether {@link #expectedRows} is the number of rows that match, as these are in one list
+     * @return whether {@link #expectedRows} is the number of rows that match, as it is stored or these are in one list
      */
     public boolean isCountExact()
     {
+        if (isCountStored)
+            return true;
         if (query.isAnyWord() || query.phrase() != null || query.pathCount() != 1 || query.words().size() != 1)
             return false;
         TextQuery.Word word = query.words().get(0);
