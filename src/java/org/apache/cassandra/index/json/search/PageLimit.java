@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -37,6 +38,7 @@ import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.service.reads.CountedRows;
+import org.apache.cassandra.service.reads.sorted.RankedReads;
 
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
@@ -45,7 +47,7 @@ import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
 /**
  * The time, the steps and the memory that one page of a query can use on this node. Safe to share between the threads of a search.
  */
-public final class PageLimit implements SearchLimit
+public final class PageLimit implements SearchLimit, RankedReads.Work
 {
     /** See {@link SearchSteps}. */
     private static final int NANOS_OF_A_STEP = 3;
@@ -102,6 +104,7 @@ public final class PageLimit implements SearchLimit
     private long heldBytes;
     private final List<Closeable> closeable = new ArrayList<>();
     private volatile boolean isStopped;
+    private BooleanSupplier isStoppedElsewhere = () -> false;
 
     /**
      * @param expiresAtNanos in the time of {@link org.apache.cassandra.utils.MonotonicClock.Global#approxTime}
@@ -209,13 +212,15 @@ public final class PageLimit implements SearchLimit
                              ". A path with patterns can be added to pattern_paths, and more conditions help");
     }
 
-    long remainingNanos()
+    @Override
+    public long expiresAtNanos()
     {
-        return expiresAtNanos == Long.MAX_VALUE ? Long.MAX_VALUE : expiresAtNanos - nanoTime();
+        return expiresAtNanos;
     }
 
     /** The time for which a ranked search waited for a place says nothing about its cost. */
-    void start()
+    @Override
+    public void start()
     {
         if (remainingNanos() <= 0)
             throw new AbortedOperationException();
@@ -348,7 +353,7 @@ public final class PageLimit implements SearchLimit
     @Override
     public void shareWork(SharedWork work)
     {
-        NodeSearches.instance.shareWork(work);
+        RankedReads.instance.shareWork(work);
     }
 
     @Override
@@ -484,7 +489,7 @@ public final class PageLimit implements SearchLimit
     static long maxHeldBytes()
     {
         long all = CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS.getSizeInBytes(Runtime.getRuntime().maxMemory() / PART_OF_THE_HEAP);
-        return all / (Stage.READ.getMaximumPoolSize() + NodeSearches.instance.places());
+        return all / (Stage.READ.getMaximumPoolSize() + RankedReads.instance.places());
     }
 
     /**
@@ -496,11 +501,18 @@ public final class PageLimit implements SearchLimit
     }
 
     /**
-     * @return whether nobody waits for the search any more
+     * @param isStopped whether the coordinator has ended the search
      */
-    boolean isOver()
+    PageLimit stoppedBy(BooleanSupplier isStopped)
     {
-        return isStopped || isExpired();
+        this.isStoppedElsewhere = isStopped;
+        return this;
+    }
+
+    @Override
+    public boolean isOver()
+    {
+        return isStopped || isStoppedElsewhere.getAsBoolean() || isExpired();
     }
 
     private boolean isExpired()

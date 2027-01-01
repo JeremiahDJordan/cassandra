@@ -229,7 +229,7 @@ public class JsonPartitionsDistributedTest extends SortedJsonQueryTester
             assertThat(replicas).hasSize(3);
             for (String expression : expressions)
             {
-                List<Integer> hits = asked(Verb.JSON_SEARCH_REQ);
+                List<Integer> hits = asked(Verb.SORTED_READ_REQ);
                 List<Integer> counts = asked(Verb.JSON_STATISTICS_REQ);
                 long ranges = rangeReads();
                 assertThat(ids(cluster.get(1 + i % NODES).coordinator().execute(query(List.of(id), expression) + " LIMIT 5", ConsistencyLevel.LOCAL_QUORUM))).containsExactly(id);
@@ -244,7 +244,7 @@ public class JsonPartitionsDistributedTest extends SortedJsonQueryTester
         // a node gets all its partitions at once
         for (String expression : new String[]{ expressions[0], expressions[2] })
         {
-            List<Integer> hits = asked(Verb.JSON_SEARCH_REQ);
+            List<Integer> hits = asked(Verb.SORTED_READ_REQ);
             assertThat(ids(cluster.get(1).coordinator().execute(query(ids("k", 20), expression) + " LIMIT 10", ConsistencyLevel.LOCAL_QUORUM))).hasSize(10);
             assertThat(hits).doesNotHaveDuplicates();
             cluster.filters().reset();
@@ -268,9 +268,9 @@ public class JsonPartitionsDistributedTest extends SortedJsonQueryTester
             int node = coordinator;
             if (id.equals("deleted"))
                 cluster.get(node).coordinator().execute("DELETE FROM " + table + " WHERE id = ?", ConsistencyLevel.ALL, id);
-            for (Verb verb : new Verb[]{ Verb.JSON_SEARCH_RSP, Verb.JSON_STATISTICS_RSP })
+            for (Verb verb : new Verb[]{ Verb.SORTED_READ_RSP, Verb.JSON_STATISTICS_RSP })
             {
-                String query = query(List.of(id), verb == Verb.JSON_SEARCH_RSP ? BY_PRICE : "{\"query\":{\"match\":{\"title\":\"red\"}}}") + " LIMIT 10";
+                String query = query(List.of(id), verb == Verb.SORTED_READ_RSP ? BY_PRICE : "{\"query\":{\"match\":{\"title\":\"red\"}}}") + " LIMIT 10";
                 int rows = cluster.get(node).coordinator().execute(query, ConsistencyLevel.ONE).length;
                 assertThat(rows).isEqualTo(id.equals("k") ? 1 : 0);
 

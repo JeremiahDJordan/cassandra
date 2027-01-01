@@ -74,10 +74,10 @@ public class JsonRowsWithHitsTest extends SortedJsonQueryTester
             }
 
             AtomicInteger requests = new AtomicInteger();
-            cluster.filters().outbound().verbs(Verb.JSON_ROWS_REQ.id).messagesMatching((from, to, message) -> {
+            cluster.filters().outbound().verbs(Verb.SORTED_READ_REQ.id).messagesMatching(SAIUtil.sortedReads(cluster, true, (from, to, message) -> {
                 requests.incrementAndGet();
                 return false;
-            }).drop();
+            })).drop();
             List<String> orders = List.of(BY_PRICE, "{\"query\":{\"match\":{\"title\":\"red\"}}}");
             List<Integer> counts = new ArrayList<>();
             for (String order : orders)

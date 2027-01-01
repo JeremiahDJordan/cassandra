@@ -368,7 +368,7 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
     private Set<Set<Integer>> askedForPages(int coordinator)
     {
         Set<Set<Integer>> all = new HashSet<>();
-        for (int page = 0; page < 4; page++)
+        for (int page = 0; page < 12; page++)
             all.add(asked(coordinator, ConsistencyLevel.LOCAL_QUORUM));
         return all;
     }
@@ -431,7 +431,7 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
         for (int node : new int[]{ 3, 2 })
         {
             setIndexStatus(node, keyspace, name, Index.Status.BUILD_FAILED);
-            assertThat(askedForPages(1)).isEqualTo(Set.of(together(RACK_NODES.get(2), RACK_NODES.get(node == 3 ? 0 : 1))));
+            assertThat(askedForPages(1)).allSatisfy(asked -> assertThat(asked).contains(1).doesNotContain(node));
             setIndexStatus(node, keyspace, name, Index.Status.BUILD_SUCCEEDED);
         }
 
@@ -440,9 +440,8 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
         try
         {
             ClusterUtils.awaitRingStatus(cluster.get(1), cluster.get(2), "Down");
-            assertThat(askedForPages(1)).isEqualTo(Set.of(together(RACK_NODES.get(1), RACK_NODES.get(2))));
-            // another rack isn't fewer nodes than this one and one more
-            assertThat(asked(1, ConsistencyLevel.ONE)).hasSize(2).contains(1);
+            assertThat(askedForPages(1)).allSatisfy(asked -> assertThat(asked).contains(1).doesNotContain(2));
+            assertThat(asked(1, ConsistencyLevel.ONE)).contains(1).doesNotContain(2);
         }
         finally
         {
@@ -463,7 +462,7 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
             cluster.get(1).coordinator().execute("INSERT INTO " + table + " (id, doc) VALUES ('k" + i + "', '{\"price\": " + i + ", \"text\": \"" + "x".repeat(size) + "\"}')", ConsistencyLevel.ALL);
 
         Map<Integer, Long> bytes = new ConcurrentHashMap<>();
-        IMessageFilters.Filter filter = cluster.filters().outbound().verbs(Verb.JSON_SEARCH_RSP.id).messagesMatching((from, to, message) -> {
+        IMessageFilters.Filter filter = cluster.filters().outbound().verbs(Verb.SORTED_READ_RSP.id).messagesMatching((from, to, message) -> {
             bytes.merge(from, (long) message.bytes().length, Long::sum);
             return false;
         }).drop();

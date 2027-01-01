@@ -17,7 +17,6 @@
 package org.apache.cassandra.index.json.search;
 
 import java.util.ArrayList;
-import java.util.BitSet;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -41,6 +40,7 @@ import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.ClientWarn;
+import org.apache.cassandra.service.reads.sorted.RankedReads;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -111,7 +111,7 @@ public class NodeSearchesTest extends JsonCQLTester
         {
             CountDownLatch hasThread = new CountDownLatch(1);
             executor.execute(() -> await(hasThread));
-            Future<String> search = submit(new NodeSearches(executor), 1, () -> "found");
+            Future<String> search = submit(new NodeSearches(new RankedReads(executor)), 1, () -> "found");
             assertThat(search.awaitUninterruptibly(1, TimeUnit.SECONDS)).isFalse();
             hasThread.countDown();
             assertThat(search.get(1, TimeUnit.MINUTES)).isEqualTo("found");
@@ -128,7 +128,7 @@ public class NodeSearchesTest extends JsonCQLTester
         ExecutorPlus executor = executorFactory().localAware().pooled("NodeSearchesTest", 2);
         try
         {
-            NodeSearches searches = new NodeSearches(executor);
+            NodeSearches searches = new NodeSearches(new RankedReads(executor));
             CountDownLatch isEnded = new CountDownLatch(1);
             Future<String> first = submit(searches, 1, () -> await(isEnded));
             Future<String> second = submit(searches, 2, () -> await(isEnded));
@@ -168,10 +168,11 @@ public class NodeSearchesTest extends JsonCQLTester
         CountDownLatch goesOn = new CountDownLatch(1);
         try
         {
-            NodeSearches searches = new NodeSearches(executor);
+            RankedReads ranked = new RankedReads(executor);
+            NodeSearches searches = new NodeSearches(ranked);
             Future<String> first = submit(searches, 1, () -> await(isEnded));
             AtomicInteger parts = new AtomicInteger();
-            searches.shareWork(isWanted -> {
+            ranked.shareWork(isWanted -> {
                 parts.incrementAndGet();
                 isHelped.countDown();
                 await(goesOn);
@@ -180,7 +181,7 @@ public class NodeSearchesTest extends JsonCQLTester
             await(isHelped);
             Future<String> second = submit(searches, 2, () -> await(isEnded));
             Future<String> third = submit(searches, 3, () -> "found");
-            searches.shareWork(isWanted -> {
+            ranked.shareWork(isWanted -> {
                 throw new AssertionError("no place is free");
             });
             goesOn.countDown();
@@ -209,7 +210,7 @@ public class NodeSearchesTest extends JsonCQLTester
         CountDownLatch isEnded = new CountDownLatch(1);
         try
         {
-            NodeSearches searches = new NodeSearches(executor);
+            NodeSearches searches = new NodeSearches(new RankedReads(executor));
             InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
             Future<String> first = submit(searches, 1, () -> await(isEnded));
             List<String> order = new ArrayList<>();
@@ -243,12 +244,12 @@ public class NodeSearchesTest extends JsonCQLTester
         CountDownLatch isEnded = new CountDownLatch(1);
         try
         {
-            NodeSearches searches = new NodeSearches(executor);
+            NodeSearches searches = new NodeSearches(new RankedReads(executor));
             InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
             Future<String> first = submit(searches, 1, () -> await(isEnded));
             Future<String> stopped = searches.submitRanked(self, 2, new PageLimit(Long.MAX_VALUE, 0), 2, false, () -> "stopped");
             Future<String> next = searches.submitRanked(self, 3, new PageLimit(Long.MAX_VALUE, 0), 1, false, () -> "next");
-            assertThat(next.awaitUninterruptibly(2 * NodeSearches.MAX_WAIT_MILLIS, TimeUnit.MILLISECONDS)).isFalse();
+            assertThat(next.awaitUninterruptibly(2 * RankedReads.MAX_WAIT_MILLIS, TimeUnit.MILLISECONDS)).isFalse();
             searches.stop(self, 2);
             assertThat(next.get(1, TimeUnit.MINUTES)).isEqualTo("next");
             assertThat(stopped.cause()).isInstanceOf(AbortedOperationException.class);
@@ -272,7 +273,7 @@ public class NodeSearchesTest extends JsonCQLTester
         ExecutorPlus executor = executorFactory().localAware().pooled("NodeSearchesTest", 1);
         try
         {
-            NodeSearches searches = new NodeSearches(executor);
+            NodeSearches searches = new NodeSearches(new RankedReads(executor));
             CountDownLatch isEnded = new CountDownLatch(1);
             ClientWarn.instance.captureWarnings();
             Future<String> first = submit(searches, 1, () -> await(isEnded));
@@ -301,7 +302,7 @@ public class NodeSearchesTest extends JsonCQLTester
         ExecutorPlus executor = executorFactory().localAware().pooled("NodeSearchesTest", 1);
         try
         {
-            NodeSearches searches = new NodeSearches(executor);
+            NodeSearches searches = new NodeSearches(new RankedReads(executor));
             CountDownLatch isEnded = new CountDownLatch(1);
             Future<String> first = submit(searches, 1, () -> await(isEnded));
             long turnedAway = JsonSearchMetrics.turnedAway.getCount();
@@ -357,7 +358,7 @@ public class NodeSearchesTest extends JsonCQLTester
         // Another search has actually run that long.
         PageLimit running = new PageLimit(now + timeout / 100 * 18, now - timeout / 100 * 82, PageLimit.maxSteps() / 2);
         AsyncPromise<String> answer = new AsyncPromise<>();
-        NodeSearches.complete(answer, () -> {
+        RankedReads.complete(answer, () -> {
             running.spend(1);
             return "found";
         });
@@ -375,7 +376,7 @@ public class NodeSearchesTest extends JsonCQLTester
         CountDownLatch isEnded = new CountDownLatch(1);
         try
         {
-            NodeSearches searches = new NodeSearches(executor);
+            NodeSearches searches = new NodeSearches(new RankedReads(executor));
             submit(searches, 1, () -> await(isEnded));
             for (boolean shorterRange : new boolean[]{ true, false })
             {
@@ -447,7 +448,7 @@ public class NodeSearchesTest extends JsonCQLTester
         ExecutorPlus executor = executorFactory().localAware().pooled("NodeSearchesTest", 4);
         try
         {
-            NodeSearches searches = new NodeSearches(executor);
+            NodeSearches searches = new NodeSearches(new RankedReads(executor));
             CountDownLatch isEnded = new CountDownLatch(1);
             Future<String> large = submit(searches, 1, 3, () -> await(isEnded));
             // one place is left
@@ -489,7 +490,7 @@ public class NodeSearchesTest extends JsonCQLTester
         ExecutorPlus executor = SharedExecutorPool.SHARED.newExecutor(2, "request", "NodeSearchesTest");
         try
         {
-            NodeSearches searches = new NodeSearches(executor);
+            NodeSearches searches = new NodeSearches(new RankedReads(executor));
             CountDownLatch isEnded = new CountDownLatch(1);
             Future<String> large = submit(searches, 1, 9, () -> await(isEnded));
             assertTurnedAway(submit(searches, 2, () -> "found"));
@@ -515,7 +516,7 @@ public class NodeSearchesTest extends JsonCQLTester
         ExecutorPlus executor = executorFactory().localAware().pooled("NodeSearchesTest", 3);
         try
         {
-            NodeSearches searches = new NodeSearches(executor);
+            NodeSearches searches = new NodeSearches(new RankedReads(executor));
             CountDownLatch isEnded = new CountDownLatch(1);
             Future<String> first = submit(searches, 1, () -> await(isEnded));
             Future<String> large = submit(searches, 2, 3, () -> "found");
@@ -541,7 +542,7 @@ public class NodeSearchesTest extends JsonCQLTester
 
     private int places(String search, boolean isNarrow, int rows) throws Exception
     {
-        return places(search, isNarrow, rows, SearchRequest.UNKNOWN_WORDS, false);
+        return places(search, isNarrow, rows, JsonOrder.UNKNOWN_WORDS, false);
     }
 
     private int placesOfOtherWords(String search, long foundWords) throws Exception
@@ -556,7 +557,7 @@ public class NodeSearchesTest extends JsonCQLTester
         TextQuery query = AbstractJsonIndex.expression(command).query().sort().search();
         AbstractJsonIndex json = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
         RankedText ranked = RankedText.of(query, json.statistics(query, null, null, steps -> {}), isNarrow);
-        return ReplicaSearch.places(new SearchRequest(command, List.of(command.dataRange().keyRange()), null, hasOtherWords ? ranked.withOtherWords() : ranked, rows, foundWords, 1, 0, new BitSet(), SearchRequest.ALL_ROWS, false, false));
+        return new JsonOrder(AbstractJsonIndex.expression(command).withRankedText(hasOtherWords ? ranked.withOtherWords() : ranked), rows, foundWords).slots();
     }
 
     /**
@@ -589,7 +590,7 @@ public class NodeSearchesTest extends JsonCQLTester
         ExecutorPlus executor = SharedExecutorPool.SHARED.newExecutor(1, "request", "NodeSearchesTest");
         try
         {
-            NodeSearches searches = new NodeSearches(executor);
+            NodeSearches searches = new NodeSearches(new RankedReads(executor));
             CountDownLatch isEnded = new CountDownLatch(1);
             Future<String> first = submit(searches, 1, () -> await(isEnded));
             executor.setMaximumPoolSize(2);

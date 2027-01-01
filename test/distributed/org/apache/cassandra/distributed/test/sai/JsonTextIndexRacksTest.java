@@ -86,7 +86,8 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
         threeRacks.setUncaughtExceptionsFilter(e -> ScanningJsonIndex.FAILURE.equals(e.getMessage()));
         defaultBadnessThreshold = threeRacks.get(1).callOnInstance(DatabaseDescriptor::getDynamicBadnessThreshold);
         threeRacks.schemaChange("CREATE KEYSPACE racks WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 3}");
-        threeRacks.schemaChange("CREATE TABLE " + TABLE + ' ' + JsonTableModel.COLUMNS);
+        // no node is asked beside a slow one, as the tests count the requests
+        threeRacks.schemaChange("CREATE TABLE " + TABLE + ' ' + JsonTableModel.COLUMNS + " WITH speculative_retry = 'NEVER'");
         threeRacks.schemaChange("CREATE CUSTOM INDEX t_idx ON " + TABLE + " (doc) USING '" + ScanningJsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
         SAIUtil.waitForIndexQueryableOnAllNodes(threeRacks, "racks", "t_idx");
         for (int i = 0; i < 20; i++)
@@ -581,7 +582,8 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
                 release(threeRacks, held);
             }
             assertThat((List<?>) next.get()[0]).hasSize(1).isNotEqualTo(first[0]);
-            assertThat(turnedAway(threeRacks)).isEqualTo(before);
+            // the first one can refuse, as there is another one
+            assertThat(turnedAway(threeRacks) - before).isLessThanOrEqualTo(1);
         }
         finally
         {

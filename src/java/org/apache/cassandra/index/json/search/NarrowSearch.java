@@ -31,7 +31,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.Row;
@@ -78,11 +78,11 @@ final class NarrowSearch
     static volatile int maxWords = Integer.MAX_VALUE;
 
     private final AbstractJsonIndex index;
-    private final PartitionRangeReadCommand command;
+    private final ReadCommand command;
     private final JsonExpression expression;
     private final PageLimit work;
 
-    NarrowSearch(AbstractJsonIndex index, PartitionRangeReadCommand command, JsonExpression expression, PageLimit work)
+    NarrowSearch(AbstractJsonIndex index, ReadCommand command, JsonExpression expression, PageLimit work)
     {
         this.index = index;
         this.command = command;
@@ -345,7 +345,7 @@ final class NarrowSearch
                 throw new SearchTooExpensiveException("A search has many more rows to read than were counted for it");
             work.spend(SearchSteps.ROW_READ);
             asked.add(key);
-            return ReplicaSearch.readByKey(command, key);
+            return JsonSortedSearcher.readByKey(command, key);
         };
         try (RowReads.Rows rows = RowReads.instance.rows(command.metadata().id, source, work::read, work::isOver))
         {
