@@ -19,6 +19,7 @@ package org.apache.cassandra.hints;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -34,9 +35,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ExecutorPlus;
+import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
@@ -62,6 +65,7 @@ final class HintsDispatchExecutor
     private final AtomicBoolean isPaused;
     private final Predicate<UUID> isAlive;
     private final Map<UUID, Future> scheduledDispatches;
+    private final Set<Future> conversions = ConcurrentHashMap.newKeySet();
 
     /*
      * The running transfer, if any: a transfer handles every store itself, so no dispatch is scheduled while it
@@ -167,6 +171,8 @@ final class HintsDispatchExecutor
         {
             // wait for the dispatches already scheduled, then make a file of every hint written so far
             scheduledDispatches.values().forEach(this::awaitQuietly);
+            // a conversion writes its hints again, for other nodes
+            conversions.forEach(this::awaitQuietly);
             closeWriters.run();
             if (!catalog.hasFiles())
             {
@@ -224,6 +230,27 @@ final class HintsDispatchExecutor
         {
             logger.debug("A hints dispatch the transfer waited for did not complete: {}", e.toString());
         }
+    }
+
+    /**
+     * Rewrite the hints for a node that has left the ring as hints for the replicas that own their tokens now.
+     */
+    Future convert(HintsStore store, Runnable onCompletion)
+    {
+        Future conversion = executor.submit(() -> {
+            try
+            {
+                // the new hints are throttled when they are dispatched
+                new DispatchHintsTask(store, store.hostId, true).convert();
+            }
+            finally
+            {
+                onCompletion.run();
+            }
+        });
+        conversions.removeIf(Future::isDone);
+        conversions.add(conversion);
+        return conversion;
     }
 
     void completeDispatchBlockingly(HintsStore store)
@@ -569,6 +596,24 @@ final class HintsDispatchExecutor
             logger.info("Finished hinted handoff of file {} to endpoint {}: {}, partially", descriptor.fileName(), address, hostId);
         }
 
+        private void convert()
+        {
+            HintsDescriptor descriptor;
+            while ((descriptor = store.poll()) != null)
+            {
+                try
+                {
+                    dropOrConvert(descriptor);
+                }
+                catch (RuntimeException | FSError e)
+                {
+                    logger.error("Failed to convert hints file {}, deleting it", descriptor.fileName(), e);
+                    store.cleanUp(descriptor);
+                    store.delete(descriptor);
+                }
+            }
+        }
+
         // for each hint in the hints file for a node that isn't part of the ring anymore, write RF hints for each replica
         private void convert(HintsDescriptor descriptor)
         {
@@ -576,11 +621,19 @@ final class HintsDispatchExecutor
 
             try (HintsReader reader = HintsReader.open(file, rateLimiter))
             {
-                reader.forEach(page -> page.hintsIterator().forEachRemaining(HintsService.instance::writeForAllReplicas));
+                reader.forEach(page -> page.hintsIterator().forEachRemaining(this::convert));
                 store.delete(descriptor);
                 store.cleanUp(descriptor);
                 logger.info("Finished converting hints file {}", descriptor.fileName());
             }
+        }
+
+        private void convert(Hint hint)
+        {
+            // no hints are written for the local node, which can be one of the replicas now
+            if (StorageProxy.instance.appliesLocally(hint.mutation()))
+                hint.apply();
+            HintsService.instance.writeForAllReplicas(hint);
         }
     }
 

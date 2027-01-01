@@ -27,6 +27,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.Uninterruptibles;
@@ -36,6 +37,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.Util;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.Schema;
@@ -89,6 +91,29 @@ public class HintsStoreTest
         store.deleteExpiredHints(now + TimeUnit.SECONDS.toMillis(Hint.maxHintTTL) + 10);
 
         assertFalse("All hints files should be deleted", store.hasFiles());
+    }
+
+    @Test
+    public void testTransferWaitsForConversion() throws Exception
+    {
+        HintsCatalog catalog = HintsCatalog.load(directory, ImmutableMap.of());
+        HintsDispatchExecutor executor = new HintsDispatchExecutor(directory, 1, new AtomicBoolean(), host -> true);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean converted = new AtomicBoolean();
+        executor.convert(catalog.get(hostId), () -> {
+            Uninterruptibles.awaitUninterruptibly(release);
+            converted.set(true);
+        });
+
+        AtomicBoolean convertedBeforeTransfer = new AtomicBoolean();
+        Thread transfer = new Thread(() -> executor.transfer(catalog, () -> hostId, () -> convertedBeforeTransfer.set(converted.get())));
+        transfer.start();
+        Util.spinAssertEquals(true, () -> transfer.getState() == Thread.State.WAITING || !transfer.isAlive(), 60);
+        release.countDown();
+        transfer.join();
+        executor.shutdownBlocking();
+
+        assertTrue(convertedBeforeTransfer.get());
     }
 
     @Test
