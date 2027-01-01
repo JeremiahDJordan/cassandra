@@ -635,6 +635,14 @@ counter_cache_save_period: 7200s
 # Min unit: MiB
 json_index_filter_cache_size:
 
+# Maximum size in memory of the counts of words that a coordinator keeps for equal ranked searches on JSON
+# indexes. They are used again for 10 seconds, see cassandra.index.json.statistics_validity_in_ms.
+#
+# Default value is empty to make it "auto" (min(1% of Heap (in MiB), 64MiB)). Set to 0 to disable it, then
+# each ranked search asks the nodes for its counts.
+# Min unit: MiB
+json_index_word_counts_cache_size:
+
 # saved caches
 # If not set, the default directory is $CASSANDRA_HOME/data/saved_caches.
 # saved_caches_directory: /var/lib/cassandra/saved_caches
