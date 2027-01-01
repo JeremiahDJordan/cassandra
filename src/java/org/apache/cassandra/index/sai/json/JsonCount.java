@@ -100,6 +100,9 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
     /** That a search has open, which counts for the metrics, {@code null} for one of its own. */
     @Nullable
     private final JsonIndexView given;
+    /** Gets the rows that match, {@code null} if nobody needs them. */
+    @Nullable
+    private final MarkedMatches marked;
     private final int[] batch = new int[1024];
     private OptionalLong result = OptionalLong.empty();
     private int read;
@@ -109,7 +112,8 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
     private long bytesHeld;
 
     private JsonCount(JsonIndexGroup group, TableMetadata table, PartitionRangeReadCommand command, JsonExpression expression,
-                      @Nullable ReadExecutionController local, List<AbstractBounds<PartitionPosition>> ranges, @Nullable PageLimit supplied, @Nullable JsonIndexView given)
+                      @Nullable ReadExecutionController local, List<AbstractBounds<PartitionPosition>> ranges, @Nullable PageLimit supplied, @Nullable JsonIndexView given,
+                      @Nullable MarkedMatches marked)
     {
         this.group = group;
         this.table = table;
@@ -119,6 +123,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         this.ranges = ranges;
         this.supplied = supplied;
         this.given = given;
+        this.marked = marked;
     }
 
     static OptionalLong tryCount(JsonIndexGroup group, PartitionRangeReadCommand command, JsonExpression expression,
@@ -141,7 +146,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             StorageProxy.checkRangeReadGates(command);
             return StatisticsRound.count(copy, consistency, requestTime, read);
         }
-        JsonCount count = new JsonCount(group, table, copy, expression, local, List.of(command.dataRange().keyRange()), null, null);
+        JsonCount count = new JsonCount(group, table, copy, expression, local, List.of(command.dataRange().keyRange()), null, null, null);
         StorageAttachedIndexQueryPlan.runCount(count, group.cfs, null, copy, consistency, requestTime);
         return count.result;
     }
@@ -149,20 +154,22 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
     static OptionalLong countRanges(JsonIndexGroup group, PartitionRangeReadCommand command, JsonExpression expression,
                                     List<AbstractBounds<PartitionPosition>> ranges, PageLimit work)
     {
-        return countRanges(group, command, expression, ranges, work, null);
+        return countRanges(group, command, expression, ranges, work, null, null);
     }
 
     /**
      * @param given the view of a search of the same ranges, {@code null} for a new one
+     * @param marked gets the rows that match if there is a number, {@code null} if nobody needs them. None of them may be in several sources
      */
     static OptionalLong countRanges(JsonIndexGroup group, PartitionRangeReadCommand command, JsonExpression expression,
-                                    List<AbstractBounds<PartitionPosition>> ranges, PageLimit work, @Nullable JsonIndexView given)
+                                    List<AbstractBounds<PartitionPosition>> ranges, PageLimit work, @Nullable JsonIndexView given,
+                                    @Nullable MarkedMatches marked)
     {
         TableMetadata table = group.cfs.metadata();
         String reason = reasonToRead(group, table, command, expression);
         if (reason != null)
             return readInstead(group, reason);
-        JsonCount count = new JsonCount(group, table, command, expression, null, ranges, work, given);
+        JsonCount count = new JsonCount(group, table, command, expression, null, ranges, work, given, marked);
         StorageAttachedIndexQueryPlan.runCount(count, group.cfs, null, command, null, Dispatcher.RequestTime.forImmediateExecution());
         return count.result;
     }
@@ -473,7 +480,8 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                 continue;
             // they are read
             int[] notWhole = segment.segment.notWhole;
-            found += RowSearch.count(segment.reader, wanted, runs, notWhole, row -> add(view, segment, row, keys, work, limit), work);
+            found += RowSearch.count(segment.reader, wanted, runs, notWhole, row -> add(view, segment, row, keys, work, limit),
+                                     marked == null ? null : marked.marksOf(segment.reader), work);
             if (!canBeCounted(wanted))
                 return -1;
         }
@@ -482,9 +490,12 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             Shard shard = view.shards().get(i);
             if (shard.end == 0 || !view.canHaveRowsIn(shard.documents.bounds))
                 continue;
-            RowIterator rows = view.searchedShard(i).rows(wanted, true, work).iterator();
+            RowSet matches = view.searchedShard(i).rows(wanted, true, work);
             if (!canBeCounted(wanted))
                 return -1;
+            if (marked != null)
+                marked.add(view.searchedShard(i), matches);
+            RowIterator rows = matches.iterator();
             boolean isExact = isExact(wanted);
             // a row whose only cells are deletions has a document, but isn't there
             RowSet withoutValue = view.searchedShard(i).rows(List.of(SegmentCondition.hasNoValue()), true, work);

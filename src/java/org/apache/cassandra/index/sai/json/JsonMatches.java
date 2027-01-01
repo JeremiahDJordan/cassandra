@@ -46,6 +46,7 @@ final class JsonMatches implements UnorderedSearch
     private final RowKey after;
     private final JsonIndexView view;
     private final boolean closesView;
+    private final boolean canCount;
     private final ReadExecutionController controller;
     private final PageLimit work;
     @Nullable
@@ -55,9 +56,10 @@ final class JsonMatches implements UnorderedSearch
      * @param expression of the query, or one that finds the same rows
      * @param ranges those of the view
      * @param after the key that the rows come after, {@code null} for all in the ranges
+     * @param canCount false if a count has shown that only all rows tell how many match
      */
     JsonMatches(JsonIndexGroup group, PartitionRangeReadCommand query, JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable RowKey after,
-                JsonIndexView view, boolean closesView, ReadExecutionController controller, PageLimit work)
+                JsonIndexView view, boolean closesView, boolean canCount, ReadExecutionController controller, PageLimit work)
     {
         this.group = group;
         this.query = query;
@@ -66,6 +68,7 @@ final class JsonMatches implements UnorderedSearch
         this.after = after;
         this.view = view;
         this.closesView = closesView;
+        this.canCount = canCount;
         this.controller = controller;
         this.work = work;
         work.countSSTables(view.segments().size());
@@ -89,7 +92,7 @@ final class JsonMatches implements UnorderedSearch
     {
         if (isOfNothing())
             return OptionalLong.of(0);
-        return JsonCount.countRanges(group, query.withUpdatedLimit(DataLimits.NONE), expression, ranges, work, view);
+        return canCount ? JsonCount.countRanges(group, query.withUpdatedLimit(DataLimits.NONE), expression, ranges, work, view, null) : OptionalLong.empty();
     }
 
     @Override

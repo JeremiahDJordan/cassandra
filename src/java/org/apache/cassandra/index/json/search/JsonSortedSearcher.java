@@ -22,6 +22,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.OptionalLong;
 import java.util.Queue;
 import java.util.Set;
 import java.util.function.Supplier;
@@ -182,6 +183,8 @@ public final class JsonSortedSearcher implements Index.Searcher
         private boolean isClosed;
         private SortedPlace place;
         private final ReadExecutionController controller;
+        /** The number of all matches, if that was counted before the first row. */
+        private OptionalLong countedFirst = OptionalLong.empty();
 
         private Rows(ReadExecutionController controller)
         {
@@ -192,6 +195,8 @@ public final class JsonSortedSearcher implements Index.Searcher
                 counted.begin();
                 opened = entries();
                 entries = opened;
+                if (command.wantsTotal())
+                    countedFirst = countFirst();
                 rows = new EntryRows(command, order.expression, opened, hitKeys, work);
             }
             catch (Throwable t)
@@ -200,6 +205,16 @@ public final class JsonSortedSearcher implements Index.Searcher
                 end();
                 throw failure(t);
             }
+        }
+
+        private OptionalLong countFirst()
+        {
+            // each partition that is named has a number of its own
+            if (new FoundRows.Counter(command).counts.length > 1)
+                return OptionalLong.empty();
+            PageLimit ofLists = ofLists();
+            ofLists.countIn(counted);
+            return entries.countFirst(FoundRows.query(index, command), controller, ofLists);
         }
 
         private SortedEntries entries() throws IOException
@@ -284,6 +299,8 @@ public final class JsonSortedSearcher implements Index.Searcher
         @Override
         public long[] totals()
         {
+            if (countedFirst.isPresent())
+                return new long[]{ countedFirst.getAsLong() };
             // the hits can lack rows that match, with other words than the best ones or where a value has expired
             List<AbstractBounds<PartitionPosition>> searched = searched(ranges());
             if (searched.isEmpty())
