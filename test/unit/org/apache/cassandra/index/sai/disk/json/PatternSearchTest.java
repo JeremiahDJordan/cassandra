@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -53,6 +54,7 @@ import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.json.text.FilterCache;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.SharedWalk;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
@@ -565,24 +567,54 @@ public class PatternSearchTest
     }
 
     /**
-     * The walks of several threads give what they find to the search through the cache of filters.
+     * The walks of several threads give what they find to the search through the cache of filters, or itself if that can't have it.
      */
     @Test
-    public void testStringsAreWalkedOnceWithoutCache() throws Exception
+    public void testThreadsHelpWithoutCache() throws Throwable
     {
         MemorySegment memory = new MemorySegment(new OpOrder());
         for (int row = 0; row < 20_000; row++)
             memory.add(ByteBufferUtil.bytes("{\"s\":\"" + row * 7919 % 100_000 + "-" + row + "\"}"));
         long capacity = FilterCache.instance.capacity();
-        FilterCache.instance.setCapacity(0);
+        long nanosAlone = SharedWalk.nanosAlone;
+        SharedWalk.nanosAlone = 0;
+        Injections.Counter walks = Injections.newCounter("walks_over_strings")
+                                             .add(InvokePointBuilder.newInvokePoint().onClass(PatternMatches.class).onMethod("walkOverKeys"))
+                                             .build();
+        Injections.inject(walks);
         try (SegmentReader segment = segment(memory); SegmentReader other = segment(memory))
         {
-            AtomicLong steps = new AtomicLong();
-            PatternMatches.findInAll(List.of(segment, other), List.of(SegmentCondition.matching("s", StringPattern.like("%-4410%", null), false, steps::addAndGet)), steps::addAndGet);
-            assertThat(steps.get()).isZero();
+            for (long ofTest : new long[]{ 0, 64 << 20 })
+            {
+                FilterCache.instance.setCapacity(ofTest);
+                AtomicInteger shared = new AtomicInteger();
+                SearchLimit limit = new SearchLimit()
+                {
+                    @Override
+                    public void spend(int steps)
+                    {
+                    }
+
+                    @Override
+                    public void shareWork(SharedWork work)
+                    {
+                        shared.incrementAndGet();
+                    }
+                };
+                List<SegmentCondition> conditions = List.of(SegmentCondition.matching("s", StringPattern.like("%-4410%", null), false, limit));
+                walks.reset();
+                PatternMatches.findInAll(List.of(segment, other), conditions, limit);
+                assertThat(shared.get()).as("capacity " + ofTest).isOne();
+                assertThat(rows(segment, conditions, 10)).containsExactly(4410);
+                assertThat(rows(other, conditions, 10)).containsExactly(4410);
+                // one for each segment, as the search takes what was found before
+                assertThat(walks.get()).as("capacity " + ofTest).isEqualTo(2);
+            }
         }
         finally
         {
+            Injections.deleteAll();
+            SharedWalk.nanosAlone = nanosAlone;
             FilterCache.instance.setCapacity(capacity);
         }
     }
