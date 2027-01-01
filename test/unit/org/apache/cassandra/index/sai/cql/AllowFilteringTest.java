@@ -918,7 +918,7 @@ public class AllowFilteringTest extends SAITester
     }
 
     /**
-     * new_feature_peer_version_check: messaging checks the messaging versions, and none checks nothing.
+     * new_feature_peer_version_check: messaging checks the messaging versions of the peers, and none doesn't.
      */
     @Test
     public void testNewFeaturePeerVersionCheck() throws Throwable

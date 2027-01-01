@@ -21,6 +21,7 @@ package org.apache.cassandra.io.tries;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.TreeMap;
@@ -31,17 +32,25 @@ import java.util.stream.IntStream;
 
 import org.agrona.collections.IntArrayList;
 import org.apache.commons.lang3.StringUtils;
+import org.assertj.core.api.ThrowableAssert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.TailOverridingRebufferer;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -56,6 +65,8 @@ public class WalkerTest extends AbstractTrieTestBase
     @BeforeClass
     public static void setup()
     {
+        DatabaseDescriptor.clientInitialization();
+
         // Initialize the memory representation of the trie
         memoryTrieEntryMap.put("115", 1);
         memoryTrieEntryMap.put("151", 2);
@@ -128,6 +139,28 @@ public class WalkerTest extends AbstractTrieTestBase
         assertEquals(2, it.payloadFlags());
         it.goMin(it.greaterBranch);
         assertEquals(4, it.payloadFlags());
+    }
+
+    /**
+     * The root of this trie is a dense node whose last child is a payload-only node of a single byte, written right
+     * before it. Searching a dense node must not mistake the transition to such a child (a delta of -1) for a missing
+     * one.
+     */
+    @Test
+    public void testFollowDenseChildRightBeforeNode() throws IOException
+    {
+        DataOutputBuffer buf = new DataOutputBufferPaged();
+        IncrementalTrieWriter<Integer> builder = newTrieWriter(serializer, buf);
+        String[] keys = { "a0", "a2", "a5", "a5x", "a7", "a9", "b1", "b3", "b30", "b35", "c" };
+        for (String key : keys)
+            builder.add(source(key), 1);
+        long rootPos = builder.complete();
+
+        Walker<?> it = new Walker<>(new ByteBufRebufferer(buf.asNewBuffer()), rootPos, version);
+        for (String key : keys)
+            assertEquals(key, ByteSource.END_OF_STREAM, it.follow(source(key)));
+        assertEquals('d', it.follow(source("d")));
+        assertEquals('3', it.follow(source("a3")));
     }
 
     @Test
@@ -661,6 +694,82 @@ public class WalkerTest extends AbstractTrieTestBase
                 bh2.release();
                 bh1.release();
             }
+        }
+    }
+
+    /** The first four bits are the type, the others say how far before the node its only child is, that for the byte 1. */
+    private static final byte[] ITS_OWN_CHILD = { (byte) (TrieNode.Types.SINGLE_NOPAYLOAD_4.ordinal << 4), '1' };
+    /** The only child, for the byte 1, is -11 bytes before the node, a leaf. */
+    private static final byte[] CHILD_AFTER_IT = { (byte) (TrieNode.Types.LONG_DENSE.ordinal << 4), '1', 0, -1, -1, -1, -1, -1, -1, -1, -11, 1 };
+
+    /** The only child, for the byte 1, is 20 bytes before the node. */
+    private static final byte[] CHILD_BEFORE_THE_FILE = { (byte) (TrieNode.Types.SINGLE_8.ordinal << 4), '1', 20 };
+
+    /** Reads a file, as the error names it. */
+    private static FileHandle open(byte[] trie) throws IOException
+    {
+        File file = FileUtils.createTempFile("WalkerTest", "");
+        file.deleteOnExit();
+        Files.write(file.toPath(), trie);
+        return new FileHandle.Builder(file).complete();
+    }
+
+    private static void assertCorrupt(FileHandle file, ThrowableAssert.ThrowingCallable walk)
+    {
+        assertThatThrownBy(walk).isInstanceOf(CorruptSSTableException.class).hasMessageContaining(file.path());
+    }
+
+    @Test(timeout = 60_000)
+    public void testWalkerWithDamagedNode() throws IOException
+    {
+        for (byte[] trie : new byte[][]{ ITS_OWN_CHILD, CHILD_AFTER_IT, CHILD_BEFORE_THE_FILE })
+        {
+            try (FileHandle file = open(trie); Walker<?> it = new Walker<>(file.instantiateRebufferer(null, ReadPattern.RANDOM), 0, version))
+            {
+                assertCorrupt(file, () -> it.goMin(0));
+                assertCorrupt(file, () -> it.goMax(0));
+                assertCorrupt(file, it::getMinTerm);
+                assertCorrupt(file, it::getMaxTerm);
+                assertCorrupt(file, () -> it.follow(source("15")));
+                assertCorrupt(file, () -> it.followWithGreater(source("15")));
+                assertCorrupt(file, () -> it.followWithLesser(source("15")));
+                assertCorrupt(file, () -> it.prefix(source("15"), (walker, payloadPosition, payloadFlags) -> payloadFlags));
+                assertCorrupt(file, () -> it.prefixAndNeighbours(source("15"), (walker, payloadPosition, payloadFlags) -> payloadFlags));
+
+                // the child is only the neighbour of the key
+                assertCorrupt(file, () -> it.followWithGreater(source("0")));
+                assertCorrupt(file, () -> it.followWithLesser(source("2")));
+                assertCorrupt(file, () -> it.prefixAndNeighbours(source("0"), (walker, payloadPosition, payloadFlags) -> payloadFlags));
+                assertCorrupt(file, () -> it.prefixAndNeighbours(source("2"), (walker, payloadPosition, payloadFlags) -> payloadFlags));
+            }
+        }
+    }
+
+    @Test
+    public void testIteratorWithDamagedNode() throws IOException
+    {
+        for (byte[] trie : new byte[][]{ ITS_OWN_CHILD, CHILD_AFTER_IT, CHILD_BEFORE_THE_FILE })
+        {
+            try (FileHandle file = open(trie);
+                 ValueIterator<?> it = new ValueIterator<>(file.instantiateRebufferer(null, ReadPattern.RANDOM), 0, true, version);
+                 ReverseValueIterator<?> rit = new ReverseValueIterator<>(file.instantiateRebufferer(null, ReadPattern.RANDOM), 0, true, version))
+            {
+                assertCorrupt(file, it::nextPayloadedNode);
+                assertCorrupt(file, rit::nextPayloadedNode);
+            }
+        }
+    }
+
+    /**
+     * On the way to the bound the byte 1 leads to the node itself, where the next byte of the bound isn't found, so no entry would be.
+     */
+    @Test
+    public void testBoundedIteratorWithNodeThatIsItsOwnChild() throws IOException
+    {
+        try (FileHandle file = open(ITS_OWN_CHILD))
+        {
+            assertCorrupt(file, () -> new ValueIterator<>(file.instantiateRebufferer(null, ReadPattern.RANDOM), 0, source("15"), null, ValueIterator.LeftBoundTreatment.ADMIT_EXACT, version));
+            assertCorrupt(file, () -> new ReverseValueIterator<>(file.instantiateRebufferer(null, ReadPattern.RANDOM), 0, null, source("10"), ReverseValueIterator.LeftBoundTreatment.ADMIT_EXACT, version));
         }
     }
 

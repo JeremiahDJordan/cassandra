@@ -1470,8 +1470,8 @@ public class Config
          */
         messaging,
         /**
-         * Nothing is checked. Only for a deployment that guarantees that every node runs the same build and messaging
-         * version, such as one without gossip.
+         * Only this node's own messaging version is checked. Only for a deployment that guarantees that every node runs
+         * the same build and messaging version, such as one without gossip.
          */
         none
     }

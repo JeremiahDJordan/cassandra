@@ -59,7 +59,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
-import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.Operator;
@@ -550,9 +549,6 @@ public class StorageAttachedIndex implements Index
     {
         Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, index);
         if (target == null || !indexesBlobTerms(TypeUtil.cellValueType(target.left, target.right)))
-            return;
-
-        if (DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
             return;
 
         Set<InetAddressAndPort> unsupported = DataStaxFeatureSupport.nodesNotSupportingBlobIndexes(metadata.directory);

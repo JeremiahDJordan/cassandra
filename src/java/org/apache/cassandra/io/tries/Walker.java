@@ -25,6 +25,7 @@ import javax.annotation.concurrent.NotThreadSafe;
 
 import org.apache.lucene.util.ArrayUtil;
 
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.Rebufferer;
@@ -156,12 +157,18 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
 
     protected final long greaterTransition(int searchIndex, long defaultValue)
     {
-        return nodeType.greaterTransition(buf, offset, position, searchIndex, defaultValue);
+        long branch = nodeType.greaterTransition(buf, offset, position, searchIndex, defaultValue);
+        if (branch != defaultValue)
+            checkChild(branch);
+        return branch;
     }
 
     protected final long lesserTransition(int searchIndex, long defaultValue)
     {
-        return nodeType.lesserTransition(buf, offset, position, searchIndex, defaultValue);
+        long branch = nodeType.lesserTransition(buf, offset, position, searchIndex, defaultValue);
+        if (branch != defaultValue)
+            checkChild(branch);
+        return branch;
     }
 
     protected final int transitionByte(int childIndex)
@@ -187,7 +194,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
             long lastChild = lastTransition();
             if (lastChild == NONE)
                 return;
-            go(lastChild);
+            goToChild(lastChild);
         }
     }
 
@@ -203,8 +210,28 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
             long firstChild = transition(0);
             if (firstChild == NONE)
                 return;
-            go(firstChild);
+            goToChild(firstChild);
         }
+    }
+
+    protected final void goToChild(long child)
+    {
+        checkChild(child);
+        go(child);
+    }
+
+    /**
+     * A node is written after its children, so a child that isn't before it is damage, and going there could never end.
+     */
+    private void checkChild(long child)
+    {
+        if (child < 0 || child >= position)
+            throw corruptTrie("The trie node at " + position + " has a child at " + child);
+    }
+
+    protected RuntimeException corruptTrie(String message)
+    {
+        return new CorruptSSTableException(new IllegalStateException(message), source.channel().file());
     }
 
     public interface Extractor<RESULT, VALUE>
@@ -229,7 +256,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
             if (childIndex < 0)
                 return b;
 
-            go(transition(childIndex));
+            goToChild(transition(childIndex));
         }
     }
 
@@ -255,7 +282,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
             if (searchIndex < 0)
                 return b;
 
-            go(transition(searchIndex));
+            goToChild(transition(searchIndex));
         }
     }
 
@@ -282,7 +309,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
             if (searchIndex < 0)
                 return b;
 
-            go(transition(searchIndex));
+            goToChild(transition(searchIndex));
         }
     }
 
@@ -318,7 +345,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
                     return payload;
             }
 
-            go(transition(childIndex));
+            goToChild(transition(childIndex));
         }
     }
 
@@ -363,7 +390,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
             if (searchIndex < 0)
                 return payload;
 
-            go(transition(searchIndex));
+            goToChild(transition(searchIndex));
         }
     }
 
@@ -374,13 +401,12 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
         while (true)
         {
             int lastIdx = transitionRange() - 1;
-            long lastChild = transition(lastIdx);
             if (lastIdx < 0)
             {
                 return collector.toByteComparable();
             }
             collector.add(transitionByte(lastIdx));
-            go(lastChild);
+            goToChild(transition(lastIdx));
         }
     }
 
@@ -395,7 +421,7 @@ public class Walker<CONCRETE extends Walker<CONCRETE>> implements AutoCloseable
                 return collector.toByteComparable();
             }
             collector.add(transitionByte(0));
-            go(transition(0));
+            goToChild(transition(0));
         }
     }
 

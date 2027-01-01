@@ -284,7 +284,8 @@ public class RowFilter
     {
         if (root.isAlwaysSatisfied()
             || root.isUnsatisfiable()
-            || DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none)
+            || (DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none
+                && !readsFewerFilters(MessagingService.current_version)))
             return;
 
         // going through the filter is cheaper than checking the peers

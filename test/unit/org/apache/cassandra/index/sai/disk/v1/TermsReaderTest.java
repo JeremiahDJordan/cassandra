@@ -19,7 +19,9 @@ package org.apache.cassandra.index.sai.disk.v1;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -31,6 +33,7 @@ import java.util.stream.Collectors;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.agrona.collections.Int2IntHashMap;
+import org.apache.lucene.index.CorruptIndexException;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -65,6 +68,7 @@ import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
 import static org.apache.cassandra.index.sai.disk.v1.InvertedIndexBuilder.buildStringTermsEnum;
 import static org.apache.cassandra.index.sai.metrics.QueryEventListeners.NO_OP_TRIE_LISTENER;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TermsReaderTest extends SaiRandomizedTest
 {
@@ -109,10 +113,19 @@ public class TermsReaderTest extends SaiRandomizedTest
     @Test
     public void testTermsIteration() throws IOException
     {
-        doTestTermsIteration(version);
+        doTestTermsIteration(version, false);
     }
 
-    private void doTestTermsIteration(Version version) throws IOException
+    /**
+     * The leak detector finds the inputs that the iterator has opened before it fails.
+     */
+    @Test
+    public void testTermsIterationOfDamagedDictionary() throws IOException
+    {
+        doTestTermsIteration(version, true);
+    }
+
+    private void doTestTermsIteration(Version version, boolean isDamaged) throws IOException
     {
         final int terms = 70, postings = 2;
         final IndexDescriptor indexDescriptor = newIndexDescriptor();
@@ -144,6 +157,17 @@ public class TermsReaderTest extends SaiRandomizedTest
                                                   termsFooterPointer,
                                                   version))
         {
+            if (isDamaged)
+            {
+                // a node without payload whose only child is itself
+                try (FileChannel channel = FileChannel.open(termsData.file().toPath(), StandardOpenOption.WRITE))
+                {
+                    channel.write(ByteBuffer.wrap(new byte[]{ 0x10, 'a' }), indexMetas.get(IndexComponentType.TERMS_DATA).root);
+                }
+                assertThatThrownBy(reader::allTerms).hasCauseInstanceOf(CorruptIndexException.class);
+                return;
+            }
+
             try (TermsIterator actualTermsEnum = reader.allTerms())
             {
                 int i = 0;

@@ -18,10 +18,13 @@
 package org.apache.cassandra.index.sai.disk.v1.trie;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Iterator;
 
 import javax.annotation.concurrent.NotThreadSafe;
+
+import org.apache.lucene.index.CorruptIndexException;
 
 import org.apache.cassandra.io.tries.SerializationNode;
 import org.apache.cassandra.io.tries.TrieNode;
@@ -191,37 +194,10 @@ public class TrieTermsDictionaryReader extends ValueIterator<TrieTermsDictionary
         return getCurrentPayload();
     }
 
-    public ByteComparable getMaxTerm()
+    @Override
+    protected RuntimeException corruptTrie(String message)
     {
-        final TransitionBytesCollector collector = new TransitionBytesCollector(byteComparableVersion);
-        go(root);
-        while (true)
-        {
-            int lastIdx = transitionRange() - 1;
-            long lastChild = transition(lastIdx);
-            if (lastIdx < 0)
-            {
-                return collector.toByteComparable();
-            }
-            collector.add(transitionByte(lastIdx));
-            go(lastChild);
-        }
-    }
-
-    public ByteComparable getMinTerm()
-    {
-        final TransitionBytesCollector collector = new TransitionBytesCollector(byteComparableVersion);
-        go(root);
-        while (true)
-        {
-            int payloadBits = payloadFlags();
-            if (payloadBits > 0)
-            {
-                return collector.toByteComparable();
-            }
-            collector.add(transitionByte(0));
-            go(transition(0));
-        }
+        return new UncheckedIOException(new CorruptIndexException(message, source.channel().file().path()));
     }
 
     private long getCurrentPayload()

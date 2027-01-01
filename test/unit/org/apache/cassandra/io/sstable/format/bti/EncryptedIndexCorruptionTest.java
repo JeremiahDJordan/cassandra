@@ -19,7 +19,9 @@ package org.apache.cassandra.io.sstable.format.bti;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 
 import org.junit.After;
@@ -37,6 +39,8 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.compaction.AbstractCompactionTask;
+import org.apache.cassandra.db.compaction.CompactionStrategy;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -51,6 +55,9 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.tries.ReverseValueIterator;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -136,6 +143,103 @@ public class EncryptedIndexCorruptionTest extends CQLTester
         // restore the file so that the table can be cleaned up normally
         flipByte(partitionIndex, length / 2);
         assertRows(execute("SELECT v FROM %s WHERE pk = ?", 42), row("value42"));
+    }
+
+    /**
+     * A plain index has no checksum, but a trie node that is its own child is noticed.
+     */
+    @Test
+    public void testPartitionIndexNodeThatIsItsOwnChildMarksSuspect() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text) WITH compaction = {'class': 'SizeTieredCompactionStrategy', 'min_threshold': 2}");
+        disableCompaction();
+        for (int i = 0; i < 2; i++)
+        {
+            for (int pk = 0; pk < 100; pk++)
+                execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, "value" + pk);
+            flush();
+        }
+        assertTrue(hasBackgroundCompaction());
+
+        SSTableReader sstable = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+        File partitionIndex = sstable.descriptor.fileFor(BtiFormat.Components.PARTITION_INDEX);
+        makeRootItsOwnChild(partitionIndex);
+
+        DecoratedKey key = sstable.decorateKey(Int32Type.instance.decompose(42));
+        Throwable t = assertCorruptSSTable(() -> sstable.getPosition(key, SSTableReader.Operator.GE));
+        assertEquals(partitionIndex, ((CorruptSSTableException) findCause(t, CorruptSSTableException.class)).file);
+        assertSuspectAndReset(sstable, "getPosition(GE)");
+
+        assertCorruptSSTable(() -> sstable.getApproximatePositionsForBounds(new Bounds<PartitionPosition>(key, key)));
+        assertSuspectAndReset(sstable, "getApproximatePositionsForBounds");
+
+        assertCorruptSSTable(() -> execute("SELECT v FROM %s"));
+        assertTrue(sstable.isMarkedSuspect());
+        assertFalse("A suspect sstable must not be compacted in the background", hasBackgroundCompaction());
+    }
+
+    /**
+     * The next byte of the key isn't found in the damaged node, which mustn't look like a partition that doesn't exist.
+     */
+    @Test
+    public void testSinglePartitionReadThroughNodeThatIsItsOwnChild() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text)");
+        disableCompaction();
+        for (int pk = 0; pk < 100; pk++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, "value" + pk);
+        flush();
+        assertRows(execute("SELECT v FROM %s WHERE pk = ?", 42), row("value42"));
+
+        SSTableReader sstable = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+        makeRootItsOwnChild(sstable.descriptor.fileFor(BtiFormat.Components.PARTITION_INDEX));
+        assertCorruptSSTable(() -> execute("SELECT v FROM %s WHERE pk = ?", 42));
+        assertSuspectAndReset(sstable, "single partition read");
+    }
+
+    /**
+     * Scrub goes on without the index if its iterator can't be made, which mustn't leave a chunk in use.
+     */
+    @Test
+    public void testScrubIteratorOverDamagedPartitionIndexReleasesResources() throws Throwable
+    {
+        assertNotNull("chunk cache required to detect the leak", ChunkCache.instance);
+        DatabaseDescriptor.setIndexAccessMode(Config.DiskAccessMode.standard);
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text)");
+        disableCompaction();
+        for (int pk = 0; pk < 100; pk++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, "value" + pk);
+        flush();
+
+        BtiTableReader sstable = (BtiTableReader) getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+        File partitionIndex = sstable.descriptor.fileFor(BtiFormat.Components.PARTITION_INDEX);
+        makeRootItsOwnChild(partitionIndex);
+        assertCorruptSSTable(sstable::scrubPartitionsIterator);
+        assertTrue("The partition index must be read through the chunk cache", ChunkCache.instance.sizeOfFile(partitionIndex) > 0);
+        assertEquals(0, ChunkCache.instance.chunksInUse(partitionIndex));
+    }
+
+    private static void makeRootItsOwnChild(File partitionIndex) throws Exception
+    {
+        long root;
+        try (RandomAccessReader reader = RandomAccessReader.open(partitionIndex))
+        {
+            reader.seek(partitionIndex.length() - Long.BYTES);
+            root = reader.readLong();
+        }
+        // a node without payload whose only child, for the first byte of all keys, is 0 bytes before it
+        overwrite(partitionIndex, root, new byte[]{ 0x10, ByteSource.NEXT_COMPONENT });
+    }
+
+    private boolean hasBackgroundCompaction()
+    {
+        List<AbstractCompactionTask> tasks = new ArrayList<>();
+        // the container has none, as automatic compactions are disabled
+        for (CompactionStrategy strategy : getCurrentColumnFamilyStore().getCompactionStrategyContainer().getStrategies())
+            tasks.addAll(strategy.getNextBackgroundTasks(FBUtilities.nowInSeconds()));
+        for (AbstractCompactionTask task : tasks)
+            task.rejected(null);
+        return !tasks.isEmpty();
     }
 
     private static final int ROWS = 2000;
@@ -295,11 +399,12 @@ public class EncryptedIndexCorruptionTest extends CQLTester
         assertTrue("The row index must be read through the chunk cache", ChunkCache.instance.sizeOfFile(rowIndex) > 0);
         assertEquals(0, ChunkCache.instance.chunksInUse(rowIndex));
 
-        // Overwrite all but the last chunk (which holds the trie root and the partition header) with garbage and
-        // find a slice whose row index walk fails with an unchecked exception while constructing the iterator.
+        // Overwrite all but the last chunk (which holds the trie root and the partition header) with garbage
+        // and find a slice that fails with an unchecked exception while constructing the iterator. The garbage is read
+        // as leaves that point far behind the end of the data file.
         long chunks = rowIndex.length() / EncryptedSequentialWriter.CHUNK_SIZE;
         assertTrue("Expected a row index spanning several chunks, got " + rowIndex.length(), chunks >= 3);
-        byte[] saved = overwrite(rowIndex, 0, (chunks - 1) * EncryptedSequentialWriter.CHUNK_SIZE, (byte) 0xFF);
+        byte[] saved = overwrite(rowIndex, 0, (chunks - 1) * EncryptedSequentialWriter.CHUNK_SIZE, (byte) 0x07);
 
         Throwable failure = null;
         for (int ck = 0; ck < rows && failure == null; ck += 25)
@@ -435,19 +540,23 @@ public class EncryptedIndexCorruptionTest extends CQLTester
 
     private static Throwable assertCorrupt(ThrowingRunnable operation)
     {
+        Throwable t = assertCorruptSSTable(operation);
+        assertTrue("Expected a CorruptBlockException in the cause chain of " + t, findCause(t, CorruptBlockException.class) != null);
+        return t;
+    }
+
+    private static Throwable assertCorruptSSTable(ThrowingRunnable operation)
+    {
         try
         {
             operation.run();
         }
         catch (Throwable t)
         {
-            Throwable corrupt = findCause(t, CorruptSSTableException.class);
-            assertTrue("Expected a CorruptSSTableException in the cause chain of " + t, corrupt != null);
-            assertTrue("Expected a CorruptBlockException cause, got " + corrupt.getCause(),
-                       findCause(corrupt, CorruptBlockException.class) != null);
+            assertTrue("Expected a CorruptSSTableException in the cause chain of " + t, findCause(t, CorruptSSTableException.class) != null);
             return t;
         }
-        throw new AssertionError("Expected the read of a corrupted encrypted index to fail");
+        throw new AssertionError("Expected the read of a corrupted index to fail");
     }
 
     private static void assertThrownThrough(Throwable t, Class<?> type)

@@ -18,8 +18,11 @@
 
 package org.apache.cassandra.index.sai.disk.v1.trie;
 
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Iterator;
+
+import org.apache.lucene.index.CorruptIndexException;
 
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.tries.ReverseValueIterator;
@@ -70,6 +73,12 @@ public class ReverseTrieTermsDictionaryReader extends ReverseValueIterator<Rever
     public Pair<ByteComparable, Long> next()
     {
         return nextValue(this::getKeyAndPayload);
+    }
+
+    @Override
+    protected RuntimeException corruptTrie(String message)
+    {
+        return new UncheckedIOException(new CorruptIndexException(message, source.channel().file().path()));
     }
 
     private Pair<ByteComparable, Long> getKeyAndPayload()

@@ -22,6 +22,8 @@ import java.io.IOException;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
+import org.apache.lucene.codecs.CodecUtil;
+
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.IndexInputReader;
@@ -45,8 +47,8 @@ public class DocLengthsReader implements Closeable
         // Version EC skipped the header in the doc lengths component metadata.
         int headerAdjustment = Version.EC.equals(version) ? 0 : SAICodecUtils.headerSize();
         this.offset = componentMetadata.offset + headerAdjustment;
-        // The offset + length get you the end of the file for all relevant versions.
-        this.upperBound = componentMetadata.offset + componentMetadata.length;
+        // The offset + length get you the end of the footer for all relevant versions.
+        this.upperBound = componentMetadata.offset + componentMetadata.length - CodecUtil.footerLength();
     }
 
     public int get(int rowID) throws IOException

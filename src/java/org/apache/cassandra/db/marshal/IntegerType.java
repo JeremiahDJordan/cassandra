@@ -206,49 +206,17 @@ public final class IntegerType extends NumberType<BigInteger>
 
         if (version == ByteComparable.Version.OSS50)
             return (limit - p < FULL_FORM_THRESHOLD)
-                   ? encodeAsVarInt(accessor, data, limit)
+                   ? encodeAsVarInt(accessor, data, p, limit, signbyte)
                    : asComparableBytes50(accessor, data, p, limit, (signbyte >> 7) & 0xFF);
         else
             return asComparableBytes41(accessor, data, p, limit, signbyte);
     }
 
-    /**
-     * Encode the BigInteger stored in the given buffer as a variable-length signed integer.
-     * The length of the number is given in the limit argument, and must be <= 8.
-     */
-    private <V> ByteSource encodeAsVarInt(ValueAccessor<V> accessor, V data, int limit)
+    private <V> ByteSource encodeAsVarInt(ValueAccessor<V> accessor, V data, int p, int limit, byte signbyte)
     {
-        long v;
-        switch (limit)
-        {
-            case 1:
-                v = accessor.getByte(data, 0);
-                break;
-            case 2:
-                v = accessor.getShort(data, 0);
-                break;
-            case 3:
-                v = (accessor.getShort(data, 0) << 8) | (accessor.getByte(data, 2) & 0xFF);
-                break;
-            case 4:
-                v = accessor.getInt(data, 0);
-                break;
-            case 5:
-                v = ((long) accessor.getInt(data, 0) << 8) | (accessor.getByte(data, 4) & 0xFF);
-                break;
-            case 6:
-                v = ((long) accessor.getInt(data, 0) << 16) | (accessor.getShort(data, 4) & 0xFFFF);
-                break;
-            case 7:
-                v = ((long) accessor.getInt(data, 0) << 24) | ((accessor.getShort(data, 4) & 0xFFFF) << 8) | (accessor.getByte(data, 6) & 0xFF);
-                break;
-            case 8:
-                // This is not reachable within the encoding; added for completeness.
-                v = accessor.getLong(data, 0);
-                break;
-            default:
-                throw new AssertionError();
-        }
+        long v = signbyte < 0 ? -1L : 0L;
+        for (int i = p; i < limit; i++)
+            v = (v << 8) | (accessor.getByte(data, i) & 0xFF);
         return ByteSource.variableLengthInteger(v);
     }
 

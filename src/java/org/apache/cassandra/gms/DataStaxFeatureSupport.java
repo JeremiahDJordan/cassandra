@@ -67,13 +67,13 @@ public final class DataStaxFeatureSupport
      * Returns the nodes that a read of the given keyspace at the given consistency level can contact, plus this node,
      * that don't support what the given messaging versions support: only this node at NODE_LOCAL, the nodes of this
      * node's datacenter at LOCAL_ONE, LOCAL_QUORUM and LOCAL_SERIAL, every node of the keyspace otherwise.
-     * No node is returned for a local or virtual keyspace, with {@code new_feature_peer_version_check: none}, nor in the
-     * DSE modes, where {@link org.apache.cassandra.service.DseReadGuard} refuses a read of the replicas that carries
-     * the feature.
+     * With {@code new_feature_peer_version_check: none} only this node is checked. No node is returned for a local or
+     * virtual keyspace, nor in the DSE modes, where {@link org.apache.cassandra.service.DseReadGuard} refuses a read of
+     * the replicas that carries the feature.
      */
     public static Set<InetAddressAndPort> nodesNotSupporting(String keyspace, ConsistencyLevel consistency, IntPredicate supportedVersion)
     {
-        if (DseCompat.enabled() || !checksReads(keyspace))
+        if (DseCompat.enabled() || Schema.isKeyspaceWithLocalStrategy(keyspace))
             return Collections.emptySet();
 
         Set<InetAddressAndPort> nodes = new HashSet<>();
@@ -265,10 +265,18 @@ public final class DataStaxFeatureSupport
      * DataStax 6.0) supports them. Any other node supports them if it speaks a messaging version that does (see
      * {@link MessagingService#supportsBlobIndexes}), as it announced it and on every connection we have to it; one whose
      * messaging version isn't known counts as not supporting them, as the schema also reaches the nodes that are down.
+     * With {@code new_feature_peer_version_check: none} only the messaging version of this node is checked.
      */
     public static Set<InetAddressAndPort> nodesNotSupportingBlobIndexes(Directory directory)
     {
         Set<InetAddressAndPort> nodes = new HashSet<>();
+        if (!checksPeers())
+        {
+            if (!MessagingService.supportsBlobIndexes(MessagingService.current_version))
+                nodes.add(FBUtilities.getBroadcastAddressAndPort());
+            return nodes;
+        }
+
         for (NodeId id : directory.peerIds())
         {
             if (directory.peerState(id) == NodeState.LEFT || directory.version(id).isUpgraded())
@@ -279,6 +287,11 @@ public final class DataStaxFeatureSupport
                 nodes.add(node);
         }
         return nodes;
+    }
+
+    private static boolean checksPeers()
+    {
+        return DatabaseDescriptor.getNewFeaturePeerVersionCheck() != Config.NewFeaturePeerVersionCheck.none;
     }
 
     /**

@@ -244,8 +244,8 @@ public class BlobIndexTest extends SAITester
     }
 
     /**
-     * new_feature_peer_version_check applies to the creation of blob indexes too: none skips the check, e.g. for a
-     * deployment whose nodes never learn their peers' versions.
+     * new_feature_peer_version_check applies to the creation of blob indexes too: none skips the check of the
+     * peers, e.g. for a deployment whose nodes never learn their peers' versions.
      */
     @Test
     public void testCreationWithNewFeaturePeerVersionCheck() throws Throwable
