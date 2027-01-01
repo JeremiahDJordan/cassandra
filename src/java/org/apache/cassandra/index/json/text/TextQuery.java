@@ -712,6 +712,14 @@ public final class TextQuery
     }
 
     /**
+     * @return whether {@link #isAll}, {@link #minWords} and the words with their paths say all about the documents that match
+     */
+    public boolean isOfWordsAlone()
+    {
+        return phrase == null && rankedPhrases.isEmpty() && minWordsOfField == null && !words.isEmpty();
+    }
+
+    /**
      * @return the phrase that the rows with all words must have, whose places are the words, or {@code null}. Only for a filter
      */
     @Nullable

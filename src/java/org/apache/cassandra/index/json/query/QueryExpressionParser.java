@@ -250,7 +250,8 @@ public final class QueryExpressionParser
                 throw InvalidExpressionException.at(ValuePath.ROOT.member(CANDIDATES), "Only a sort by " + VECTOR + " has candidates");
             sort = new SortOrder(sort.vector(), candidates);
         }
-        return new QueryExpression(filter, rawFilter, sort, idPath, idConditions, idConditionPaths, maxNumberLength, tracksTotal);
+        Filter left = RepeatedConditions.leaveOut(filter, sort == null ? null : sort.search());
+        return new QueryExpression(left, rawFilter, sort, idPath, idConditions, idConditionPaths, maxNumberLength, tracksTotal, left != filter);
     }
 
     /**

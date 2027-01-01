@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.json;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -38,6 +39,7 @@ import org.apache.cassandra.index.json.matcher.JsonMatcher;
 import org.apache.cassandra.index.json.matcher.MatchedDocument;
 import org.apache.cassandra.index.json.model.DocumentParser;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
+import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.query.SearchWriter;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.text.RankedText;
@@ -194,6 +196,77 @@ public class JsonExpressionTest extends JsonCQLTester
         assertThat(withWords).isPositive();
     }
 
+    /**
+     * The rows are those that the order finds and the filter keeps, whether its words are looked for once or twice.
+     */
+    @Test
+    public void testFilterWithWordsOfTheOrder() throws Exception
+    {
+        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, brand'}");
+        ColumnMetadata doc = currentTableMetadata().getColumn(ByteBufferUtil.bytes("doc"));
+        AbstractJsonIndex jsonIndex = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
+        DecoratedKey key = currentTableMetadata().partitioner.decorateKey(ByteBufferUtil.bytes("a"));
+        String[] words = { "shoe", "shoes", "red", "rad" };
+        Random random = new Random(5);
+        int left = 0;
+        for (int i = 0; i < 3000; i++)
+        {
+            String search = "{\"$search\": {" + words(random, words) + ", \"path\": " + PATHS[random.nextInt(PATHS.length)] + "}}";
+            String filter = filter(random, words, 2);
+            JsonExpression both = expression("{\"filter\": " + filter + ", \"sort\": " + search + '}');
+            JsonExpression order = expression("{\"sort\": " + search + '}');
+            JsonExpression kept = expression("{\"filter\": " + filter + '}');
+            JsonExpression count = expression(StandardCharsets.UTF_8.decode(SearchWriter.withoutRank(both.getValue(), AbstractJsonIndex.LIMITS.maxNumberLength)).toString());
+            left += both.query().filter().kind() == Filter.Kind.EVERY_DOCUMENT ? 1 : 0;
+            for (int j = 0; j < 8; j++)
+            {
+                String text = "{\"title\": \"" + text(random, words) + "\", \"brand\": \"" + text(random, words) + "\"}";
+                Row row = BTreeRow.singleCellRow(Clustering.EMPTY, BufferCell.live(doc, 1, ByteBufferUtil.bytes(text)));
+                boolean isFound = order.query().sort().search().matches(jsonIndex.textPaths().document(DocumentParser.parse(ByteBufferUtil.bytes(text), AbstractJsonIndex.LIMITS.maxNumberLength, DocumentParser.UNLIMITED_VALUES).root()));
+                boolean isKept = kept.isSatisfiedBy(currentTableMetadata(), key, row, NOW);
+                if (isFound)
+                    assertThat(both.isSatisfiedBy(currentTableMetadata(), key, row, NOW)).as("%s by %s on %s", filter, search, text).isEqualTo(isKept);
+                assertThat(count.isSatisfiedBy(currentTableMetadata(), key, row, NOW)).as("%s and %s on %s", filter, search, text).isEqualTo(isFound && isKept);
+            }
+        }
+        assertThat(left).isBetween(100, 2900);
+
+        // also for the count, which has all of them as conditions
+        JsonExpression several = expression("{\"filter\": {\"price\": 1, \"title\": {\"$match\": \"red\"}}, \"sort\": {\"title\": \"red\"}}");
+        assertThat(several.query().filter().kind()).isEqualTo(Filter.Kind.CONDITION);
+        ByteBuffer count = SearchWriter.withoutRank(several.getValue(), AbstractJsonIndex.LIMITS.maxNumberLength);
+        assertThat(((Filter.Group) expression(StandardCharsets.UTF_8.decode(count).toString()).query().filter()).members()).hasSize(2);
+    }
+
+    private static final String[] PATHS = { "\"title\"", "\"brand\"", "[\"title\", \"brand\"]" };
+
+    private static String words(Random random, String[] words)
+    {
+        return "\"query\": \"" + words[random.nextInt(words.length)] + (random.nextBoolean() ? "" : ' ' + words[random.nextInt(words.length)]) + "\", \"matchCriteria\": "
+               + (random.nextBoolean() ? "\"any\"" : "\"all\"") + (random.nextInt(3) > 0 ? "" : ", \"fuzzy\": {\"maxEdits\": " + (1 + random.nextInt(2)) + ", \"prefixLength\": 0, \"exactEdits\": " + random.nextBoolean() + '}')
+               + (random.nextInt(4) > 0 ? "" : ", \"prefix\": true");
+    }
+
+    private static String filter(Random random, String[] words, int depth)
+    {
+        int kind = random.nextInt(depth == 0 ? 3 : 6);
+        if (kind > 2)
+            return "{\"" + (kind > 3 ? "$or" : "$and") + "\": [" + filter(random, words, depth - 1) + ", " + filter(random, words, depth - 1) + "]}";
+        String paths = new String[]{ "title", "brand", "title, brand" }[random.nextInt(3)];
+        String match = "{\"$match\": {" + words(random, words) + "}}";
+        String condition = "{\"" + paths + "\": " + match + '}';
+        return random.nextInt(8) > 0 ? condition : "{\"$not\": " + condition + '}';
+    }
+
+    private static String text(Random random, String[] words)
+    {
+        StringBuilder text = new StringBuilder("x");
+        for (int i = random.nextInt(3); i > 0; i--)
+            text.append(' ').append(words[random.nextInt(words.length)]);
+        return text.toString();
+    }
+
     @Test
     public void testInvalidValueOutsideSortPath()
     {
@@ -210,7 +283,7 @@ public class JsonExpressionTest extends JsonCQLTester
         index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, brand'}");
         String filter = "{\"filter\": {\"a\": 1, \"title\": {\"$match\": \"red\"}}";
         ByteBuffer key = expression(filter + '}').filterKey();
-        for (String same : new String[]{ filter + ", \"sort\": {\"n\": 1}}", filter + ", \"sort\": {\"title\": \"red\"}}", "{\"sort\": {\"brand\": \"x\"}, " + filter.substring(1) + '}' })
+        for (String same : new String[]{ filter + ", \"sort\": {\"n\": 1}}", filter + ", \"sort\": {\"title\": \"blue\"}}", "{\"sort\": {\"brand\": \"x\"}, " + filter.substring(1) + '}' })
             assertThat(expression(same).filterKey()).as(same).isEqualTo(key);
         Set<ByteBuffer> others = new HashSet<>();
         String[] filters = { "{\"a\": 1, \"title\": {\"$match\": \"blue\"}}", "{\"a\": 1, \"brand\": {\"$match\": \"red\"}}", "{\"a\": 1, \"title\": \"red\"}", "{\"a\": 2, \"title\": {\"$match\": \"red\"}}",
@@ -219,7 +292,9 @@ public class JsonExpressionTest extends JsonCQLTester
         for (String other : filters)
             others.add(expression("{\"filter\": " + other + '}').filterKey());
         others.add(key);
-        assertThat(others).hasSize(filters.length + 1);
+        // the order demands a part of the filter, which doesn't count then
+        others.add(expression(filter + ", \"sort\": {\"title\": \"red\"}}").filterKey());
+        assertThat(others).hasSize(filters.length + 2);
     }
 
     @Test
