@@ -454,7 +454,7 @@ public class SerializationHeader
 
     public static abstract class AbstractStableHeaderSerializer implements ParameterizedSerializer<Object>
     {
-        protected SerializationHeader construct(TableMetadata metadata, RegularAndStaticColumns columns, EncodingStats stats)
+        public SerializationHeader construct(TableMetadata metadata, RegularAndStaticColumns columns, EncodingStats stats)
         {
             return new SerializationHeader(false, metadata, columns, stats);
         }
