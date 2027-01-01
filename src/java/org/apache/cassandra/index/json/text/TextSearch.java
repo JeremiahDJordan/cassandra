@@ -49,8 +49,6 @@ final class TextSearch implements RankedSegment
     /** A longer list has blocks with their best scores. */
     private static final int ENTRIES_OF_SHORT_LIST = Bp128.BLOCK_SIZE;
     private static final int MAX_ENTRIES_OF_SHORT_LISTS = 1 << 16;
-    /** Of a word whose rows are looked up for those of a filter. */
-    private static final int MAX_SHORT_LISTS_OF_FILTER = 8;
     /** A filter that keeps fewer leads the search, with a look-up of all words for each of its rows. */
     private static final int ROWS_FOR_ONE_OF_LIST = 64;
     /** The part of the rows for which a filter is read before the words. When it costs more, it is only asked for the rows with a good score. */
@@ -539,7 +537,7 @@ final class TextSearch implements RankedSegment
         int entries = 0;
         for (FoundTerm found : word)
         {
-            boolean isRead = word.size() > MAX_SHORT_LISTS_OF_FILTER && found.entry.docFreq <= ENTRIES_OF_SHORT_LIST && entries <= MAX_ENTRIES_OF_SHORT_LISTS - ENTRIES_OF_SHORT_LIST;
+            boolean isRead = word.size() > 1 && found.entry.docFreq <= ENTRIES_OF_SHORT_LIST && entries <= MAX_ENTRIES_OF_SHORT_LISTS - ENTRIES_OF_SHORT_LIST;
             entries += isRead ? found.entry.docFreq : 0;
             open += isRead ? 0 : 1;
         }
@@ -910,19 +908,18 @@ final class TextSearch implements RankedSegment
     {
         List<WindowScorer.Field> open = new ArrayList<>(fields.size());
         for (FoundField field : fields)
-            open.add(new WindowScorer.Field(openWords(first, end, asksFirst, field.words, reader, computed), field.isAll, field.minWords));
+            open.add(new WindowScorer.Field(openWords(first, end, field.words, reader, computed), field.isAll, field.minWords));
         new WindowScorer(open, ranked.shareOfOtherPaths(), filter, asksFirst, best, reader, arrays, end - first).search(first, end);
     }
 
-    private List<WindowScorer.OpenWord> openWords(int first, int end, boolean asksFirst, List<List<FoundTerm>> words, TextReader reader,
+    private List<WindowScorer.OpenWord> openWords(int first, int end, List<List<FoundTerm>> words, TextReader reader,
                                                   Map<Long, float[]> computed) throws IOException
     {
         List<WindowScorer.OpenWord> open = new ArrayList<>(words.size());
         for (List<FoundTerm> word : words)
         {
             List<WindowScorer.OpenTerm> terms = new ArrayList<>(word.size());
-            // a row of the filter has to be found in all lists, whatever they add, but not in one after the other if there are many
-            WindowScorer.ShortLists shortLists = word.size() > (asksFirst ? MAX_SHORT_LISTS_OF_FILTER : 1) ? new WindowScorer.ShortLists() : null;
+            WindowScorer.ShortLists shortLists = word.size() > 1 ? new WindowScorer.ShortLists() : null;
             TextLengths.Reader[] lengthsOfShort = new TextLengths.Reader[shortLists == null ? 0 : segment.pathCount()];
             for (FoundTerm found : word)
             {
