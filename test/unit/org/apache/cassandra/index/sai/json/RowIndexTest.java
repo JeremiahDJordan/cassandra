@@ -1871,6 +1871,78 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * The parts tell that the rows are gone, or that they are still there.
+     */
+    @Test
+    public void testCountAfterDeletions() throws Throwable
+    {
+        for (String write : new String[]{ "INSERT INTO %s (a, b, s, id) VALUES (1, 1, {1, 2}, ?) USING TIMESTAMP 10", "UPDATE %s USING TIMESTAMP 10 SET a = 1, b = 1, s = {1, 2} WHERE id = ?" })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, s set<int>)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            for (int id = 0; id < 400; id++)
+                execute(write, id);
+            flush();
+            for (int id = 0; id < 100; id++)
+            {
+                execute("DELETE FROM %s USING TIMESTAMP 20 WHERE id = ?", id);
+                execute("UPDATE %s USING TIMESTAMP 20 SET s = s - {2} WHERE id = ?", 100 + id);
+                execute("DELETE b FROM %s USING TIMESTAMP 20 WHERE id = ?", 200 + id);
+            }
+            // at the same time the deletion wins, and an older one changes nothing
+            execute("DELETE FROM %s USING TIMESTAMP 10 WHERE id = 300");
+            execute("DELETE FROM %s USING TIMESTAMP 9 WHERE id = 301");
+            beforeAndAfterFlush(() -> {
+                long read = rowsRead();
+                assertThat(count("{}")).isEqualTo(299);
+                assertThat(count("{\"a\": 1}")).isEqualTo(299);
+                // that one has an older deletion beside it
+                assertThat(rowsRead() - read).isLessThanOrEqualTo(2);
+                assertThat(count("{\"b\": 1}")).isEqualTo(199);
+                assertThat(count("{\"b\": {\"$exists\": false}}")).isEqualTo(100);
+                // perhaps the deletion of the value is the older one
+                assertThat(rowsRead() - read).isLessThanOrEqualTo(204);
+            });
+            // some are written again
+            for (int id = 0; id < 10; id++)
+                execute("UPDATE %s USING TIMESTAMP 30 SET b = 1 WHERE id = ?", id);
+            beforeAndAfterFlush(() -> {
+                assertThat(count("{}")).isEqualTo(309);
+                assertThat(count("{\"a\": 1}")).isEqualTo(299);
+                assertThat(count("{\"b\": 1}")).isEqualTo(209);
+            });
+            // rows whose values are all gone are there only with a row marker
+            for (int id = 350; id < 400; id++)
+                execute("UPDATE %s USING TIMESTAMP 30 SET a = null, b = null, s = null WHERE id = ?", id);
+            long left = write.startsWith("INSERT") ? 309 : 259;
+            beforeAndAfterFlush(() -> assertThat(count("{}")).isEqualTo(left));
+        }
+    }
+
+    @Test
+    public void testCountAfterManyDeletionsInMemtable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 10_000; id++)
+            execute("UPDATE %s USING TIMESTAMP 10 SET a = 1, b = 1 WHERE id = ?", id);
+        flush();
+        for (int id = 0; id < 10_000; id++)
+            execute("DELETE b FROM %s USING TIMESTAMP 20 WHERE id = ?", id);
+        // deleted and written again in one memtable
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE id = 0");
+        execute("UPDATE %s USING TIMESTAMP 30 SET b = 2 WHERE id = 0");
+        long read = rowsRead();
+        assertThat(count("{}")).isEqualTo(10_000);
+        assertThat(rowsRead() - read).isLessThanOrEqualTo(1);
+        compact();
+        assertThat(count("{}")).isEqualTo(10_000);
+        assertThat(count("{\"a\": 1}")).isEqualTo(9_999);
+    }
+
+    /**
      * A part without a value matches by its key.
      */
     @Test
@@ -1956,7 +2028,7 @@ public class RowIndexTest extends JsonIndexTester
             assertThat(rowsRead() - before).isZero();
         });
 
-        // the deletion can have taken away all that there was
+        // the others have a value that no part deletes, or nothing that is newer than the deletion
         for (int id = 0; id < 10; id++)
             execute("DELETE FROM %s WHERE id = ?", id);
         for (int id = 10; id < 20; id++)
@@ -1964,7 +2036,8 @@ public class RowIndexTest extends JsonIndexTester
         beforeAndAfterFlush(() -> {
             long before = rowsRead();
             assertCount(2990, true, "{}");
-            assertThat(rowsRead() - before).isBetween(1L, 20L);
+            // one row is read for less than it takes to look at all columns, but no deleted one is
+            assertThat(rowsRead() - before).isLessThanOrEqualTo(10);
         });
     }
 
