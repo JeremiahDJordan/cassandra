@@ -963,7 +963,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         return getMutations(state, options, local, timestamp, nowInSeconds, requestTime, false);
     }
 
-    // tombstonesPrecedeWrites is used to initialise Accord timestamps to 0 for tombstones and 1 for payloads,
+    // tombstonesPrecedeWrites is used to initialise Accord timestamps of tombstones to one before those of payloads,
     // so that we may avoid allocations by deserializing to the correct offset
     private List<? extends IMutation> getMutations(ClientState state,
                                                    QueryOptions options,
@@ -996,7 +996,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
     {
         // timestamp and nowInSeconds are defined at transaction execution time to ensure deterministic execution,
         // so we build with normalised times (see TxnWrite.Fragment#normaliseBaseUpdateTimes) that are offset at execution
-        return getTxnUpdate(state, options, TxnWrite.ENCODED_TIMESTAMP, true);
+        return getTxnUpdate(state, options, TxnWrite.NORMALISED_TIMESTAMP, true);
     }
 
     private List<PartitionUpdate> getTxnUpdate(ClientState state, QueryOptions options, long timestamp, boolean tombstonesPrecedeWrites)

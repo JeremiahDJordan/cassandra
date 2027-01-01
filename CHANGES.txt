@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Keep what Accord writes to a column that was dropped and added again (CASSANDRA-XXXXX)
  * Let the deletions of a conditional batch win over its data with Accord (CASSANDRA-XXXXX)
  * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
  * Fix race in CassandraRoleManager invalid role disconnect task rescheduling (CASSANDRA-21476)
