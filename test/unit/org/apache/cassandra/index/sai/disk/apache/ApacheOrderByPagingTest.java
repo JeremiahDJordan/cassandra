@@ -31,10 +31,8 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.AbstractType;
-import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -67,13 +65,10 @@ public class ApacheOrderByPagingTest extends Cassandra5ModeIndexTester
         assertWrittenInApacheFormat(indexes);
 
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
-        try (WithProperties properties = new WithProperties().set(SAI_ENABLE_DEEP_PAGING, true))
-        {
-            assertPages(columns);
-            // equal values in the sstables and the memtable
-            insertRows(4100, 4200);
-            assertPages(columns);
-        }
+        assertPages(columns);
+        // equal values in the sstables and the memtable
+        insertRows(4100, 4200);
+        assertPages(columns);
     }
 
     private void insertRows(int start, int end)

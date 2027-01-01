@@ -64,41 +64,44 @@ restore snapshots created with the previous major version using the
 'sstableloader' tool. You can upgrade the file format of your snapshots
 using the provided 'sstableupgrade' tool.
 
-PAGING SAI ORDER BY QUERIES
-===========================
+SAI ORDER BY QUERIES: CONSISTENCY LEVELS AND PAGES
+==================================================
 
-After all nodes run this release and use messaging version DS 23 in the 5.0 family, set
--Dcassandra.sai.enable_deep_paging=true on all coordinators to page an SAI ORDER BY column
-or NORMALIZED(column) ASC or DESC past 1,000 rows. The default is false. Use native
-protocol v4 or later and a fetch size in rows. LIMIT is optional and applies to the whole
-result. Each page returns at most the fetch size or the configured top-K limit, whichever
-is smaller, and the page size guardrail applies to it. A query is paged if it has no
-LIMIT, or one above that size.
+An SAI ORDER BY on one column, or on NORMALIZED(column), ASC or DESC, now reads at the
+consistency level of the request once all nodes run this release and use messaging version
+DS 23 in the 5.0 family. Until then, and for all other SAI orders, it reads at ONE or LOCAL_ONE
+with a warning, as before. At a higher level the coordinator merges the rows of several
+replicas and reads those that differ again, so these queries cost more than before. Applications
+that got the warning and want the cost of before can ask for ONE or LOCAL_ONE. A page can still
+leave out a row while no replica that it asked has the newest values of all columns that the
+filter and the order use.
 
-Paged reads return equal values in token, partition key and clustering order in both
-directions; other reads ordered by one column return them in any order. Each page reads
-current data after the last value and primary key. Changing a row's sort value between
-pages can make it appear twice or move it behind the cursor and omit it. A query that filters on other columns can
-collect and sort all the matching keys for every page, up to
-cassandra.sai.max_filter_then_sort_keys when it reads the whole ring, as an unpaged one does.
-Paged reads leave out rows whose numeric sort value is empty, which the index doesn't hold.
-The index orders float and double NaN values other than the canonical one, and boolean values
-stored as a byte other than 0 or 1, by their bytes, as before. The coordinator treats all NaN
-values, and all nonzero booleans, as equal, so paging a column with such values can repeat or
-omit rows.
+These queries can also be paged past 1,000 rows, with native protocol v3 or later, and with fetch
+sizes in rows or bytes. LIMIT is optional and applies to the whole result. Without a fetch size all
+rows come in one page, as for other queries.
 
-Paging with a masked sort column or primary key requires UNMASK. Without it, with native
-protocol v3, with an ORDER BY on several columns, with NULLS FIRST or NULLS LAST, or while
-a node that the query may contact runs an earlier release, a query with LIMIT 1000 or less
-returns all its rows in one page as before, and one that needs paging is refused. Unpaged
-reads, byte paging, reads limited by the page_weight_fail_threshold guardrail, DISTINCT,
-PER PARTITION LIMIT, ANN OF, BM25 OF and ORDER BY GEO_DISTANCE keep the top-K limit. OFFSET
-remains unsupported.
+Equal values come in token, partition key and clustering order in both directions; they came in any
+order before. Each page reads current data after the last value and primary key. Changing a row's
+sort value between pages can make it appear twice or move it behind the last row and omit it. A query
+that filters on other columns can collect and sort all the matching keys for every page, up to
+cassandra.sai.max_filter_then_sort_keys when it reads the whole ring. Rows whose numeric sort value
+is empty aren't returned, as the index doesn't hold them.
 
-A query ordered by an SAI column that comes with a paging state is refused if it can't be
-paged, also with cassandra.sai.enable_deep_paging=false, where earlier releases ignored the
-paging state and returned the first rows again. Clients in the middle of a paged result when
-the property is turned off get this error for their next page and must run the query again.
+Paging with a masked sort column or primary key requires UNMASK. Without it, and with PER PARTITION
+LIMIT, a query with LIMIT 1000 or less returns all its rows in one page as before, and one without a
+LIMIT or with a larger one is refused. ORDER BY on several columns, NULLS FIRST, NULLS
+LAST, ANN OF, BM25 OF and ORDER BY GEO_DISTANCE keep the limit of 1,000 rows. OFFSET remains
+unsupported.
+
+A query ordered by an SAI column is refused if its paging state is from a query with another order
+or other conditions, from before a change of the index, or if the query can't be paged, where
+earlier releases ignored the state and returned the first rows again. Only the values of the
+conditions can change from page to page, as with now(). A page fails if the sort value and the
+primary key of its last row don't fit into a paging state of 32,767 bytes, as with a text value
+above about 32 KB, which format JA indexes by its prefix. A page also fails if the replicas of a
+token range differ in too many of its rows and no other replica can take the place of one. Repair
+the table then. The limit is 1,000 reads by key for a page and token range
+(cassandra.sorted_reads.max_reads_of_differences).
 
 SCHEMA TABLES IN STORAGE COMPATIBILITY MODE CASSANDRA_4
 =======================================================
@@ -486,9 +489,8 @@ New features
       Rows without a value for the first column are only returned with NULLS FIRST or NULLS LAST, as above. Rows without
       a value for another column are always returned, last unless it has NULLS FIRST. There, an empty value that SAI
       doesn't index, such as an empty int, counts as no value, and static columns accept NULLS FIRST and NULLS LAST too.
-      Rows equal in all the columns come in primary key order. The results can't be paged past the top-K limit with
-      cassandra.sai.enable_deep_paging. If one of the columns is masked, the query needs the UNMASK or SELECT_MASKED
-      permission.
+      Rows equal in all the columns come in primary key order. The results can't be paged past the top-K limit. If one
+      of the columns is masked, the query needs the UNMASK or SELECT_MASKED permission.
     - An SAI ordering by several columns can read many more rows than its LIMIT. Each replica reads all the rows with
       the same value of the first column as the last row it needs, so a first column with few distinct values makes
       these queries expensive. If the replica scans the index of the first column and filters the rows afterwards, it

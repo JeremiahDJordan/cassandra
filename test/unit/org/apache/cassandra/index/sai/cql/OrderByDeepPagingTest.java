@@ -60,7 +60,10 @@ import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING;
+import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.QueryInfoTrackerTest;
+import org.apache.cassandra.service.StorageProxy;
+
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -81,7 +84,6 @@ public class OrderByDeepPagingTest extends SAITester
     {
         savedMode = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
-        properties.set(SAI_ENABLE_DEEP_PAGING, true);
         SAIUtil.setCurrentVersion(Version.JA);
     }
 
@@ -196,11 +198,12 @@ public class OrderByDeepPagingTest extends SAITester
             execute("INSERT INTO %s (pk, ck, price) VALUES (1, ?, 10)", i);
 
         String query = "SELECT ck FROM %s ORDER BY price";
-        ResultSet capped = executeNetWithPaging(query + " DESC LIMIT 1500", 4096);
-        assertThat(capped.getAvailableWithoutFetching()).isEqualTo(1000);
+        // it is read in parts of 1,000 rows
+        ResultSet large = executeNetWithPaging(query + " DESC LIMIT 1500", 4096);
+        assertThat(large.getAvailableWithoutFetching()).isEqualTo(1500);
         for (int i = 0; i < 1500; i++)
-            assertThat(capped.one().getInt(0)).isEqualTo(i);
-        assertThat(capped.isExhausted()).isTrue();
+            assertThat(large.one().getInt(0)).isEqualTo(i);
+        assertThat(large.isExhausted()).isTrue();
 
         ResultSet first = executeNetWithPaging(query, 7);
         assertThat(first.getAvailableWithoutFetching()).isEqualTo(7);
@@ -243,7 +246,7 @@ public class OrderByDeepPagingTest extends SAITester
         }
         String asc = formatQuery(query.replace("DESC", "ASC"));
         assertThatThrownBy(() -> sessionNet().execute(new SimpleStatement(asc).setFetchSize(7).setPagingStateUnsafe(bytes)))
-        .hasMessageContaining("Invalid sorted paging state");
+        .hasMessageContaining("Invalid paging state for this ORDER BY query");
     }
 
     @Test
@@ -258,29 +261,122 @@ public class OrderByDeepPagingTest extends SAITester
         ResultSet first = executeNetWithPaging(query, 7);
         PagingState state = PagingState.deserialize(ByteBuffer.wrap(first.getExecutionInfo().getPagingStateUnsafe()), ProtocolVersion.V4);
 
-        // the cursor starts with a tag, the length of the value and the value
-        ByteBuffer cursor = state.partitionKey.duplicate();
-        ByteBuffer emptyValue = ByteBuffer.allocate(cursor.remaining() - Integer.BYTES);
-        emptyValue.putInt(cursor.getInt()).putInt(0);
-        cursor.position(cursor.position() + 2 * Integer.BYTES);
-        emptyValue.put(cursor).flip();
+        // one byte of the place has changed
+        ByteBuffer changed = ByteBufferUtil.clone(state.partitionKey);
+        changed.put(changed.limit() - 1, (byte) (changed.get(changed.limit() - 1) + 1));
 
-        for (ByteBuffer invalid : new ByteBuffer[]{ emptyValue, ByteBufferUtil.EMPTY_BYTE_BUFFER, ByteBufferUtil.bytes(1) })
+        for (ByteBuffer invalid : new ByteBuffer[]{ changed, ByteBufferUtil.EMPTY_BYTE_BUFFER, ByteBufferUtil.bytes(1) })
         {
             byte[] bytes = ByteBufferUtil.getArray(new PagingState(invalid, null, state.remaining, 0).serialize(ProtocolVersion.V4));
             assertThatThrownBy(() -> executeNet(new SimpleStatement(formatQuery(query)).setFetchSize(7).setPagingStateUnsafe(bytes)))
             .isInstanceOf(InvalidQueryException.class)
-            .hasMessageContaining("Invalid sorted paging state");
+            .hasMessageContaining("Invalid paging state for this ORDER BY query");
         }
 
-        // a paging state isn't ignored once paging is disabled
-        try (WithProperties disabled = new WithProperties().set(SAI_ENABLE_DEEP_PAGING, false))
-        {
-            byte[] bytes = first.getExecutionInfo().getPagingStateUnsafe();
-            assertThatThrownBy(() -> executeNet(new SimpleStatement(formatQuery(query + " LIMIT 20")).setFetchSize(7).setPagingStateUnsafe(bytes)))
+        // from another order, filter or limit for each partition
+        byte[] bytes = first.getExecutionInfo().getPagingStateUnsafe();
+        for (String other : new String[]{ query + " DESC", "SELECT ck FROM %s WHERE price > 1 ORDER BY price", "SELECT ck FROM %s WHERE pk = 0 ORDER BY price" })
+            assertThatThrownBy(() -> executeNet(new SimpleStatement(formatQuery(other)).setFetchSize(7).setPagingStateUnsafe(bytes)))
             .isInstanceOf(InvalidQueryException.class)
-            .hasMessageContaining("cassandra.sai.enable_deep_paging");
+            .hasMessageContaining("Invalid paging state for this ORDER BY query");
+        assertThatThrownBy(() -> executeNet(new SimpleStatement(formatQuery(query + " PER PARTITION LIMIT 2 LIMIT 20")).setFetchSize(7).setPagingStateUnsafe(bytes)))
+        .hasMessageContaining("can't be paged");
+    }
+
+    @Test
+    public void testConditionsWithOtherValuesForEachPage() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, price int, changed timestamp, id timeuuid)");
+        createIndex("CREATE INDEX ON %s(price) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(changed) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(id) USING 'sai'");
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (pk, price, changed, id) VALUES (?, ?, '2020-01-01', minTimeuuid('2020-01-01'))", i, i);
+        for (String condition : new String[]{ "changed < currentTimestamp()", "id < now()" })
+        {
+            ResultSet rows = executeNetWithPaging("SELECT pk FROM %s WHERE " + condition + " ORDER BY price", 3);
+            assertThat(rows.all()).as(condition).extracting(row -> row.getInt("pk")).containsExactly(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
         }
+    }
+
+    @Test
+    public void testQueryTracker() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, price int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s(price) USING 'sai'");
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (pk, ck, price) VALUES (?, ?, ?)", i % 2, i, i);
+        QueryInfoTrackerTest.TestQueryInfoTracker tracker = new QueryInfoTrackerTest.TestQueryInfoTracker(KEYSPACE);
+        StorageProxy.instance.registerQueryTracker(tracker);
+        try
+        {
+            assertThat(executeNet("SELECT ck FROM %s ORDER BY price LIMIT 5").all()).hasSize(5);
+            assertThat(tracker.rangeReads.get()).isEqualTo(1);
+            assertThat(tracker.replicaPlans.get()).isEqualTo(1);
+            assertThat(executeNet("SELECT ck FROM %s WHERE pk = 1 ORDER BY price LIMIT 5").all()).hasSize(5);
+            assertThat(tracker.reads.get()).isEqualTo(1);
+            assertThat(tracker.replicaPlans.get()).isEqualTo(2);
+        }
+        finally
+        {
+            StorageProxy.instance.registerQueryTracker(QueryInfoTracker.NOOP);
+        }
+    }
+
+    @Test
+    public void testLongValueAtTheEndOfAPage() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, name text)");
+        createIndex("CREATE INDEX ON %s(name) USING 'sai'");
+        for (int i = 0; i < 4; i++)
+            execute("INSERT INTO %s (pk, name) VALUES (?, ?)", i, i + "a".repeat(i == 1 ? 33_000 : 10));
+        String query = "SELECT pk FROM %s ORDER BY name";
+        assertThat(executeNetWithPaging(query, 3).all()).hasSize(4);
+        assertThatThrownBy(() -> executeNetWithPaging(query, 2).all()).isInstanceOf(InvalidQueryException.class).hasMessageContaining("32767");
+    }
+
+    @Test
+    public void testConsistencyLevels() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, price int)");
+        createIndex("CREATE INDEX ON %s(price) USING 'sai'");
+        for (int i = 0; i < 20; i++)
+            execute("INSERT INTO %s (pk, price) VALUES (?, ?)", i, i);
+        for (ConsistencyLevel level : new ConsistencyLevel[]{ ConsistencyLevel.ONE, ConsistencyLevel.QUORUM, ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.ALL })
+        {
+            ResultSet rows = executeNet(new SimpleStatement(formatQuery("SELECT pk FROM %s ORDER BY price LIMIT 10")).setConsistencyLevel(com.datastax.driver.core.ConsistencyLevel.valueOf(level.name())));
+            assertThat(rows.getExecutionInfo().getWarnings()).isEmpty();
+            assertThat(rows.all()).hasSize(10);
+        }
+    }
+
+    @Test
+    public void testPerPartitionLimit() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, price int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s(price) USING 'sai'");
+        // the first 200 rows of the order are in one partition
+        for (int i = 0; i < 300; i++)
+            execute("INSERT INTO %s (pk, ck, price) VALUES (?, ?, ?)", i < 200 ? 0 : i % 5, i, i);
+
+        for (int limit : new int[]{ 1, 2, 3, 1000 })
+        {
+            List<Integer> expected = new ArrayList<>();
+            int[] rows = new int[5];
+            for (int i = 0; i < 300; i++)
+            {
+                if (rows[i < 200 ? 0 : i % 5]++ < limit)
+                    expected.add(i);
+            }
+            for (int rowLimit : new int[]{ 4, 7, 1000 })
+            {
+                ResultSet result = executeNetWithPaging("SELECT ck FROM %s ORDER BY price PER PARTITION LIMIT " + limit + " LIMIT " + rowLimit, 3);
+                // all in one page
+                assertThat(result.getAvailableWithoutFetching()).isEqualTo(Math.min(rowLimit, expected.size()));
+                assertThat(result.all()).extracting(r -> r.getInt(0)).isEqualTo(expected.subList(0, Math.min(rowLimit, expected.size())));
+            }
+        }
+        assertThatThrownBy(() -> executeNetWithPaging("SELECT ck FROM %s ORDER BY price PER PARTITION LIMIT 2", 3)).hasMessageContaining("can't be paged");
     }
 
     @Test
@@ -698,15 +794,9 @@ public class OrderByDeepPagingTest extends SAITester
         createIndex("CREATE INDEX ON %s(body) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE INDEX ON %s(v) USING 'sai'");
         String query = "SELECT pk FROM %s ORDER BY price LIMIT 1500";
-        assertInvalidMessage("requires a LIMIT", query);
         assertThatThrownBy(() -> executeNetWithPaging(query + " OFFSET 2", 50)).hasMessageContaining("Top-K queries cannot be run with an offset. Offset was set to 2.");
         for (String ordering : new String[]{ "body BM25 OF 'term'", "v ANN OF [1, 0]" })
             assertThatThrownBy(() -> executeNetWithPaging("SELECT pk FROM %s ORDER BY " + ordering + " LIMIT 1500", 50))
             .hasMessageContaining("requires a LIMIT");
-
-        try (WithProperties disabled = new WithProperties().set(SAI_ENABLE_DEEP_PAGING, false))
-        {
-            assertThatThrownBy(() -> executeNetWithPaging(query, 50)).hasMessageContaining("requires a LIMIT");
-        }
     }
 }
