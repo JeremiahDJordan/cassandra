@@ -1988,6 +1988,27 @@ public final class SchemaKeyspace
         return views.build();
     }
 
+    /**
+     * The materialized views in the format of DSE 6.7 and later in the schema tables. This release doesn't load their
+     * hidden columns.
+     */
+    public static List<String> viewsInDseFormat()
+    {
+        List<String> views = new ArrayList<>();
+        for (UntypedResultSet.Row row : query(String.format("SELECT * FROM %s.%s", SchemaConstants.SCHEMA_KEYSPACE_NAME, VIEWS)))
+        {
+            if (isInDseFormat(row))
+                views.add(row.getString("keyspace_name") + '.' + row.getString("view_name"));
+        }
+        return views;
+    }
+
+    // the schema tables of the Apache Cassandra modes don't have the version column
+    private static boolean isInDseFormat(UntypedResultSet.Row view)
+    {
+        return view.has("version") && view.getInt("version") != 0;
+    }
+
     private static ViewMetadata fetchView(String keyspaceName, String viewName, Types types, UserFunctions functions)
     {
         String query = String.format("SELECT * FROM %s.%s WHERE keyspace_name = ? AND view_name = ?", SchemaConstants.SCHEMA_KEYSPACE_NAME, VIEWS);
@@ -1995,6 +2016,10 @@ public final class SchemaKeyspace
         if (rows.isEmpty())
             throw new RuntimeException(String.format("%s:%s not found in the schema definitions keyspace.", keyspaceName, viewName));
         UntypedResultSet.Row row = rows.one();
+        // the start in a DSE mode refuses every view, and the tools only need the tables' files
+        if (isInDseFormat(row) && !DseCompat.enabled() && !DatabaseDescriptor.isClientOrToolInitialized())
+            throw new ConfigurationException(format("Materialized view %s.%s is in the format of DSE 6.7 and later, which " +
+                                                    "this release doesn't support", keyspaceName, viewName));
 
         TableId baseTableId = TableId.fromUUID(row.getUUID("base_table_id"));
         String baseTableName = row.getString("base_table_name");

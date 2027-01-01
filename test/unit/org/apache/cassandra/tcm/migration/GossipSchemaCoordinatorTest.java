@@ -47,6 +47,7 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BytesType;
@@ -339,6 +340,37 @@ public class GossipSchemaCoordinatorTest
             assertNotNull(Keyspace.open(KEYSPACE).viewManager.getByName("mv"));
             execute("DROP MATERIALIZED VIEW %s.mv");
             execute("DROP TABLE %s.base");
+        }
+        finally
+        {
+            DatabaseDescriptor.setMaterializedViewsEnabled(viewsEnabled);
+        }
+    }
+
+    @Test
+    public void testViewInDseFormatFromPeer()
+    {
+        boolean viewsEnabled = DatabaseDescriptor.getMaterializedViewsEnabled();
+        DatabaseDescriptor.setMaterializedViewsEnabled(true);
+        try
+        {
+            Keyspaces before = ClusterMetadata.current().schema.getKeyspaces();
+            execute("CREATE TABLE %s.base (k int PRIMARY KEY, v int)");
+            Keyspaces after = execute("CREATE MATERIALIZED VIEW %1$s.mv AS SELECT * FROM %1$s.base WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k)").schema.getKeyspaces();
+            execute("DROP MATERIALIZED VIEW %s.mv");
+            execute("DROP TABLE %s.base");
+
+            ClusterMetadata dropped = ClusterMetadata.current();
+            UUID digest = SchemaKeyspace.calculateSchemaDigest();
+            long timestamp = FBUtilities.timestampMicros();
+            List<Mutation> mutations = new ArrayList<>(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(before, after), timestamp));
+            TableMetadata views = Schema.instance.getTableMetadata(SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.VIEWS);
+            mutations.add(new RowUpdateBuilder(views, timestamp, KEYSPACE).clustering("mv").add("version", 1).build());
+            assertThatThrownBy(() -> coordinator.applyMutations(mutations, false))
+            .isInstanceOf(ConfigurationException.class)
+            .hasMessage("Materialized view " + KEYSPACE + ".mv is in the format of DSE 6.7 and later, which this release doesn't support");
+            assertSame(dropped, ClusterMetadata.current());
+            assertEquals(digest, SchemaKeyspace.calculateSchemaDigest());
         }
         finally
         {

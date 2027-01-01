@@ -72,6 +72,7 @@ import org.apache.cassandra.nodes.IPeerInfo;
 import org.apache.cassandra.nodes.Nodes;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SchemaKeyspace;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.CassandraDaemon;
 import org.apache.cassandra.service.StorageService;
@@ -718,6 +719,7 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
      */
     public static void initializeFromGossip(Function<Processor, Processor> wrapProcessor, Runnable prepareReplay, Runnable initMessaging) throws StartupException
     {
+        checkViewFormats();
         ClusterMetadata emptyFromSystemTables = emptyWithSchemaFromSystemTables();
         LocalLog.LogSpec logSpec = LocalLog.logSpec()
                                            .withInitialState(emptyFromSystemTables)
@@ -803,6 +805,23 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
                 throw (StartupException) e.getCause();
             }
         }
+    }
+
+    /**
+     * Refuses the start with materialized views in the format of DSE 6.7 and later, which DataStax 5.0 keeps: without
+     * their hidden columns this node could neither maintain them nor read their sstables. The start in a DSE mode
+     * refuses every view once the schema is loaded.
+     */
+    private static void checkViewFormats() throws StartupException
+    {
+        if (DseCompat.enabled())
+            return;
+        List<String> views = SchemaKeyspace.viewsInDseFormat();
+        if (!views.isEmpty())
+            throw new StartupException(StartupException.ERR_WRONG_CONFIG,
+                                       String.format("These materialized views are in the format of DSE 6.7 and later, which this " +
+                                                     "release doesn't support: %s. Keep the cluster on DataStax 5.0, or drop " +
+                                                     "them there before the upgrade", String.join(", ", views)));
     }
 
     private static void initializeFromAdmission(ClusterMetadata emptyFromSystemTables, Admission.Admitted admitted)

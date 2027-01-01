@@ -254,6 +254,45 @@ public class GossipModeRestartTest extends TestBaseImpl
     }
 
     /**
+     * A node whose schema tables hold views in DSE's format, as those of DataStax 5.0 can, starts in no mode until they
+     * are gone.
+     */
+    @Test
+    public void testViewsInDseFormatRefused() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(c -> c.with(GOSSIP, NETWORK)
+                                                             .set("storage_compatibility_mode", "HCD_2")
+                                                             .set("materialized_views_enabled", true)
+                                                             .set(Constants.KEY_DTEST_API_STARTUP_FAILURE_AS_SHUTDOWN, false))
+                                           .start()))
+        {
+            cluster.setUncaughtExceptionsFilter(t -> t.getMessage() != null && t.getMessage().contains(StartupException.class.getName()));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+            for (String view : new String[]{ "legacy", "mv1", "mv2" })
+                cluster.schemaChange(withKeyspace("CREATE MATERIALIZED VIEW %1$s." + view + " AS SELECT * FROM %1$s.tbl " +
+                                                  "WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k)"));
+            IInvokableInstance node = cluster.get(1);
+            setViewVersion(node, "legacy", 0);
+            setViewVersion(node, "mv1", 1);
+            setViewVersion(node, "mv2", 1);
+            node.shutdown().get();
+            for (String mode : new String[]{ "HCD_2", "UPGRADING", "NONE" })
+            {
+                node.config().set("storage_compatibility_mode", mode);
+                assertStartupRefused(node, withKeyspace("These materialized views are in the format of DSE 6.7 and later, which this release " +
+                                                        "doesn't support: %1$s.mv1, %1$s.mv2. Keep the cluster on DataStax 5.0"));
+            }
+        }
+    }
+
+    private static void setViewVersion(IInvokableInstance node, String view, int version)
+    {
+        node.executeInternal("UPDATE system_schema.views SET version = ? WHERE keyspace_name = ? AND view_name = ?", version, KEYSPACE, view);
+        node.flush(SchemaConstants.SCHEMA_KEYSPACE_NAME);
+    }
+
+    /**
      * Before the metadata service is initialized, a node whose configuration names another data center and rack keeps
      * the ones it has in the ring, or, if no seed answers, the ones it saved.
      */

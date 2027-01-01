@@ -1074,7 +1074,8 @@ public final class GossipTopologyDriver
             {
                 if (!hasSchema)
                     throw new IllegalStateException(String.format("Could not get the schema in %d ms. At least one node of this release or 5.0 must be up to supply it, " +
-                                                                  "and not be skipped with -D%s or -D%s; DataStax 4.0 nodes can't supply it",
+                                                                  "and not be skipped with -D%s or -D%s; DataStax 4.0 nodes can't supply it. " +
+                                                                  "A schema with materialized views in the format of DSE 6.7 and later can't be applied",
                                                                   timeout, IGNORED_SCHEMA_CHECK_ENDPOINTS.getKey(), IGNORED_SCHEMA_CHECK_VERSIONS.getKey()));
 
                 String message = String.format("Could not achieve schema agreement in %d ms; our version: %s, differing versions -> endpoints: %s", timeout, version, differing);
