@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.concurrent.Stage;
@@ -29,6 +30,7 @@ import org.apache.cassandra.db.ReadResponse;
 import org.apache.cassandra.db.SortedReadCommand;
 import org.apache.cassandra.db.SortedReadResponse;
 import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.index.json.search.TooManySearchesException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageFlag;
@@ -75,6 +77,8 @@ final class SortedReadRequests
         private SortedReadResponse response;
         @Nullable
         private RequestFailureReason failure;
+        /** For a local search that waits for its slots. */
+        private Runnable endWait = () -> {};
 
         Request(InetAddressAndPort node, SortedReadCommand command)
         {
@@ -190,7 +194,24 @@ final class SortedReadRequests
     {
         assert request.node.equals(FBUtilities.getBroadcastAddressAndPort());
         open.add(request);
-        Stage.READ.maybeExecuteImmediately(new LocalRead(request.command, request, requestTime, deadline));
+        LocalRead read = new LocalRead(request.command, request, requestTime, deadline, true);
+        int slots = request.command.slots();
+        if (slots == 0)
+        {
+            Stage.READ.maybeExecuteImmediately(read);
+            return;
+        }
+
+        Supplier<Void> search = () -> {
+            read.run();
+            return null;
+        };
+        RankedReads.instance.submit(new SearchOfCommand(request.command, deadline), slots, request.command.mayRefuse(), search, endWait -> request.endWait = endWait)
+                            .addCallback(done -> {}, failure -> {
+                                // the read tells of all other failures itself
+                                if (failure instanceof TooManySearchesException)
+                                    request.onFailure(request.node, RequestFailureReason.INDEX_TOO_MANY_SEARCHES);
+                            });
     }
 
     /**
@@ -225,6 +246,7 @@ final class SortedReadRequests
             if (request.node.equals(FBUtilities.getBroadcastAddressAndPort()))
             {
                 request.command.stop();
+                request.endWait.run();
                 continue;
             }
             // there is no answer any more, which would count as a timeout of the node

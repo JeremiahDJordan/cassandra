@@ -88,6 +88,7 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.utils.MonotonicClock.Global.preciseTime;
 
@@ -104,8 +105,6 @@ public final class SortedRead
     /** A replica is asked for this many times its part of the page, as the hits aren't spread evenly. */
     private static final int SHARE_FACTOR = 5;
     private static final int MIN_SHARE = 30;
-
-    private static final Comparator<SortedPlace> PLACES = SortedPlace.comparator(false);
 
     /** Another replica would have as much to do. */
     private static final Set<RequestFailureReason> PASSED_LIMITS = EnumSet.of(RequestFailureReason.READ_TOO_MANY_TOMBSTONES,
@@ -338,6 +337,9 @@ public final class SortedRead
 
     private final ReadCommand query;
     private final SortedOrder order;
+    private final Comparator<SortedPlace> places;
+    /** That the client has already, so they are left out. */
+    private final Set<RowKey> given;
     /** Without the order, for reconciled rows. */
     private final RowFilter filter;
     /** Whether each range is a partition that the query names. */
@@ -362,8 +364,8 @@ public final class SortedRead
     private final List<TokenRange> ranges = new ArrayList<>();
     private final Set<NodeList> lists = new LinkedHashSet<>();
     /** Not decided on yet, with those whose rows are being read. */
-    private final TreeMap<SortedPlace, Candidate> candidates = new TreeMap<>(PLACES);
-    private final TreeMap<SortedPlace, Result> results = new TreeMap<>(PLACES);
+    private final TreeMap<SortedPlace, Candidate> candidates;
+    private final TreeMap<SortedPlace, Result> results;
     /** That all replicas have read for the page and not given. */
     private long rowsLeftOut;
     /** Waits for the requests of the same step to other replicas. */
@@ -375,14 +377,20 @@ public final class SortedRead
 
     /**
      * @param query a read of token ranges, or that of one of the partitions if the query names them
+     * @param order that of the index, with what it has found out for the query
      * @param start the place of the last row of the page before, {@code null} for the first page
+     * @param given the rows that the client has already although they come after the start
      * @param limit the rows of the page
      */
-    public SortedRead(ReadCommand query, SortedReadPlan plan, @Nullable SortedPlace start, int limit, ConsistencyLevel consistency,
-                      Dispatcher.RequestTime requestTime, QueryInfoTracker.ReadTracker readTracker)
+    public SortedRead(ReadCommand query, SortedOrder order, SortedReadPlan plan, @Nullable SortedPlace start, Set<RowKey> given, int limit, ConsistencyLevel consistency,
+                      Dispatcher.RequestTime requestTime, long deadline, QueryInfoTracker.ReadTracker readTracker)
     {
         this.query = query;
-        this.order = query.indexQueryPlan().sortedOrder();
+        this.order = order;
+        this.places = order.comparator();
+        this.candidates = new TreeMap<>(places);
+        this.results = new TreeMap<>(places);
+        this.given = given;
         this.filter = query.rowFilter().withoutOrderingExpressions();
         this.areNamed = query instanceof SinglePartitionReadCommand;
         this.plan = plan;
@@ -392,7 +400,7 @@ public final class SortedRead
         this.consistency = consistency;
         this.requestTime = requestTime;
         this.readTracker = readTracker;
-        this.requests = new SortedReadRequests(query, requestTime, requestTime.computeDeadline(query.getTimeout(NANOSECONDS)));
+        this.requests = new SortedReadRequests(query, requestTime, deadline);
         this.retryTime = areNamed ? retryTime() : Long.MAX_VALUE;
         this.digestVersion = digestVersion(plan);
         for (SortedReadPlan.Range range : plan.ranges)
@@ -551,7 +559,7 @@ public final class SortedRead
                 continue;
             if (list.passed == null)
                 return false;
-            if (passed == null || PLACES.compare(list.passed, passed) < 0)
+            if (passed == null || places.compare(list.passed, passed) < 0)
                 passed = list.passed;
         }
 
@@ -566,13 +574,13 @@ public final class SortedRead
         SortedPlace result = resultPlaces.hasNext() ? resultPlaces.next() : null;
         for (Candidate candidate : candidates.values())
         {
-            while (result != null && PLACES.compare(result, candidate.place) < 0)
+            while (result != null && places.compare(result, candidate.place) < 0)
             {
                 decided.add(result.key);
                 possible.add(result.key);
                 result = resultPlaces.hasNext() ? resultPlaces.next() : null;
             }
-            if (possible.count >= limit || passed != null && PLACES.compare(candidate.place, passed) > 0)
+            if (possible.count >= limit || passed != null && places.compare(candidate.place, passed) > 0)
                 break;
             if (!candidate.isRead && !decided.hasRoom(candidate.key))
             {
@@ -627,7 +635,7 @@ public final class SortedRead
         SortedPlace last = lastOfPage();
         for (Candidate candidate : candidates.values())
         {
-            if (last != null && PLACES.compare(candidate.place, last) > 0)
+            if (last != null && places.compare(candidate.place, last) > 0)
                 return false;
             if (candidate.isRead)
                 return true;
@@ -661,7 +669,7 @@ public final class SortedRead
         candidates.remove(candidate.place);
         candidate.range.progress().candidates.remove(candidate.key);
         candidate.range.progress().judged.add(candidate.key);
-        if (row != null && place != null && (start == null || PLACES.compare(place, start) > 0))
+        if (row != null && place != null && (start == null || places.compare(place, start) > 0))
             results.put(place, new Result(candidate.range, row));
     }
 
@@ -674,14 +682,14 @@ public final class SortedRead
     {
         SortedPlace needed = candidates.isEmpty() ? null : candidates.firstKey();
         SortedPlace last = lastOfPage();
-        if (last != null && (needed == null || PLACES.compare(last, needed) < 0))
+        if (last != null && (needed == null || places.compare(last, needed) < 0))
             needed = last;
 
         boolean isWaiting = false;
         List<NodeList> behind = new ArrayList<>();
         for (NodeList list : lists)
         {
-            if (list.isComplete || list.passed != null && needed != null && PLACES.compare(list.passed, needed) >= 0)
+            if (list.isComplete || list.passed != null && needed != null && places.compare(list.passed, needed) >= 0)
                 continue;
             isWaiting = true;
             if (list.isAsked)
@@ -766,8 +774,8 @@ public final class SortedRead
             List<DecoratedKey> partitions = new ArrayList<>(list.ranges.size());
             for (TokenRange range : list.ranges)
                 partitions.add((DecoratedKey) range.bounds().left);
-            return SortedReadCommand.hitsOfPartitions(query, partitions, ((SinglePartitionReadCommand) query).clusteringIndexFilter(), withRows,
-                                                      hits, after, maxRowBytes, digestVersion, requests.page);
+            return withOrder(list, SortedReadCommand.hitsOfPartitions(query, partitions, ((SinglePartitionReadCommand) query).clusteringIndexFilter(), withRows,
+                                                                      hits, after, maxRowBytes, digestVersion, requests.page));
         }
 
         ReplicatedRanges asked = list.ranges.size() == ranges.size() ? null : new ReplicatedRanges();
@@ -779,8 +787,34 @@ public final class SortedRead
             if (askedWithRows != null && withRows.get(i))
                 askedWithRows.add(list.ranges.get(i).bounds());
         }
-        return SortedReadCommand.hitsOfRanges(query, ((PartitionRangeReadCommand) query).dataRange(), asked, askedWithRows,
-                                              hits, after, maxRowBytes, digestVersion, requests.page);
+        return withOrder(list, SortedReadCommand.hitsOfRanges(query, ((PartitionRangeReadCommand) query).dataRange(), asked, askedWithRows,
+                                                              hits, after, maxRowBytes, digestVersion, requests.page));
+    }
+
+    private SortedReadCommand withOrder(NodeList list, SortedReadCommand command)
+    {
+        return order.slots() == 0 ? command : command.withOrder(order, mayRefuse(list));
+    }
+
+    /**
+     * @return whether others can answer in time if the node is busy
+     */
+    private boolean mayRefuse(NodeList list)
+    {
+        if (requests.deadline - preciseTime.now() <= MILLISECONDS.toNanos(2 * RankedReads.MAX_WAIT_MILLIS))
+            return false;
+        for (TokenRange range : list.ranges)
+        {
+            if (!hasSpare(range))
+                return false;
+        }
+        return true;
+    }
+
+    private boolean hasSpare(TokenRange range)
+    {
+        // each datacenter has its own quorum, so a replica of another one can't stand in
+        return range.extraReplica != null || consistency != ConsistencyLevel.EACH_QUORUM && range.contacted < range.plan.replicas.candidates.size();
     }
 
     /**
@@ -1041,9 +1075,7 @@ public final class SortedRead
             range.extraReplica = null;
             return extra;
         }
-        // each datacenter has its own quorum, so a replica of another one can't stand in
-        List<Replica> candidates = range.plan.replicas.candidates;
-        return consistency == ConsistencyLevel.EACH_QUORUM || range.contacted == candidates.size() ? null : candidates.get(range.contacted++);
+        return hasSpare(range) ? range.plan.replicas.candidates.get(range.contacted++) : null;
     }
 
     private static List<TokenRange> rangesOf(List<Candidate> candidates)
@@ -1059,7 +1091,7 @@ public final class SortedRead
         for (SortedReadResponse.Hit hit : response.hits)
         {
             TokenRange range = list.rangeOf(hit.place.key.partitionKey);
-            if (range == null || range.progress().judged.contains(hit.place.key))
+            if (range == null || range.progress().judged.contains(hit.place.key) || given.contains(hit.place.key))
                 continue;
             if (hit.row != null)
                 countRow(range, list.node, hit.row);
@@ -1071,7 +1103,7 @@ public final class SortedRead
                 range.progress().candidates.put(candidate.key, candidate);
                 candidates.put(candidate.place, candidate);
             }
-            else if (PLACES.compare(hit.place, candidate.place) < 0)
+            else if (places.compare(hit.place, candidate.place) < 0)
             {
                 candidates.remove(candidate.place);
                 candidate.place = hit.place;

@@ -15,9 +15,13 @@
  */
 package org.apache.cassandra.service.reads.sorted;
 
+import java.io.IOException;
+import java.util.Comparator;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.schema.IndexMetadata;
 
 /**
@@ -40,4 +44,48 @@ public interface SortedOrder
      * @return the index by which the rows are ordered
      */
     IndexMetadata index();
+
+    default Comparator<SortedPlace> comparator()
+    {
+        return SortedPlace.comparator(false);
+    }
+
+    /**
+     * Writes what the replicas need for this order beside the query. They read it with {@code Index.QueryPlan#sortedOrder}.
+     */
+    default void serialize(DataOutputPlus out) throws IOException
+    {
+    }
+
+    /**
+     * @return 0 if the query says it all
+     */
+    default int serializedSize()
+    {
+        return 0;
+    }
+
+    /**
+     * @return how many of the slots for {@link RankedReads} a search takes, 0 if it runs as other reads do
+     */
+    default int slots()
+    {
+        return 0;
+    }
+
+    /**
+     * @return whether the search of the index is a read of the table by itself, so that its rows are in the metrics and limits already
+     */
+    default boolean countsRows()
+    {
+        return false;
+    }
+
+    /**
+     * @return the row as the client gets it
+     */
+    default FilteredPartition result(SortedPlace place, FilteredPartition row)
+    {
+        return row;
+    }
 }
