@@ -51,7 +51,6 @@ import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.plan.Plan;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_QUERY_PLAN_METRICS_ENABLED;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -385,7 +384,6 @@ public class FormatJAFilteredOrderByTest extends SAITester
     @Test
     public void testFilteredOrderByDeepPagingWithTies() throws Throwable
     {
-        properties.set(SAI_ENABLE_DEEP_PAGING, true);
         createTable("CREATE TABLE %s (pk int, ck int, tag text, votes int, title text, PRIMARY KEY (pk, ck))");
         disableCompaction();
         createIndex("CREATE INDEX ON %s(tag) USING 'sai'");
@@ -719,7 +717,6 @@ public class FormatJAFilteredOrderByTest extends SAITester
 
     private void runWalkBudgetFallbackSingleAndMultiPageParity() throws Throwable
     {
-        properties.set(SAI_ENABLE_DEEP_PAGING, true);
         createTable("CREATE TABLE %s (pk int, ck int, tag text, votes int, title text, PRIMARY KEY (pk, ck))");
         disableCompaction();
         createIndex("CREATE INDEX ON %s(tag) USING 'sai'");

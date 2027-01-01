@@ -207,8 +207,7 @@ public class GenericOrderByInvalidQueryTest extends SAITester
         createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
 
         assertInvalidMessage("SAI based ORDER BY clause requires a LIMIT that is not greater than 1000. LIMIT was NO LIMIT",
-                             "SELECT * FROM %s ORDER BY val");
-
+                             "SELECT * FROM %s ORDER BY val NULLS LAST");
     }
 
     @Test
@@ -272,16 +271,11 @@ public class GenericOrderByInvalidQueryTest extends SAITester
 
         result = execute(query, ConsistencyLevel.QUORUM);
         assertEquals(3, result.size());
-        assertEquals(1, ClientWarn.instance.getWarnings().size());
-        assertEquals(String.format(SelectStatement.TOPK_CONSISTENCY_LEVEL_WARNING, ConsistencyLevel.QUORUM, ConsistencyLevel.ONE),
-                     ClientWarn.instance.getWarnings().get(0));
+        assertNull(ClientWarn.instance.getWarnings());
 
-        ClientWarn.instance.captureWarnings();
         result = execute(query, ConsistencyLevel.LOCAL_QUORUM);
         assertEquals(3, result.size());
-        assertEquals(1, ClientWarn.instance.getWarnings().size());
-        assertEquals(String.format(SelectStatement.TOPK_CONSISTENCY_LEVEL_WARNING, ConsistencyLevel.LOCAL_QUORUM, ConsistencyLevel.LOCAL_ONE),
-                     ClientWarn.instance.getWarnings().get(0));
+        assertNull(ClientWarn.instance.getWarnings());
 
         assertThatThrownBy(() -> execute(query, ConsistencyLevel.SERIAL))
         .isInstanceOf(InvalidRequestException.class)

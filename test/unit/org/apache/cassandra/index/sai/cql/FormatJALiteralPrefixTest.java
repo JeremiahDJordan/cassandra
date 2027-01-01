@@ -573,50 +573,47 @@ public class FormatJALiteralPrefixTest extends SAITester
     @Test
     public void testPagingSplitsShared256BytePrefix() throws Throwable
     {
-        try (WithProperties props = new WithProperties().set(CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING, true))
-        {
-            createTable("CREATE TABLE %s (pk int PRIMARY KEY, s text)");
-            disableCompaction();
-            createIndex("CREATE INDEX ON %s(s) USING 'sai'");
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, s text)");
+        disableCompaction();
+        createIndex("CREATE INDEX ON %s(s) USING 'sai'");
 
-            String p = "q".repeat(256);
-            String vA = p + "_a_" + "x".repeat(60);
-            String vB = p + "_b_" + "y".repeat(400);
-            String vC = p + "_c_" + "z".repeat(2000);
+        String p = "q".repeat(256);
+        String vA = p + "_a_" + "x".repeat(60);
+        String vB = p + "_b_" + "y".repeat(400);
+        String vC = p + "_c_" + "z".repeat(2000);
 
-            // Two rows with identical 300B string vA, plus exact 256B prefix, vB, and vC.
-            execute("INSERT INTO %s (pk, s) VALUES (1, ?)", vC);
-            execute("INSERT INTO %s (pk, s) VALUES (2, ?)", vA);
-            execute("INSERT INTO %s (pk, s) VALUES (3, ?)", p);
-            execute("INSERT INTO %s (pk, s) VALUES (4, ?)", vB);
-            execute("INSERT INTO %s (pk, s) VALUES (5, ?)", vA);
+        // Two rows with identical 300B string vA, plus exact 256B prefix, vB, and vC.
+        execute("INSERT INTO %s (pk, s) VALUES (1, ?)", vC);
+        execute("INSERT INTO %s (pk, s) VALUES (2, ?)", vA);
+        execute("INSERT INTO %s (pk, s) VALUES (3, ?)", p);
+        execute("INSERT INTO %s (pk, s) VALUES (4, ?)", vB);
+        execute("INSERT INTO %s (pk, s) VALUES (5, ?)", vA);
 
-            beforeAndAfterFlush(() -> {
-                // fetchSize=1 across equality with duplicate 300B values
-                List<Integer> eqPages = executePagedPks("SELECT pk FROM %s WHERE s = ?", 1, ByteBufferUtil.bytes(vA));
-                assertThat(eqPages).containsExactlyInAnyOrder(2, 5);
+        beforeAndAfterFlush(() -> {
+            // fetchSize=1 across equality with duplicate 300B values
+            List<Integer> eqPages = executePagedPks("SELECT pk FROM %s WHERE s = ?", 1, ByteBufferUtil.bytes(vA));
+            assertThat(eqPages).containsExactlyInAnyOrder(2, 5);
 
-                // fetchSize=1 across range spanning shared 256-byte prefix
-                List<Integer> rangePages = executePagedPks("SELECT pk FROM %s WHERE s >= ? AND s <= ?", 1,
-                                                           ByteBufferUtil.bytes(vA), ByteBufferUtil.bytes(vC));
-                assertThat(rangePages).containsExactlyInAnyOrder(1, 2, 4, 5);
+            // fetchSize=1 across range spanning shared 256-byte prefix
+            List<Integer> rangePages = executePagedPks("SELECT pk FROM %s WHERE s >= ? AND s <= ?", 1,
+                                                       ByteBufferUtil.bytes(vA), ByteBufferUtil.bytes(vC));
+            assertThat(rangePages).containsExactlyInAnyOrder(1, 2, 4, 5);
 
-                // fetchSize=1 across ORDER BY ASC and DESC splitting between every pair of shared-prefix rows
-                List<Integer> ascPages = executePagedPks("SELECT pk FROM %s ORDER BY s ASC", 1);
-                assertEquals(5, ascPages.size());
-                assertEquals(Integer.valueOf(3), ascPages.get(0));
-                assertThat(ascPages.subList(1, 3)).containsExactlyInAnyOrder(2, 5);
-                assertEquals(Integer.valueOf(4), ascPages.get(3));
-                assertEquals(Integer.valueOf(1), ascPages.get(4));
+            // fetchSize=1 across ORDER BY ASC and DESC splitting between every pair of shared-prefix rows
+            List<Integer> ascPages = executePagedPks("SELECT pk FROM %s ORDER BY s ASC", 1);
+            assertEquals(5, ascPages.size());
+            assertEquals(Integer.valueOf(3), ascPages.get(0));
+            assertThat(ascPages.subList(1, 3)).containsExactlyInAnyOrder(2, 5);
+            assertEquals(Integer.valueOf(4), ascPages.get(3));
+            assertEquals(Integer.valueOf(1), ascPages.get(4));
 
-                List<Integer> descPages = executePagedPks("SELECT pk FROM %s ORDER BY s DESC", 1);
-                assertEquals(5, descPages.size());
-                assertEquals(Integer.valueOf(1), descPages.get(0));
-                assertEquals(Integer.valueOf(4), descPages.get(1));
-                assertThat(descPages.subList(2, 4)).containsExactlyInAnyOrder(2, 5);
-                assertEquals(Integer.valueOf(3), descPages.get(4));
-            });
-        }
+            List<Integer> descPages = executePagedPks("SELECT pk FROM %s ORDER BY s DESC", 1);
+            assertEquals(5, descPages.size());
+            assertEquals(Integer.valueOf(1), descPages.get(0));
+            assertEquals(Integer.valueOf(4), descPages.get(1));
+            assertThat(descPages.subList(2, 4)).containsExactlyInAnyOrder(2, 5);
+            assertEquals(Integer.valueOf(3), descPages.get(4));
+        });
     }
 
     @Test
@@ -675,140 +672,137 @@ public class FormatJALiteralPrefixTest extends SAITester
     @Test
     public void testRandomizedMixedPrefixDifferential() throws Throwable
     {
-        try (WithProperties props = new WithProperties().set(CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING, true))
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, s text, ci text, tags set<text>)");
+        disableCompaction();
+        createIndex("CREATE INDEX ON %s(s) USING 'sai'");
+        createIndex("CREATE CUSTOM INDEX ON %s(ci) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        createIndex("CREATE INDEX ON %s(tags) USING 'sai'");
+
+        Random rng = new Random(20261230L);
+        String[] prefixes = {
+            "a".repeat(255),
+            "a".repeat(256),
+            "m".repeat(253) + "\uD83D\uDE00",
+            "m".repeat(255) + "\u00e9",
+            "z".repeat(256)
+        };
+        String[] suffixes = { "", "_s0", "_s1_" + "x".repeat(60), "_s2_" + "y".repeat(600), "_s3_" + "z".repeat(9000) };
+
+        Map<Integer, String> sMap = new HashMap<>();
+        Map<Integer, String> ciMap = new HashMap<>();
+        Map<Integer, Set<String>> tagsMap = new HashMap<>();
+
+        int totalRows = 90;
+        for (int pk = 0; pk < totalRows; pk++)
         {
-            createTable("CREATE TABLE %s (pk int PRIMARY KEY, s text, ci text, tags set<text>)");
-            disableCompaction();
-            createIndex("CREATE INDEX ON %s(s) USING 'sai'");
-            createIndex("CREATE CUSTOM INDEX ON %s(ci) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
-            createIndex("CREATE INDEX ON %s(tags) USING 'sai'");
-
-            Random rng = new Random(20261230L);
-            String[] prefixes = {
-                "a".repeat(255),
-                "a".repeat(256),
-                "m".repeat(253) + "\uD83D\uDE00",
-                "m".repeat(255) + "\u00e9",
-                "z".repeat(256)
-            };
-            String[] suffixes = { "", "_s0", "_s1_" + "x".repeat(60), "_s2_" + "y".repeat(600), "_s3_" + "z".repeat(9000) };
-
-            Map<Integer, String> sMap = new HashMap<>();
-            Map<Integer, String> ciMap = new HashMap<>();
-            Map<Integer, Set<String>> tagsMap = new HashMap<>();
-
-            int totalRows = 90;
-            for (int pk = 0; pk < totalRows; pk++)
+            String s;
+            String ci;
+            Set<String> tags = new HashSet<>();
+            int kind = rng.nextInt(5);
+            if (kind == 0)
             {
-                String s;
-                String ci;
-                Set<String> tags = new HashSet<>();
-                int kind = rng.nextInt(5);
-                if (kind == 0)
-                {
-                    s = "short_" + rng.nextInt(15);
-                    ci = "Short_" + rng.nextInt(15);
-                }
-                else
-                {
-                    String pref = prefixes[rng.nextInt(prefixes.length)];
-                    String suf = suffixes[rng.nextInt(suffixes.length)];
-                    s = pref + suf + "_id" + (pk % 17);
-                    ci = (pk % 2 == 0 ? pref.toUpperCase(Locale.ROOT) : pref) + suf + "_ID" + (pk % 13);
-                }
-                tags.add(s);
-                tags.add("tag_" + (pk % 7));
-
-                sMap.put(pk, s);
-                ciMap.put(pk, ci);
-                tagsMap.put(pk, tags);
-                execute("INSERT INTO %s (pk, s, ci, tags) VALUES (?, ?, ?, ?)", pk, s, ci, tags);
-
-                if (pk == 29 || pk == 59)
-                    flush();
+                s = "short_" + rng.nextInt(15);
+                ci = "Short_" + rng.nextInt(15);
             }
-
-            List<String> distinctS = new ArrayList<>(new HashSet<>(sMap.values()));
-            Collections.sort(distinctS, (a, b) -> ByteBufferUtil.compareUnsigned(ByteBufferUtil.bytes(a), ByteBufferUtil.bytes(b)));
-
-            // Point, IN, range, LIKE, REGEX, NOT, collection CONTAINS, normalized, COUNT, FACET, and ORDER BY with paging
-            for (int i = 0; i < 12; i++)
+            else
             {
-                String target = distinctS.get(rng.nextInt(distinctS.size()));
-                Set<Integer> expectedEq = new HashSet<>();
-                Set<Integer> expectedNeq = new HashSet<>();
-                for (Map.Entry<Integer, String> e : sMap.entrySet())
-                {
-                    if (e.getValue().equals(target))
-                        expectedEq.add(e.getKey());
-                    else
-                        expectedNeq.add(e.getKey());
-                }
-                assertEquals(expectedEq, pksOf(execute("SELECT pk FROM %s WHERE s = ?", target)));
-                assertEquals(expectedNeq, pksOf(execute("SELECT pk FROM %s WHERE s != ?", target)));
-                assertRows(execute("SELECT COUNT(*) FROM %s WHERE s = ?", target), row((long) expectedEq.size()));
-                assertEquals(expectedEq, pksOf(execute("SELECT pk FROM %s WHERE tags CONTAINS ?", target)));
-
-                String ciTarget = ciMap.get(rng.nextInt(totalRows)).toLowerCase(Locale.ROOT);
-                Set<Integer> expectedCi = new HashSet<>();
-                for (Map.Entry<Integer, String> e : ciMap.entrySet())
-                {
-                    if (e.getValue().toLowerCase(Locale.ROOT).equals(ciTarget))
-                        expectedCi.add(e.getKey());
-                }
-                assertEquals(expectedCi, pksOf(execute("SELECT pk FROM %s WHERE ci = ?", ciTarget)));
+                String pref = prefixes[rng.nextInt(prefixes.length)];
+                String suf = suffixes[rng.nextInt(suffixes.length)];
+                s = pref + suf + "_id" + (pk % 17);
+                ci = (pk % 2 == 0 ? pref.toUpperCase(Locale.ROOT) : pref) + suf + "_ID" + (pk % 13);
             }
+            tags.add(s);
+            tags.add("tag_" + (pk % 7));
 
-            for (int i = 0; i < 10; i++)
-            {
-                int idxA = rng.nextInt(distinctS.size());
-                int idxB = rng.nextInt(distinctS.size());
-                String lo = distinctS.get(Math.min(idxA, idxB));
-                String hi = distinctS.get(Math.max(idxA, idxB));
-                Set<Integer> expectedRange = new HashSet<>();
-                for (Map.Entry<Integer, String> e : sMap.entrySet())
-                {
-                    String v = e.getValue();
-                    if (compareUtf8(v, lo) >= 0 && compareUtf8(v, hi) <= 0)
-                        expectedRange.add(e.getKey());
-                }
-                assertEquals(expectedRange, pksOf(execute("SELECT pk FROM %s WHERE s >= ? AND s <= ?", lo, hi)));
-            }
+            sMap.put(pk, s);
+            ciMap.put(pk, ci);
+            tagsMap.put(pk, tags);
+            execute("INSERT INTO %s (pk, s, ci, tags) VALUES (?, ?, ?, ?)", pk, s, ci, tags);
 
-            // Suffix LIKE and NOT LIKE
-            Set<Integer> expectedId5 = new HashSet<>();
-            Set<Integer> expectedNotId5 = new HashSet<>();
+            if (pk == 29 || pk == 59)
+                flush();
+        }
+
+        List<String> distinctS = new ArrayList<>(new HashSet<>(sMap.values()));
+        Collections.sort(distinctS, (a, b) -> ByteBufferUtil.compareUnsigned(ByteBufferUtil.bytes(a), ByteBufferUtil.bytes(b)));
+
+        // Point, IN, range, LIKE, REGEX, NOT, collection CONTAINS, normalized, COUNT, FACET, and ORDER BY with paging
+        for (int i = 0; i < 12; i++)
+        {
+            String target = distinctS.get(rng.nextInt(distinctS.size()));
+            Set<Integer> expectedEq = new HashSet<>();
+            Set<Integer> expectedNeq = new HashSet<>();
             for (Map.Entry<Integer, String> e : sMap.entrySet())
             {
-                if (e.getValue().endsWith("_id5"))
-                    expectedId5.add(e.getKey());
+                if (e.getValue().equals(target))
+                    expectedEq.add(e.getKey());
                 else
-                    expectedNotId5.add(e.getKey());
+                    expectedNeq.add(e.getKey());
             }
-            assertEquals(expectedId5, pksOf(execute("SELECT pk FROM %s WHERE s LIKE '%%_id5'")));
-            assertEquals(expectedNotId5, pksOf(execute("SELECT pk FROM %s WHERE s NOT LIKE '%%_id5'")));
-            assertEquals(expectedId5, pksOf(execute("SELECT pk FROM %s WHERE s REGEX '.*_id5'")));
-            assertEquals(expectedNotId5, pksOf(execute("SELECT pk FROM %s WHERE NOT (s REGEX '.*_id5')")));
+            assertEquals(expectedEq, pksOf(execute("SELECT pk FROM %s WHERE s = ?", target)));
+            assertEquals(expectedNeq, pksOf(execute("SELECT pk FROM %s WHERE s != ?", target)));
+            assertRows(execute("SELECT COUNT(*) FROM %s WHERE s = ?", target), row((long) expectedEq.size()));
+            assertEquals(expectedEq, pksOf(execute("SELECT pk FROM %s WHERE tags CONTAINS ?", target)));
 
-            // Paged ORDER BY ASC and DESC with fetchSize=3 across mixed 2 SSTables + memtable
-            List<String> expectedAscVals = new ArrayList<>(sMap.values());
-            expectedAscVals.sort(FormatJALiteralPrefixTest::compareUtf8);
-            List<Integer> pagedAsc = executePagedPks("SELECT pk FROM %s ORDER BY s ASC", 3);
-            assertEquals(totalRows, pagedAsc.size());
-            List<String> actualAscVals = new ArrayList<>(totalRows);
-            for (Integer pk : pagedAsc)
-                actualAscVals.add(sMap.get(pk));
-            assertEquals(expectedAscVals, actualAscVals);
-
-            List<String> expectedDescVals = new ArrayList<>(expectedAscVals);
-            Collections.reverse(expectedDescVals);
-            List<Integer> pagedDesc = executePagedPks("SELECT pk FROM %s ORDER BY s DESC", 3);
-            assertEquals(totalRows, pagedDesc.size());
-            List<String> actualDescVals = new ArrayList<>(totalRows);
-            for (Integer pk : pagedDesc)
-                actualDescVals.add(sMap.get(pk));
-            assertEquals(expectedDescVals, actualDescVals);
+            String ciTarget = ciMap.get(rng.nextInt(totalRows)).toLowerCase(Locale.ROOT);
+            Set<Integer> expectedCi = new HashSet<>();
+            for (Map.Entry<Integer, String> e : ciMap.entrySet())
+            {
+                if (e.getValue().toLowerCase(Locale.ROOT).equals(ciTarget))
+                    expectedCi.add(e.getKey());
+            }
+            assertEquals(expectedCi, pksOf(execute("SELECT pk FROM %s WHERE ci = ?", ciTarget)));
         }
+
+        for (int i = 0; i < 10; i++)
+        {
+            int idxA = rng.nextInt(distinctS.size());
+            int idxB = rng.nextInt(distinctS.size());
+            String lo = distinctS.get(Math.min(idxA, idxB));
+            String hi = distinctS.get(Math.max(idxA, idxB));
+            Set<Integer> expectedRange = new HashSet<>();
+            for (Map.Entry<Integer, String> e : sMap.entrySet())
+            {
+                String v = e.getValue();
+                if (compareUtf8(v, lo) >= 0 && compareUtf8(v, hi) <= 0)
+                    expectedRange.add(e.getKey());
+            }
+            assertEquals(expectedRange, pksOf(execute("SELECT pk FROM %s WHERE s >= ? AND s <= ?", lo, hi)));
+        }
+
+        // Suffix LIKE and NOT LIKE
+        Set<Integer> expectedId5 = new HashSet<>();
+        Set<Integer> expectedNotId5 = new HashSet<>();
+        for (Map.Entry<Integer, String> e : sMap.entrySet())
+        {
+            if (e.getValue().endsWith("_id5"))
+                expectedId5.add(e.getKey());
+            else
+                expectedNotId5.add(e.getKey());
+        }
+        assertEquals(expectedId5, pksOf(execute("SELECT pk FROM %s WHERE s LIKE '%%_id5'")));
+        assertEquals(expectedNotId5, pksOf(execute("SELECT pk FROM %s WHERE s NOT LIKE '%%_id5'")));
+        assertEquals(expectedId5, pksOf(execute("SELECT pk FROM %s WHERE s REGEX '.*_id5'")));
+        assertEquals(expectedNotId5, pksOf(execute("SELECT pk FROM %s WHERE NOT (s REGEX '.*_id5')")));
+
+        // Paged ORDER BY ASC and DESC with fetchSize=3 across mixed 2 SSTables + memtable
+        List<String> expectedAscVals = new ArrayList<>(sMap.values());
+        expectedAscVals.sort(FormatJALiteralPrefixTest::compareUtf8);
+        List<Integer> pagedAsc = executePagedPks("SELECT pk FROM %s ORDER BY s ASC", 3);
+        assertEquals(totalRows, pagedAsc.size());
+        List<String> actualAscVals = new ArrayList<>(totalRows);
+        for (Integer pk : pagedAsc)
+            actualAscVals.add(sMap.get(pk));
+        assertEquals(expectedAscVals, actualAscVals);
+
+        List<String> expectedDescVals = new ArrayList<>(expectedAscVals);
+        Collections.reverse(expectedDescVals);
+        List<Integer> pagedDesc = executePagedPks("SELECT pk FROM %s ORDER BY s DESC", 3);
+        assertEquals(totalRows, pagedDesc.size());
+        List<String> actualDescVals = new ArrayList<>(totalRows);
+        for (Integer pk : pagedDesc)
+            actualDescVals.add(sMap.get(pk));
+        assertEquals(expectedDescVals, actualDescVals);
     }
 
     @Test
@@ -1047,93 +1041,90 @@ public class FormatJALiteralPrefixTest extends SAITester
     @Test
     public void testFilteredOrderByAndLargeGroupRefill() throws Throwable
     {
-        try (WithProperties deepPaging = new WithProperties().set(CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING, true))
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, s text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+
+        String shared = "m".repeat(260);
+        Map<Integer, String> all = new HashMap<>();
+        // Short terms before the collision group (< 253B, zero cell reads on lazy walk).
+        for (int i = 0; i < 10; i++)
         {
-            createTable("CREATE TABLE %s (pk int PRIMARY KEY, s text)");
-            createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+            String v = String.format(Locale.ROOT, "aaa_%02d", i);
+            all.put(i, v);
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?)", i, v);
+        }
+        // Large single collision group (100 rows > initial bounded heap windowSize=64) to exercise refill.
+        for (int i = 0; i < 100; i++)
+        {
+            int pk = 100 + i;
+            String v = String.format(Locale.ROOT, "%s_%03d_%s", shared, i, (i % 2 == 0) ? "even" : "odd");
+            all.put(pk, v);
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, v);
+        }
+        // Short terms after the collision group.
+        for (int i = 0; i < 10; i++)
+        {
+            int pk = 300 + i;
+            String v = String.format(Locale.ROOT, "zzz_%02d", i);
+            all.put(pk, v);
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, v);
+        }
 
-            String shared = "m".repeat(260);
-            Map<Integer, String> all = new HashMap<>();
-            // Short terms before the collision group (< 253B, zero cell reads on lazy walk).
-            for (int i = 0; i < 10; i++)
+        List<Integer> expectedAllAsc = new ArrayList<>(all.keySet());
+        expectedAllAsc.sort((a, b) -> compareUtf8(all.get(a), all.get(b)));
+        List<Integer> expectedAllDesc = new ArrayList<>(expectedAllAsc);
+        Collections.reverse(expectedAllDesc);
+
+        String midBound = String.format(Locale.ROOT, "%s_%03d_even", shared, 50);
+        List<Integer> expectedGtMidAsc = new ArrayList<>();
+        for (Integer pk : expectedAllAsc)
+        {
+            if (compareUtf8(all.get(pk), midBound) > 0)
+                expectedGtMidAsc.add(pk);
+        }
+        List<Integer> expectedGtMidDesc = new ArrayList<>(expectedGtMidAsc);
+        Collections.reverse(expectedGtMidDesc);
+
+        List<Integer> expectedEvenAsc = new ArrayList<>();
+        for (Integer pk : expectedAllAsc)
+        {
+            if (all.get(pk).endsWith("_even"))
+                expectedEvenAsc.add(pk);
+        }
+        List<Integer> expectedEvenDesc = new ArrayList<>(expectedEvenAsc);
+        Collections.reverse(expectedEvenDesc);
+
+        for (String phase : new String[]{ "memtable", "flushed" })
+        {
+            if (phase.equals("flushed"))
             {
-                String v = String.format(Locale.ROOT, "aaa_%02d", i);
-                all.put(i, v);
-                execute("INSERT INTO %s (pk, s) VALUES (?, ?)", i, v);
-            }
-            // Large single collision group (100 rows > initial bounded heap windowSize=64) to exercise refill.
-            for (int i = 0; i < 100; i++)
-            {
-                int pk = 100 + i;
-                String v = String.format(Locale.ROOT, "%s_%03d_%s", shared, i, (i % 2 == 0) ? "even" : "odd");
-                all.put(pk, v);
-                execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, v);
-            }
-            // Short terms after the collision group.
-            for (int i = 0; i < 10; i++)
-            {
-                int pk = 300 + i;
-                String v = String.format(Locale.ROOT, "zzz_%02d", i);
-                all.put(pk, v);
-                execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, v);
+                flush();
+                assertCountPushdown(false, 1L, "SELECT COUNT(*) FROM %s WHERE s = ?", all.get(0));
             }
 
-            List<Integer> expectedAllAsc = new ArrayList<>(all.keySet());
-            expectedAllAsc.sort((a, b) -> compareUtf8(all.get(a), all.get(b)));
-            List<Integer> expectedAllDesc = new ArrayList<>(expectedAllAsc);
-            Collections.reverse(expectedAllDesc);
+            // Top-10 ASC and DESC (no refill needed).
+            assertEquals(expectedAllAsc.subList(0, 10), executePagedPks("SELECT pk FROM %s ORDER BY s ASC LIMIT 10", 10));
+            assertEquals(expectedAllDesc.subList(0, 10), executePagedPks("SELECT pk FROM %s ORDER BY s DESC LIMIT 10", 10));
 
-            String midBound = String.format(Locale.ROOT, "%s_%03d_even", shared, 50);
-            List<Integer> expectedGtMidAsc = new ArrayList<>();
+            // Full drain + paging across all 120 rows (triggers refill inside the 100-row group).
+            assertEquals(expectedAllAsc, executePagedPks("SELECT pk FROM %s ORDER BY s ASC LIMIT 500", 7));
+            assertEquals(expectedAllDesc, executePagedPks("SELECT pk FROM %s ORDER BY s DESC LIMIT 500", 7));
+
+            // Filtered ORDER BY with > bound inside the collision group.
+            assertEquals(expectedGtMidAsc, executePagedPks("SELECT pk FROM %s WHERE s > ? ORDER BY s ASC LIMIT 500", 11, ByteBufferUtil.bytes(midBound)));
+            assertEquals(expectedGtMidDesc, executePagedPks("SELECT pk FROM %s WHERE s > ? ORDER BY s DESC LIMIT 500", 11, ByteBufferUtil.bytes(midBound)));
+
+            // Filtered ORDER BY with suffix LIKE (automaton) and >256B prefix LIKE.
+            assertEquals(expectedEvenAsc, executePagedPks("SELECT pk FROM %s WHERE s LIKE '%%_even' ORDER BY s ASC LIMIT 500", 9));
+            assertEquals(expectedEvenDesc, executePagedPks("SELECT pk FROM %s WHERE s LIKE '%%_even' ORDER BY s DESC LIMIT 500", 9));
+            String longLike = shared + "_04%";
+            List<Integer> expectedLongLikeAsc = new ArrayList<>();
             for (Integer pk : expectedAllAsc)
             {
-                if (compareUtf8(all.get(pk), midBound) > 0)
-                    expectedGtMidAsc.add(pk);
+                if (all.get(pk).startsWith(shared + "_04"))
+                    expectedLongLikeAsc.add(pk);
             }
-            List<Integer> expectedGtMidDesc = new ArrayList<>(expectedGtMidAsc);
-            Collections.reverse(expectedGtMidDesc);
-
-            List<Integer> expectedEvenAsc = new ArrayList<>();
-            for (Integer pk : expectedAllAsc)
-            {
-                if (all.get(pk).endsWith("_even"))
-                    expectedEvenAsc.add(pk);
-            }
-            List<Integer> expectedEvenDesc = new ArrayList<>(expectedEvenAsc);
-            Collections.reverse(expectedEvenDesc);
-
-            for (String phase : new String[]{ "memtable", "flushed" })
-            {
-                if (phase.equals("flushed"))
-                {
-                    flush();
-                    assertCountPushdown(false, 1L, "SELECT COUNT(*) FROM %s WHERE s = ?", all.get(0));
-                }
-
-                // Top-10 ASC and DESC (no refill needed).
-                assertEquals(expectedAllAsc.subList(0, 10), executePagedPks("SELECT pk FROM %s ORDER BY s ASC LIMIT 10", 10));
-                assertEquals(expectedAllDesc.subList(0, 10), executePagedPks("SELECT pk FROM %s ORDER BY s DESC LIMIT 10", 10));
-
-                // Full drain + paging across all 120 rows (triggers refill inside the 100-row group).
-                assertEquals(expectedAllAsc, executePagedPks("SELECT pk FROM %s ORDER BY s ASC LIMIT 500", 7));
-                assertEquals(expectedAllDesc, executePagedPks("SELECT pk FROM %s ORDER BY s DESC LIMIT 500", 7));
-
-                // Filtered ORDER BY with > bound inside the collision group.
-                assertEquals(expectedGtMidAsc, executePagedPks("SELECT pk FROM %s WHERE s > ? ORDER BY s ASC LIMIT 500", 11, ByteBufferUtil.bytes(midBound)));
-                assertEquals(expectedGtMidDesc, executePagedPks("SELECT pk FROM %s WHERE s > ? ORDER BY s DESC LIMIT 500", 11, ByteBufferUtil.bytes(midBound)));
-
-                // Filtered ORDER BY with suffix LIKE (automaton) and >256B prefix LIKE.
-                assertEquals(expectedEvenAsc, executePagedPks("SELECT pk FROM %s WHERE s LIKE '%%_even' ORDER BY s ASC LIMIT 500", 9));
-                assertEquals(expectedEvenDesc, executePagedPks("SELECT pk FROM %s WHERE s LIKE '%%_even' ORDER BY s DESC LIMIT 500", 9));
-                String longLike = shared + "_04%";
-                List<Integer> expectedLongLikeAsc = new ArrayList<>();
-                for (Integer pk : expectedAllAsc)
-                {
-                    if (all.get(pk).startsWith(shared + "_04"))
-                        expectedLongLikeAsc.add(pk);
-                }
-                assertEquals(expectedLongLikeAsc, executePagedPks("SELECT pk FROM %s WHERE s LIKE ? ORDER BY s ASC LIMIT 500", 4, ByteBufferUtil.bytes(longLike)));
-            }
+            assertEquals(expectedLongLikeAsc, executePagedPks("SELECT pk FROM %s WHERE s LIKE ? ORDER BY s ASC LIMIT 500", 4, ByteBufferUtil.bytes(longLike)));
         }
     }
 
@@ -1239,7 +1230,7 @@ public class FormatJALiteralPrefixTest extends SAITester
         DataStorageSpec.LongBytesBound limit32MiB = new DataStorageSpec.LongBytesBound(32, DataStorageSpec.DataStorageUnit.MEBIBYTES);
         DatabaseDescriptor.setLocalReadSizeFailThreshold(limit32MiB);
         DatabaseDescriptor.setCoordinatorReadSizeFailThreshold(limit32MiB);
-        try (WithProperties deepPaging = new WithProperties().set(CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING, true))
+        try
         {
             // Single partition with ascending clustering keys ensures deterministic posting arrival order
             // so a large rejected entry is followed immediately by a smaller worse-sort-key entry in both ASC and DESC.
