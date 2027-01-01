@@ -47,21 +47,22 @@ final class JsonMatches implements UnorderedSearch
     private final RowKey after;
     private final JsonIndexView view;
     private final boolean closesView;
-    private boolean canCount;
     private final ReadExecutionController controller;
     private final PageLimit work;
     @Nullable
     private UnfilteredPartitionIterator rows;
-    private OptionalLong countedFirst = OptionalLong.empty();
+    /** {@code null} until they are counted, empty if only all rows tell how many match. */
+    @Nullable
+    private OptionalLong count;
 
     /**
      * @param expression of the query, or one that finds the same rows
      * @param ranges those of the view
      * @param after the key that the rows come after, {@code null} for all in the ranges
-     * @param canCount false if a count has shown that only all rows tell how many match
+     * @param count the number if they were counted, empty if that has shown that only all rows tell, {@code null} if they weren't
      */
     JsonMatches(JsonIndexGroup group, PartitionRangeReadCommand query, JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable RowKey after,
-                JsonIndexView view, boolean closesView, boolean canCount, ReadExecutionController controller, PageLimit work)
+                JsonIndexView view, boolean closesView, @Nullable OptionalLong count, ReadExecutionController controller, PageLimit work)
     {
         this.group = group;
         this.query = query;
@@ -70,7 +71,7 @@ final class JsonMatches implements UnorderedSearch
         this.after = after;
         this.view = view;
         this.closesView = closesView;
-        this.canCount = canCount;
+        this.count = count;
         this.controller = controller;
         this.work = work;
         work.countSSTables(view.segments().size());
@@ -94,11 +95,10 @@ final class JsonMatches implements UnorderedSearch
      */
     private List<SegmentCondition> conditions(FilterConditions filter, @Nullable PageLimit ofCount)
     {
-        MarkedMatches marked = ofCount == null || !canCount ? null : MarkedMatches.countFirst(group, query, expression, ranges, ofCount, view, filter, work);
+        MarkedMatches marked = ofCount == null || count != null ? null : MarkedMatches.countFirst(group, query, expression, ranges, ofCount, view, filter, work);
         if (marked == null)
             return filter.conditions;
-        countedFirst = marked.count();
-        canCount = countedFirst.isPresent();
+        count = marked.count();
         return marked.condition() == null ? filter.conditions : List.of(marked.condition());
     }
 
@@ -107,10 +107,8 @@ final class JsonMatches implements UnorderedSearch
     {
         if (isOfNothing())
             return OptionalLong.of(0);
-        if (countedFirst.isPresent())
-            return countedFirst;
-        OptionalLong count = canCount ? JsonCount.countRanges(group, query.withUpdatedLimit(DataLimits.NONE), expression, ranges, work, view, null) : OptionalLong.empty();
-        canCount = count.isPresent();
+        if (count == null)
+            count = JsonCount.countRanges(group, query.withUpdatedLimit(DataLimits.NONE), expression, ranges, work, view, null);
         return count;
     }
 

@@ -132,14 +132,36 @@ public final class RowSearch implements Closeable
     }
 
     /**
+     * Gets the rows that a count finds.
+     */
+    public interface RowMarks
+    {
+        /**
+         * @return whether they are to be marked even if their number is known without that
+         */
+        boolean areNeeded();
+
+        /**
+         * @return where a bit is set for each row of the segment that matches, {@code null} if nobody needs them any more
+         */
+        @Nullable
+        long[] marksOf(SegmentReader segment);
+
+        /**
+         * The rows of a segment aren't marked.
+         */
+        void leaveOut();
+    }
+
+    /**
      * Counts the rows that match, from the lengths of the lists if one condition is left and all rows are wanted.
      *
      * @param conditions as for {@link #open}
      * @param without rows that aren't counted, ascending
      * @param doubtful gets the rows that aren't counted because only a read tells whether they match, or whether they are there as they have no value
-     * @param all gets a bit for each row that matches, also for those that aren't counted, {@code null} if nobody needs them
+     * @param marked gets the rows that match, also those that aren't counted, {@code null} if nobody needs them
      */
-    public static long count(SegmentReader segment, List<SegmentCondition> conditions, int[] runs, int[] without, Rows doubtful, @Nullable long[] all, SearchLimit work)
+    public static long count(SegmentReader segment, List<SegmentCondition> conditions, int[] runs, int[] without, Rows doubtful, @Nullable RowMarks marked, SearchLimit work)
     throws IOException
     {
         List<SegmentMatches> matches = Collections.emptyList();
@@ -154,9 +176,14 @@ public final class RowSearch implements Closeable
             if (matches.get(0).isEmpty())
                 return 0;
             withoutValue = cursor.find(key, key.length) ? new KeyRows(cursor, segment.rowCount()) : null;
-            long known = wanted == null && all == null ? countOfLists(segment, matches, without, withoutValue, doubtful, work) : -1;
+            long known = wanted == null && (marked == null || !marked.areNeeded()) ? countOfLists(segment, matches, without, withoutValue, doubtful, work) : -1;
             if (known >= 0)
+            {
+                if (marked != null)
+                    marked.leaveOut();
                 return known;
+            }
+            long[] all = marked == null ? null : marked.marksOf(segment);
             try (PostingList rowsWithoutValue = withoutValue == null ? PostingList.EMPTY : withoutValue.postings())
             {
                 return countOfMarks(matches, runs, without, rowsWithoutValue, doubtful, all, work);

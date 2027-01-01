@@ -276,11 +276,11 @@ final class ConditionChoice
     }
 
     /**
-     * Goes on with another condition that the same rows match.
+     * Goes on with other conditions that the same rows match.
      */
-    void replaceAll(SegmentCondition condition)
+    void replaceAll(List<SegmentCondition> conditions)
     {
-        all = List.of(condition);
+        all = conditions;
         lookedUp = all;
         changed();
     }

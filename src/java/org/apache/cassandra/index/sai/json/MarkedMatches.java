@@ -22,8 +22,6 @@ import java.util.OptionalLong;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
-import com.google.common.annotations.VisibleForTesting;
-
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
@@ -35,6 +33,7 @@ import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.json.KeyLookups;
 import org.apache.cassandra.index.sai.disk.json.ListedRows;
 import org.apache.cassandra.index.sai.disk.json.MemorySearch;
+import org.apache.cassandra.index.sai.disk.json.RowSearch;
 import org.apache.cassandra.index.sai.disk.json.RowSet;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
@@ -44,45 +43,43 @@ import org.apache.lucene.util.FixedBitSet;
 /**
  * The rows of a view that a count has marked, for the search of a page with the same filter. Those about which only the documents tell are among them.
  */
-final class MarkedMatches
+final class MarkedMatches implements RowSearch.RowMarks
 {
-    /** A filter with so many keys is counted before the page is searched, if the number is wanted. */
-    @VisibleForTesting
-    static volatile int minKeysToCountFirst = KeyLookups.MAX_CHEAP_LOOKUPS + 1;
-
     private final SearchLimit work;
     private final Map<SegmentReader, Supplier<ListedRows>> bySegment = new IdentityHashMap<>();
     private final Map<MemorySearch.Shard, Supplier<int[]>> byShard = new IdentityHashMap<>();
-    private boolean areTooMany;
+    /** Whether the keys of the filter cost so much that they are to be looked up once only. */
+    private final boolean areKeysDear;
+    private boolean isAnyMissing;
     private OptionalLong count = OptionalLong.empty();
     @Nullable
     private SegmentCondition condition;
 
-    private MarkedMatches(SearchLimit work)
+    private MarkedMatches(boolean areKeysDear, SearchLimit work)
     {
+        this.areKeysDear = areKeysDear;
         this.work = work;
     }
 
     /**
-     * Counts the rows if a filter has a long list of values, which is looked up once then for the number and the page. The other filters cost less, and a page of them often
-     * ends before all rows are found.
+     * Counts the rows that match a filter before a page of them is searched. To count them most filters have to be gone through to the end, and the page has their rows then.
      *
      * @param ofCount work of the count alone
      * @param filter of the page
      * @param work of the search of the page, which holds the marks to its end
-     * @return {@code null} if the page is to be searched first
+     * @return {@code null} if the page can't take its rows from a count
      */
     @Nullable
     static MarkedMatches countFirst(JsonIndexGroup group, PartitionRangeReadCommand query, JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges,
                                     PageLimit ofCount, JsonIndexView view, FilterConditions filter, SearchLimit work)
     {
         // the candidates among the divided rows aren't marked
-        if (!group.index.documents().areMerged() || filter.divided() != null || KeyLookups.count(filter.conditions) < minKeysToCountFirst)
+        if (!group.index.documents().areMerged() || filter.divided() != null || filter.conditions.isEmpty())
             return null;
-        MarkedMatches marked = new MarkedMatches(work);
+        MarkedMatches marked = new MarkedMatches(KeyLookups.count(filter.conditions) > KeyLookups.MAX_CHEAP_LOOKUPS, work);
         marked.count = JsonCount.countRanges(group, query.withUpdatedLimit(DataLimits.NONE), expression, ranges, ofCount, view, marked);
         // a condition that is only a list of rows stands for the ranges themselves
-        if (marked.count.isPresent() && !marked.areTooMany)
+        if (marked.count.isPresent() && !marked.isAnyMissing)
             marked.condition = SegmentCondition.union(List.of(SegmentCondition.rows(marked.bySegment, marked.byShard)));
         else
             work.release(marked);
@@ -107,10 +104,23 @@ final class MarkedMatches
     }
 
     /**
-     * @return where to mark the rows, {@code null} if the filter can't hold the marks of all segments
+     * If the lengths of the lists tell the number, a page often ends long before all rows are marked.
      */
+    @Override
+    public boolean areNeeded()
+    {
+        return areKeysDear;
+    }
+
+    @Override
+    public void leaveOut()
+    {
+        isAnyMissing = true;
+    }
+
+    @Override
     @Nullable
-    long[] marksOf(SegmentReader segment)
+    public long[] marksOf(SegmentReader segment)
     {
         if (!canHold(segment, FixedBitSet.bits2words(segment.rowCount()) * (long) Long.BYTES))
             return null;
@@ -129,8 +139,8 @@ final class MarkedMatches
 
     private boolean canHold(Object source, long bytes)
     {
-        areTooMany = areTooMany || !work.tryHold(this, source, bytes);
-        return !areTooMany;
+        isAnyMissing = isAnyMissing || !work.tryHold(this, source, bytes);
+        return !isAnyMissing;
     }
 
     private static final class Marks implements ListedRows
