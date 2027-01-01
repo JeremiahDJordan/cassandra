@@ -57,6 +57,17 @@ public class PrimaryKeyWithSource implements PrimaryKey
         return delegatePrimaryKey;
     }
 
+    private PrimaryKey loadedPrimaryKey()
+    {
+        if (delegatePrimaryKey == null)
+        {
+            delegatePrimaryKey = primaryKeyMap.loadedPrimaryKeyFromRowId(sourceRowId);
+            primaryKeyMap = null;
+        }
+
+        return delegatePrimaryKey;
+    }
+
     public long getSourceRowId()
     {
         return sourceRowId;
@@ -92,19 +103,19 @@ public class PrimaryKeyWithSource implements PrimaryKey
     @Override
     public DecoratedKey partitionKey()
     {
-        return primaryKey().partitionKey();
+        return loadedPrimaryKey().partitionKey();
     }
 
     @Override
     public Clustering<?> clustering()
     {
-        return primaryKey().clustering();
+        return loadedPrimaryKey().clustering();
     }
 
     @Override
     public PrimaryKey loadDeferred()
     {
-        primaryKey().loadDeferred();
+        loadedPrimaryKey().loadDeferred();
         return this;
     }
 

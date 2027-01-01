@@ -65,6 +65,14 @@ public abstract class AbstractBlockPackedReader implements LongArray
         return delta(block, idx) + getReader(block).get(idx);
     }
 
+    @Override
+    public long positionOf(long index)
+    {
+        int block = (int) (index >>> blockShift);
+        int bitsPerValue = blockBitsPerValue[block];
+        return bitsPerValue == 0 ? -1 : blockOffsetAt(block) + (index & blockMask) * bitsPerValue / Byte.SIZE;
+    }
+
     private LongValues getReader(int block)
     {
         LongValues reader = readers.get(block);

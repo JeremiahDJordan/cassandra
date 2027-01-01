@@ -25,6 +25,7 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.sstable.SSTableId;
 
@@ -50,6 +51,16 @@ public interface PrimaryKeyMap extends Closeable
          * @return a {@link PrimaryKeyMap}
          */
         PrimaryKeyMap newPerSSTablePrimaryKeyMap();
+
+        /**
+         * The same for a query, which can load several pages of a key at the same time.
+         *
+         * @param context of the query, whose thread is the only one that uses the map
+         */
+        default PrimaryKeyMap newPerSSTablePrimaryKeyMap(QueryContext context)
+        {
+            return newPerSSTablePrimaryKeyMap();
+        }
 
         /**
          * Returns the number of primary keys in the map. This is part of the factory because
@@ -143,6 +154,14 @@ public interface PrimaryKeyMap extends Closeable
      * @return the {@link PrimaryKey} associated with the row Id
      */
     PrimaryKey primaryKeyFromRowId(long sstableRowId);
+
+    /**
+     * The same as {@link #primaryKeyFromRowId(long)} for a key of which more than the token is needed.
+     */
+    default PrimaryKey loadedPrimaryKeyFromRowId(long sstableRowId)
+    {
+        return primaryKeyFromRowId(sstableRowId).loadDeferred();
+    }
 
     /**
      * Returns a {@link PrimaryKey} for a row Id

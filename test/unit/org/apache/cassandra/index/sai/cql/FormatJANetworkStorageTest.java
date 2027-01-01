@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import ch.qos.logback.classic.Logger;
@@ -31,6 +32,7 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.classic.spi.ThrowableProxyUtil;
 import ch.qos.logback.core.read.ListAppender;
 import com.datastax.driver.core.exceptions.ReadTimeoutException;
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -79,6 +81,9 @@ public class FormatJANetworkStorageTest
 {
     public static class WithServer extends SAITester
     {
+        private static final Set<String> KEY_FILES = Set.of("SAI RowToToken.db", "SAI PartitionToToken.db", "SAI RowToPartition.db", "SAI PartitionToStartRow.db",
+                                                            "SAI PKBlocks.db", "SAI PKBlockOffsets.db", "SAI CKBlocks.db", "SAI CKBlockOffsets.db");
+
         private StorageCompatibilityMode savedMode;
 
         @Before
@@ -470,6 +475,114 @@ public class FormatJANetworkStorageTest
                 if (ChunkCache.instance != null)
                     ChunkCache.instance.clear();
             }
+        }
+
+        /**
+         * A filter reads the pages of a whole key by three steps of a table with clustering columns and by two of another. If
+         * the token is read first, as by a ranked search, it takes one more.
+         */
+        @Test
+        public void testPagesOfKeyAreLoadedTogether() throws Throwable
+        {
+            testPagesOfKeyAreLoadedTogether("k, c", 3);
+            testPagesOfKeyAreLoadedTogether("k", 2);
+        }
+
+        private void testPagesOfKeyAreLoadedTogether(String key, int steps) throws Throwable
+        {
+            int rows = 2_000;
+            int rowsPerKey = key.equals("k") ? 1 : 10;
+            createTable("CREATE TABLE %s (k bigint, c bigint, v int, w int, body text, PRIMARY KEY (" + key + "))");
+            disableCompaction();
+            createIndex("CREATE INDEX ON %s (v) USING 'sai'");
+            createIndex("CREATE INDEX ON %s (w) USING 'sai'");
+            createIndex("CREATE INDEX ON %s (body) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            for (int i = 0; i < rows; i++)
+                execute("INSERT INTO %s (k, c, v, w, body) VALUES (?, ?, ?, ?, ?)", (long) i / rowsPerKey, (long) i, i, i, "word" + i);
+            flush();
+
+            NetworkFileSystem storage = NetworkStorageProvider.fileSystem();
+            // much longer than a thread takes to start a read
+            storage.setReadTime(NetworkFileSystem.Layer.SLOW, 100, TimeUnit.MILLISECONDS);
+            try
+            {
+                for (int i : new int[]{ 0, rows / 2, rows - 1 })
+                {
+                    Object[] row = row((long) i / rowsPerKey, (long) i);
+                    assertStepsOfKeys(steps, "SELECT k, c FROM %s WHERE v = " + i, row);
+                }
+                Object[] row = row((long) 777 / rowsPerKey, 777L);
+                // looks up the start of the token range first
+                assertStepsOfKeys(steps + 1, "SELECT k, c FROM %s WHERE v = 777 OR w = 777", row);
+                assertStepsOfKeys(steps + 1, "SELECT k, c FROM %s WHERE v >= 777 ORDER BY v LIMIT 1", row);
+                assertStepsOfKeys(steps + 1, "SELECT k, c FROM %s ORDER BY body BM25 OF 'word777' LIMIT 1", row);
+
+                assertEndsWhileKeysAreLoaded("SELECT k, c FROM %s WHERE v >= 0", rows);
+            }
+            finally
+            {
+                storage.setReadTime(NetworkFileSystem.Layer.SLOW, 0, TimeUnit.MILLISECONDS);
+            }
+        }
+
+        /**
+         * The query times out during its first read of a key file, as the other files are in the cache.
+         *
+         * @return the key files that it reads, in this order
+         */
+        private List<String> assertEndsWhileKeysAreLoaded(String query, int rows) throws Throwable
+        {
+            NetworkFileSystem storage = NetworkStorageProvider.fileSystem();
+            storage.setReadTime(NetworkFileSystem.Layer.SLOW, 0, TimeUnit.MILLISECONDS);
+            assertThat(execute(query).size()).isEqualTo(rows);
+            for (SSTableReader sstable : getCurrentColumnFamilyStore().getLiveSSTables())
+            {
+                for (IndexComponent component : IndexDescriptor.load(sstable, Collections.emptySet()).perSSTableComponents().all())
+                    ChunkCache.instance.invalidateFileNow(component.file());
+            }
+
+            long rangeTimeout = DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.MILLISECONDS);
+            long timeout = 2_000;
+            List<String> reads = Collections.synchronizedList(new ArrayList<>());
+            DatabaseDescriptor.setRangeRpcTimeout(timeout);
+            storage.failReadsWhen((kind, bytes) -> {
+                if (KEY_FILES.contains(kind))
+                {
+                    boolean isFirst = reads.isEmpty();
+                    reads.add(kind);
+                    if (isFirst)
+                        Uninterruptibles.sleepUninterruptibly(timeout, TimeUnit.MILLISECONDS);
+                }
+                return false;
+            });
+            try
+            {
+                assertThatThrownBy(() -> executeNet(query)).isInstanceOf(ReadTimeoutException.class);
+                // that no chunk is still in use is checked after each test
+                waitForAssert(() -> assertThat(Stage.READ.executor().getActiveTaskCount()).isZero());
+                assertThat(reads).isNotEmpty();
+                return reads;
+            }
+            finally
+            {
+                storage.failReadsWhen(null);
+                DatabaseDescriptor.setRangeRpcTimeout(rangeTimeout);
+            }
+        }
+
+        private void assertStepsOfKeys(int steps, String query, Object[] row) throws Throwable
+        {
+            StorageReads.Recording reads = NetworkStorageProvider.readsOf(() -> {
+                assertRows(execute(query), row);
+                return null;
+            });
+            List<StorageReads.Read> ofKeys = new ArrayList<>();
+            for (StorageReads.Read read : reads.reads())
+            {
+                if (KEY_FILES.contains(read.kind))
+                    ofKeys.add(read);
+            }
+            assertThat(StorageReads.inSequence(ofKeys)).as("%s: %s", query, reads).isBetween(1, steps);
         }
 
         @Test

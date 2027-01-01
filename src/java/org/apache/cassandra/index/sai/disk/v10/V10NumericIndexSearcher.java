@@ -392,13 +392,13 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         if (count <= rows.lastSegmentRow() && !isNearestCheaper(count, limit))
         {
             // the keys are read while the map is open
-            try (PrimaryKeyMap primaryKeyMap = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap())
+            try (PrimaryKeyMap primaryKeyMap = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap(context))
             {
                 List<PrimaryKey> keys = new ArrayList<>(count);
                 for (int row = rows.firstRow(); row <= rows.lastRow(); row++)
                 {
                     context.checkpointPeriodically(row - rows.firstRow());
-                    PrimaryKey key = primaryKeyMap.primaryKeyFromRowId(metadata.segmentRowIdOffset + row);
+                    PrimaryKey key = primaryKeyMap.loadedPrimaryKeyFromRowId(metadata.segmentRowIdOffset + row);
                     if (!key.isStaticRow())
                         keys.add(key);
                 }

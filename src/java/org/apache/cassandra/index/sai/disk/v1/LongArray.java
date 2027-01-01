@@ -37,6 +37,14 @@ public interface LongArray extends Closeable
      */
     long length();
 
+    /**
+     * @return where {@link #get} reads the value from the file, negative if it doesn't read the file or doesn't tell
+     */
+    default long positionOf(long idx)
+    {
+        return -1;
+    }
+
 
     /**
      * @param targetValue Value to look up.  Must not be smaller than previous value queried
@@ -90,6 +98,13 @@ public interface LongArray extends Closeable
         {
             open();
             return longArray.length();
+        }
+
+        @Override
+        public long positionOf(long idx)
+        {
+            open();
+            return longArray.positionOf(idx);
         }
 
         @Override

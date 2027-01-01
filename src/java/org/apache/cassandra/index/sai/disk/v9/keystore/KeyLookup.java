@@ -178,6 +178,18 @@ public class KeyLookup
          */
         int compareRawPointId(long target, ByteBuffer other);
 
+        /**
+         * @return where a seek to the target point id reads the offset of its block, negative if it doesn't read one
+         */
+        long positionOfBlockOffset(long target);
+
+        /**
+         * Reads the offset of the block.
+         *
+         * @return where a seek to the target point id starts to read keys, negative if it goes on from the current key
+         */
+        long positionOfBlock(long target);
+
         void close() throws IOException;
     }
 
@@ -209,6 +221,18 @@ public class KeyLookup
         public int compareRawPointId(long target, ByteBuffer other)
         {
             throw new IndexOutOfBoundsException(String.format(INDEX_OUT_OF_BOUNDS, target, 0));
+        }
+
+        @Override
+        public long positionOfBlockOffset(long target)
+        {
+            return -1;
+        }
+
+        @Override
+        public long positionOfBlock(long target)
+        {
+            return -1;
         }
 
         @Override
@@ -245,6 +269,10 @@ public class KeyLookup
         // The point id the cursor currently points to, -1 before the first lookup.
         private long currentPointId = -1;
         private long currentBlockIndex = -1;
+
+        // The block whose place was read last, and that place.
+        private long placedBlockIndex = -1;
+        private long blockPosition;
 
         IndexInputCursor()
         {
@@ -382,7 +410,7 @@ public class KeyLookup
         // Reset currentPointId and currentKey to be at the start of the block pointed to by currentBlockIndex.
         private void resetToCurrentBlock()
         {
-            seek(blockOffsets.get(currentBlockIndex) + keysFilePointer);
+            seek(positionOfBlockIndex(currentBlockIndex));
             currentPointId = currentBlockIndex << blockShift;
             readCurrentKey();
         }
@@ -516,6 +544,33 @@ public class KeyLookup
         {
             seekInternal(target);
             return FastByteOperations.compareUnsigned(currentKey.bytes, currentKey.offset, currentKey.length, other);
+        }
+
+        @Override
+        public long positionOfBlockOffset(long target)
+        {
+            return isInCurrentBlock(target) ? -1 : blockOffsets.positionOf(target >>> blockShift);
+        }
+
+        @Override
+        public long positionOfBlock(long target)
+        {
+            return isInCurrentBlock(target) ? -1 : positionOfBlockIndex(target >>> blockShift);
+        }
+
+        private long positionOfBlockIndex(long blockIndex)
+        {
+            if (blockIndex != placedBlockIndex)
+            {
+                blockPosition = blockOffsets.get(blockIndex) + keysFilePointer;
+                placedBlockIndex = blockIndex;
+            }
+            return blockPosition;
+        }
+
+        private boolean isInCurrentBlock(long target)
+        {
+            return target >>> blockShift == currentBlockIndex && target >= currentPointId;
         }
 
         @Override
