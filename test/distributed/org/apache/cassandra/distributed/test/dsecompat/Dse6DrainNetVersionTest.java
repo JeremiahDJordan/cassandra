@@ -101,10 +101,10 @@ public class Dse6DrainNetVersionTest extends TestBaseImpl
         String dseRelease = DseVersion.DSE_6_9_26.releaseVersion;
         cluster.get(1).runOnInstance(() -> Gossiper.runInGossipStageBlocking(() -> {
             EndpointState state = Gossiper.instance.getEndpointStateForEndpoint(InetAddressAndPort.getByAddress(node2));
-            // below the versions node 2 gossips: node 1 does not ask node 2 for them again
+            // above the versions node 2 gossips: a gossip message of node 2 that is still on its way does not replace them
             state.addApplicationState(ApplicationState.RELEASE_VERSION,
-                                      VersionedValue.unsafeMakeVersionedValue(dseRelease, 1));
-            state.addApplicationState(ApplicationState.NET_VERSION, VersionedValue.unsafeMakeVersionedValue("1536", 1));
+                                      VersionedValue.unsafeMakeVersionedValue(dseRelease, Integer.MAX_VALUE));
+            state.addApplicationState(ApplicationState.NET_VERSION, VersionedValue.unsafeMakeVersionedValue("1536", Integer.MAX_VALUE));
         }));
         cluster.filters().verbs(Verb.GOSSIP_DIGEST_SYN.id).from(1).to(2).drop();
         cluster.filters().verbs(Verb.GOSSIP_DIGEST_SYN.id).from(2).to(1).drop();
