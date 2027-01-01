@@ -28,7 +28,9 @@ import java.util.List;
 final class MatchingRows
 {
     /** So many rows of a list are marked in the time that it takes to test one. */
-    private static final int ROWS_MARKED_FOR_ONE_TESTED = 8;
+    private static final int ROWS_MARKED_FOR_ONE_TESTED = 16;
+    /** The same for the rows with words, which are looked for in several lists. */
+    private static final int ROWS_WITH_WORDS_MARKED_FOR_ONE_TESTED = 64;
     private static final int ROWS_TESTED_AT_ONCE = 1024;
 
     private final SegmentMatches leading;
@@ -44,7 +46,10 @@ final class MatchingRows
     {
         leading = matches.get(0);
         for (SegmentMatches match : matches.subList(1, matches.size()))
-            (match.costOfMarks() <= (double) ROWS_MARKED_FOR_ONE_TESTED * leading.count() ? marked : tested).add(match);
+        {
+            int rowsForOneTested = match.condition().hasWords() ? ROWS_WITH_WORDS_MARKED_FOR_ONE_TESTED : ROWS_MARKED_FOR_ONE_TESTED;
+            (match.costOfMarks() <= (double) rowsForOneTested * leading.count() ? marked : tested).add(match);
+        }
     }
 
     /**
