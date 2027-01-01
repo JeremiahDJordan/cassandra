@@ -66,6 +66,7 @@ import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.rows.Rows;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.IndexRegistry;
@@ -160,9 +161,9 @@ public class CQL3CasRequest implements CASRequest
         updates.add(new RowUpdate(clustering, stmt, options, timestamp, nowInSeconds));
     }
 
-    void addRangeDeletion(Slice slice, ModificationStatement stmt, QueryOptions options, long timestamp, long nowInSeconds)
+    void addRangeDeletion(Slice slice, ModificationStatement stmt, QueryOptions options, long nowInSeconds)
     {
-        rangeDeletions.add(new RangeDeletion(slice, stmt, options, timestamp, nowInSeconds));
+        rangeDeletions.add(new RangeDeletion(slice, stmt, options, nowInSeconds));
     }
 
     public void addNotExist(Clustering<?> clustering) throws InvalidRequestException
@@ -409,24 +410,39 @@ public class CQL3CasRequest implements CASRequest
         PartitionUpdate.Builder updateBuilder = new PartitionUpdate.Builder(metadata, key, updatedColumns(), conditions.size());
         long timeUuidNanos = 0;
         for (RowUpdate upd : updates)
-            timeUuidNanos = upd.applyUpdates(current, updateBuilder, clientState, ballot.msb(), timeUuidNanos);
+            timeUuidNanos = upd.applyUpdates(current, updateBuilder, clientState, ballot, timeUuidNanos);
         for (RangeDeletion upd : rangeDeletions)
-            upd.applyUpdates(current, updateBuilder, clientState);
+            upd.applyUpdates(current, updateBuilder, clientState, ballot);
 
         PartitionUpdate partitionUpdate = updateBuilder.build();
         IndexRegistry.obtain(metadata).validate(partitionUpdate, clientState);
 
-        return partitionUpdate;
+        return partitionUpdate.deletionInfo().isLive() ? partitionUpdate : withoutDeletedData(partitionUpdate);
+    }
+
+    /**
+     * Copies the update through its iterator, which leaves out the data that the partition and range deletions of the
+     * update cover. This must come before {@link PartitionUpdate.Builder#updateAllTimestamp}, which gives deletions an
+     * older timestamp than the data.
+     */
+    private static PartitionUpdate withoutDeletedData(PartitionUpdate update)
+    {
+        try (UnfilteredRowIterator iterator = update.unfilteredIterator())
+        {
+            return PartitionUpdate.fromIterator(iterator, ColumnFilter.all(update.metadata()));
+        }
     }
 
     private static class CASUpdateBuilder extends RowUpdateBuilder implements PartialFunctionContext
     {
+        final long nowMicros;
         final long timeUuidMsb;
         long timeUuidNanos;
 
-        public CASUpdateBuilder(TableMetadata metadata, ClientState state, QueryOptions options, long timestamp, long nowInSec, int ttl, Map<DecoratedKey, Partition> prefetchedRows, long timeUuidMsb, long timeUuidNanos) throws InvalidRequestException
+        public CASUpdateBuilder(TableMetadata metadata, ClientState state, QueryOptions options, long timestamp, long nowInSec, int ttl, Map<DecoratedKey, Partition> prefetchedRows, long nowMicros, long timeUuidMsb, long timeUuidNanos) throws InvalidRequestException
         {
             super(metadata, state, options, timestamp, nowInSec, ttl, prefetchedRows);
+            this.nowMicros = nowMicros;
             this.timeUuidMsb = timeUuidMsb;
             this.timeUuidNanos = timeUuidNanos;
         }
@@ -438,7 +454,7 @@ public class CQL3CasRequest implements CASRequest
 
         public long nowMicros()
         {
-            return timestamp;
+            return nowMicros;
         }
     }
 
@@ -465,12 +481,12 @@ public class CQL3CasRequest implements CASRequest
             this.nowInSeconds = nowInSeconds;
         }
 
-        long applyUpdates(FilteredPartition current, PartitionUpdate.Builder updateBuilder, ClientState state, long timeUuidMsb, long timeUuidNanos)
+        long applyUpdates(FilteredPartition current, PartitionUpdate.Builder updateBuilder, ClientState state, Ballot ballot, long timeUuidNanos)
         {
             Map<DecoratedKey, Partition> map = stmt.requiresRead() ? Collections.singletonMap(key, current) : null;
             CASUpdateBuilder params =
-                new CASUpdateBuilder(metadata, state, options, timestamp, nowInSeconds,
-                                     stmt.getTimeToLive(options), map, timeUuidMsb, timeUuidNanos);
+                new CASUpdateBuilder(metadata, state, options, ballot.unixMicros(), nowInSeconds,
+                                     stmt.getTimeToLive(options), map, timestamp, ballot.msb(), timeUuidNanos);
             stmt.addUpdateForKey(updateBuilder, clustering, params);
             return params.timeUuidNanos;
         }
@@ -481,19 +497,17 @@ public class CQL3CasRequest implements CASRequest
         private final Slice slice;
         private final ModificationStatement stmt;
         private final QueryOptions options;
-        private final long timestamp;
         private final long nowInSeconds;
 
-        private RangeDeletion(Slice slice, ModificationStatement stmt, QueryOptions options, long timestamp, long nowInSeconds)
+        private RangeDeletion(Slice slice, ModificationStatement stmt, QueryOptions options, long nowInSeconds)
         {
             this.slice = slice;
             this.stmt = stmt;
             this.options = options;
-            this.timestamp = timestamp;
             this.nowInSeconds = nowInSeconds;
         }
 
-        void applyUpdates(FilteredPartition current, PartitionUpdate.Builder updateBuilder, ClientState state)
+        void applyUpdates(FilteredPartition current, PartitionUpdate.Builder updateBuilder, ClientState state, Ballot ballot)
         {
             // No slice statements currently require a read, but this maintains consistency with RowUpdate, and future proofs us
             Map<DecoratedKey, Partition> map = stmt.requiresRead() ? Collections.singletonMap(key, current) : null;
@@ -501,7 +515,7 @@ public class CQL3CasRequest implements CASRequest
                 new NoTimeRowUpdateBuilder(metadata,
                                            state,
                                            options,
-                                           timestamp,
+                                           ballot.unixMicros(),
                                            nowInSeconds,
                                            stmt.getTimeToLive(options),
                                            map);
