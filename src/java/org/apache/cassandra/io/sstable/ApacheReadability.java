@@ -79,7 +79,8 @@ public final class ApacheReadability
         List<String> names = new ArrayList<>();
         for (Component component : components)
         {
-            if (!Version.isApacheComponentFileName(component.name) && Version.tryParseFileName(component.name).isPresent())
+            // by the name, as a later release can have written it in a version this node doesn't know
+            if (component.name.startsWith(Version.SAI_DESCRIPTOR) && !Version.isApacheComponentFileName(component.name))
                 names.add(component.name);
         }
         return names;

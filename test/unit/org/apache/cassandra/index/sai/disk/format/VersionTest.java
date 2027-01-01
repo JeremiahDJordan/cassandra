@@ -205,6 +205,9 @@ public class VersionTest
         assertThat(Version.tryParseFileName("filemame-SAI_.db")).isEmpty();
         assertThat(Version.tryParseFileName("filemame-SAI.db")).isEmpty();
         assertThat(Version.tryParseFileName("filemame-SAI+foo.db")).isEmpty();
+        assertThat(Version.tryParseFileName("filename-SAI+zz+GroupMeta.db")).isEmpty();
+        assertThat(Version.tryParseFileName("filename-SAI+zz+42+saiIndex+TermsData.db")).isEmpty();
+        assertThat(Version.tryParseFileName("filename-SAI+" + Version.JA + "+two+saiIndex+TermsData.db")).isEmpty();
     }
 
     @Test

@@ -1328,7 +1328,7 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
         Set<Component> listed = new HashSet<>();
         for (Component component : sstable.components())
         {
-            Optional<Version.ParsedFileName> parsed = StorageAttachedIndex.tryParseFileName(component.name, context);
+            Optional<Version.ParsedFileName> parsed = Version.tryParseFileName(component.name);
             if (parsed.isPresent() && context.getIndexName().equals(parsed.get().indexName)
                 && (!parsed.get().buildId.version().isApache() || Version.writesApacheFormat()))
                 listed.add(component);

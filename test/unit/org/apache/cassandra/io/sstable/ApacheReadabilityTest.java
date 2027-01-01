@@ -16,6 +16,9 @@
 
 package org.apache.cassandra.io.sstable;
 
+import java.util.LinkedHashSet;
+import java.util.Set;
+
 import com.google.common.collect.ImmutableSet;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -45,5 +48,15 @@ public class ApacheReadabilityTest
         assertThat(ApacheReadability.unreadable(BigFormat.getInstance().getVersion("oa"), ImmutableSet.of(Components.DATA, Components.DIGEST_CRC32C), null))
         .containsExactly("checksum type CRC32C");
         assertThat(ApacheReadability.unreadable(BigFormat.getInstance().getVersion("oa"), ImmutableSet.of(Components.DATA), null)).isEmpty();
+    }
+
+    @Test
+    public void testDataStaxSAIComponents()
+    {
+        Set<Component> components = new LinkedHashSet<>();
+        for (String name : new String[]{ "SAI+aa+GroupComplete.db", "SAI+aa+idx+TermsData.db", "SAI+ec+GroupMeta.db", "SAI+zz+1+idx+TermsData.db" })
+            components.add(Components.Types.CUSTOM.createComponent(name));
+        components.add(Components.DATA);
+        assertThat(ApacheReadability.dataStaxSAIComponents(components)).containsExactly("SAI+ec+GroupMeta.db", "SAI+zz+1+idx+TermsData.db");
     }
 }

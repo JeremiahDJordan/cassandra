@@ -16,12 +16,15 @@
 
 package org.apache.cassandra.index.sai;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
+import com.google.common.collect.Iterables;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -33,12 +36,15 @@ import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -117,6 +123,42 @@ public class MissingIndexOnAddedSSTablesTest extends SAITester
         assertThat(execute("SELECT k FROM %s WHERE v = 1")).hasSize(ROWS / 2);
         if (existingIndex)
             assertThat(execute("SELECT k FROM %s WHERE w = 0")).hasSize(ROWS / 2);
+    }
+
+    /**
+     * A node that goes back to an older release builds the index instead of those files again.
+     */
+    @Test
+    public void testFilesOfUnknownVersionAreIgnored() throws Throwable
+    {
+        for (boolean hasTOC : new boolean[]{ true, false })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, w int)");
+            disableCompaction();
+            createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
+            writeRows(0);
+            flush();
+            SSTableReader sstable = Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+            String version = "SAI+" + Version.current(KEYSPACE) + '+';
+            int renamed = 0;
+            for (File file : sstable.descriptor.directory.tryList())
+            {
+                if (!file.name().contains(version))
+                    continue;
+                file.move(new File(sstable.descriptor.directory, file.name().replace(version, "SAI+zz+")));
+                renamed++;
+            }
+            assertThat(renamed).isPositive();
+            Path toc = sstable.descriptor.fileFor(SSTableFormat.Components.TOC).toPath();
+            Files.writeString(toc, Files.readString(toc).replace(version, "SAI+zz+"));
+            sstable.reloadComponentsFromTOC(getCurrentColumnFamilyStore().getTracker());
+            if (!hasTOC)
+                Files.delete(toc);
+
+            simulateNodeRestart();
+            waitForTableIndexesQueryable();
+            assertThat(execute("SELECT k FROM %s WHERE v = 0")).hasSize(ROWS / 2);
+        }
     }
 
     /**

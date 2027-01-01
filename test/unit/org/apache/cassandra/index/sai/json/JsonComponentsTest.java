@@ -23,6 +23,7 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -254,6 +255,36 @@ public class JsonComponentsTest extends JsonSAITester
         createJsonIndex(index);
         assertGeneration(index, 6);
         assertThat(found(index)).isEqualTo(10);
+    }
+
+    /**
+     * As a later release would have written them. They don't stop the index from being built and go with the SSTable.
+     */
+    @Test
+    public void testFilesOfUnknownVersion() throws Exception
+    {
+        createTableWithOrdinaryIndex();
+        String index = createJsonIndex("docs_" + currentTable());
+        write(10);
+        flush();
+        SSTableReader sstable = sstable();
+        String version = "SAI+" + build(index, sstable).version() + '+';
+        for (Component component : sstable.components())
+        {
+            if (component.name.startsWith(version) && component.name.contains('+' + index + '+'))
+                Files.move(sstable.descriptor.fileFor(component).toPath(), sstable.descriptor.fileFor(new Component(component.type, component.name.replace(version, "SAI+zz+"))).toPath());
+        }
+        Path toc = sstable.descriptor.fileFor(SSTableFormat.Components.TOC).toPath();
+        List<String> lines = new ArrayList<>(Files.readAllLines(toc));
+        lines.replaceAll(line -> line.contains('+' + index + '+') ? line.replace(version, "SAI+zz+") : line);
+        Files.write(toc, lines);
+        sstable.reloadComponentsFromTOC(getCurrentColumnFamilyStore().getTracker());
+        rebuild(index);
+        assertThat(found(index)).isEqualTo(10);
+        compact();
+        LifecycleTransaction.waitForDeletions();
+        assertThat(found(index)).isEqualTo(10);
+        waitForAssert(() -> assertThat(sstable.descriptor.directory.tryListNames((directory, name) -> name.contains("SAI+zz+"))).isEmpty());
     }
 
     @Test

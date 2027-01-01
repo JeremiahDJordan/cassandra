@@ -20,6 +20,7 @@ package org.apache.cassandra.index.sai.disk.format;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -58,6 +59,7 @@ import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -71,6 +73,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 public class Version implements Comparable<Version>
 {
     private static final Logger LOGGER = LoggerFactory.getLogger(Version.class);
+    private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(LOGGER, 1, TimeUnit.MINUTES);
     // 6.8 formats
     public static final Version AA = new Version("aa", V1OnDiskFormat.instance, Version::aaFileNameFormat);
     // Stargazer
@@ -152,11 +155,20 @@ public class Version implements Comparable<Version>
     {
         checkArgument(input != null);
         checkArgument(input.length() == 2);
-        for (Version v : ALL) {
-            if (input.equals(v.version))
-                return v;
+        Version version = find(input);
+        if (version == null)
+            throw new IllegalArgumentException("Unrecognized SAI version string " + input);
+        return version;
+    }
+
+    private static @Nullable Version find(String name)
+    {
+        for (Version version : ALL)
+        {
+            if (name.equals(version.version))
+                return version;
         }
-        throw new IllegalArgumentException("Unrecognized SAI version string " + input);
+        return null;
     }
 
     /**
@@ -675,7 +687,12 @@ public class Version implements Comparable<Version>
         if (splits.length < 2 || splits.length > 4)
             return Optional.empty();
 
-        Version version = parse(splits[0]);
+        Version version = find(splits[0]);
+        if (version == null)
+        {
+            noSpamLogger.warn("Ignoring SAI file {}, as its version {} is unknown. A later release can have written it", componentStr, splits[0]);
+            return Optional.empty();
+        }
         IndexComponentType indexComponentType = IndexComponentType.fromRepresentation(splits[splits.length - 1]);
 
         int generation = 0;
@@ -685,7 +702,9 @@ public class Version implements Comparable<Version>
             // If we have 4 parts, then we know we have both the generation and index name. If we have 3
             // however, it means we have either one, but we don't know which, so we check if the additional
             // part is a number or not to distinguish.
-            boolean hasGeneration = splits.length == 4 || GENERATION_PATTERN.matcher(splits[1]).matches();
+            boolean hasGeneration = GENERATION_PATTERN.matcher(splits[1]).matches();
+            if (splits.length == 4 && !hasGeneration)
+                return Optional.empty();
             boolean hasIndexName = splits.length == 4 || !hasGeneration;
             if (hasGeneration)
                 generation = Integer.parseInt(splits[1]);

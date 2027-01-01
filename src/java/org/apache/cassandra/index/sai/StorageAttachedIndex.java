@@ -1053,7 +1053,7 @@ public class StorageAttachedIndex implements AttachedIndex
         Set<ComponentsBuildId> builds = new HashSet<>();
         for (Component component : sstable.components())
         {
-            Optional<Version.ParsedFileName> parsed = tryParseFileName(component.name, indexContext);
+            Optional<Version.ParsedFileName> parsed = Version.tryParseFileName(component.name);
             // Apache Cassandra's are discarded by StorageAttachedIndexGroup#discardApacheIndexComponents
             if (parsed.isEmpty() || !name.equals(parsed.get().indexName) || parsed.get().buildId.version().isApache())
                 continue;
@@ -1062,7 +1062,7 @@ public class StorageAttachedIndex implements AttachedIndex
         }
         for (String file : filesOnDisk)
         {
-            Optional<Version.ParsedFileName> parsed = tryParseFileName(file, indexContext);
+            Optional<Version.ParsedFileName> parsed = Version.tryParseFileName(file);
             if (parsed.isPresent() && name.equals(parsed.get().indexName) && !parsed.get().buildId.version().isApache())
                 builds.add(parsed.get().buildId);
         }
@@ -1146,23 +1146,6 @@ public class StorageAttachedIndex implements AttachedIndex
         finally
         {
             ref.release();
-        }
-    }
-
-    /**
-     * @return the parsed SAI file name, or empty if it isn't one, or is of a version this node doesn't know, which
-     * index discovery doesn't read either
-     */
-    static Optional<Version.ParsedFileName> tryParseFileName(String name, IndexContext context)
-    {
-        try
-        {
-            return Version.tryParseFileName(name);
-        }
-        catch (IllegalArgumentException e)
-        {
-            logger.warn(context.logMessage("Ignoring SAI file {}: {}"), name, e.getMessage());
-            return Optional.empty();
         }
     }
 
