@@ -33,6 +33,9 @@ import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
 import org.agrona.collections.IntArrayList;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.RowPurger;
 import org.apache.cassandra.index.json.query.ArrayWays;
 import org.apache.cassandra.index.sai.disk.json.PatternMatches;
@@ -95,6 +98,9 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
     private final List<AbstractBounds<PartitionPosition>> ranges;
     @Nullable
     private final PageLimit supplied;
+    /** That a search has open, which counts for the metrics, {@code null} for one of its own. */
+    @Nullable
+    private final JsonIndexView given;
     private final int[] batch = new int[1024];
     private OptionalLong result = OptionalLong.empty();
     private int read;
@@ -104,7 +110,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
     private long bytesHeld;
 
     private JsonCount(JsonIndexGroup group, TableMetadata table, PartitionRangeReadCommand command, JsonExpression expression,
-                      @Nullable ReadExecutionController local, List<AbstractBounds<PartitionPosition>> ranges, @Nullable PageLimit supplied)
+                      @Nullable ReadExecutionController local, List<AbstractBounds<PartitionPosition>> ranges, @Nullable PageLimit supplied, @Nullable JsonIndexView given)
     {
         this.group = group;
         this.table = table;
@@ -113,6 +119,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         this.local = local;
         this.ranges = ranges;
         this.supplied = supplied;
+        this.given = given;
     }
 
     static OptionalLong tryCount(JsonIndexGroup group, PartitionRangeReadCommand command, JsonExpression expression,
@@ -135,7 +142,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             StorageProxy.checkRangeReadGates(command);
             return StatisticsRound.count(copy, consistency, requestTime, read);
         }
-        JsonCount count = new JsonCount(group, table, copy, expression, local, List.of(command.dataRange().keyRange()), null);
+        JsonCount count = new JsonCount(group, table, copy, expression, local, List.of(command.dataRange().keyRange()), null, null);
         StorageAttachedIndexQueryPlan.runCount(count, group.cfs, null, copy, consistency, requestTime);
         return count.result;
     }
@@ -143,11 +150,20 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
     static OptionalLong countRanges(JsonIndexGroup group, PartitionRangeReadCommand command, JsonExpression expression,
                                     List<AbstractBounds<PartitionPosition>> ranges, PageLimit work)
     {
+        return countRanges(group, command, expression, ranges, work, null);
+    }
+
+    /**
+     * @param given the view of a search of the same ranges, {@code null} for a new one
+     */
+    static OptionalLong countRanges(JsonIndexGroup group, PartitionRangeReadCommand command, JsonExpression expression,
+                                    List<AbstractBounds<PartitionPosition>> ranges, PageLimit work, @Nullable JsonIndexView given)
+    {
         TableMetadata table = group.cfs.metadata();
         String reason = reasonToRead(group, table, command, expression);
         if (reason != null)
             return readInstead(group, reason);
-        JsonCount count = new JsonCount(group, table, command, expression, null, ranges, work);
+        JsonCount count = new JsonCount(group, table, command, expression, null, ranges, work, given);
         StorageAttachedIndexQueryPlan.runCount(count, group.cfs, null, command, null, Dispatcher.RequestTime.forImmediateExecution());
         return count.result;
     }
@@ -182,6 +198,14 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
     protected boolean isComplete()
     {
         return result.isPresent();
+    }
+
+    /**
+     * As {@link JsonIndexGroup#viewForComparison} tests it, which would wait.
+     */
+    private boolean canCompareMemtables(JsonIndexView view)
+    {
+        return group.cfs.getTracker().getView().liveMemtables.size() <= 1 && view.canCompareMemtables();
     }
 
     private boolean isQueryable()
@@ -227,15 +251,16 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             JsonIndexView opened;
             try
             {
-                opened = group.viewForComparison(ranges, true, work, wait);
+                opened = given == null ? group.viewForComparison(ranges, true, work, wait) : canCompareMemtables(given) ? given : null;
             }
             catch (IllegalStateException | IndexNotAvailableException e)
             {
                 readInstead(group, "the index view is unavailable");
                 return;
             }
-            try (JsonIndexView view = opened)
+            try (JsonIndexView own = given == null ? opened : null)
             {
+                JsonIndexView view = opened;
                 if (view == null)
                 {
                     readInstead(group, "a memtable switch is waiting for writes");
@@ -297,7 +322,9 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         }
         finally
         {
-            if (failed || result.isPresent() || command.isAborted())
+            if (given != null)
+                Tracing.trace("The count took {} steps", limit.stepsOfSearch());
+            else if (failed || result.isPresent() || command.isAborted())
                 group.index.onSearchEnd(new SearchCounts(nanoTime() - start, sstables, read, result.orElse(0), limit.stepsOfSearch(), command.isAborted()));
             else
                 group.onCountGivenUp(limit.stepsOfSearch());
@@ -531,8 +558,16 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                 work.spend(SearchSteps.ROW_READ);
                 return new Entry(keys.next(), null);
             }
+
+            @Override
+            @Nullable
+            protected ImmutableBTreePartition readCounted(SinglePartitionReadCommand read)
+            {
+                return given == null ? null : supplied.read(read);
+            }
         };
-        try (PartitionIterator partitions = UnfilteredPartitionIterators.filter(command.countAsRead(rows, merged -> command.withoutPurgeableTombstones(merged, group.cfs, controller)), command.nowInSec()))
+        UnfilteredPartitionIterator counted = given != null ? rows : command.countAsRead(rows, merged -> command.withoutPurgeableTombstones(merged, group.cfs, controller));
+        try (PartitionIterator partitions = UnfilteredPartitionIterators.filter(counted, command.nowInSec()))
         {
             while (partitions.hasNext())
             {
@@ -549,7 +584,8 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         finally
         {
             read += rows.rowsRead();
-            work.countRowsRead(rows.rowsRead());
+            if (given == null)
+                work.countRowsRead(rows.rowsRead());
         }
         return found;
     }

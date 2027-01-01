@@ -4356,7 +4356,15 @@ public class RowFilter
         {
         }
 
-        /** The expression without the order of the rows, when it is the only restriction of the filter. */
+        /**
+         * @return whether the number of all rows that match is wanted with the first page of the result
+         */
+        public boolean tracksTotal()
+        {
+            return false;
+        }
+
+        /** The expression without the order of the rows and the number of all, when it is the only restriction of the filter. */
         protected CustomExpression withoutOrder()
         {
             return this;

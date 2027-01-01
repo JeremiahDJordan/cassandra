@@ -90,6 +90,7 @@ public final class QueryExpressionParser
 
     private static final String VECTOR = "$vector";
     private static final String CANDIDATES = "candidates";
+    static final String TRACK_TOTAL_HITS = "track_total_hits";
 
     /** Reserved keys that this release does not support. */
     private static final Map<String, String> UNSUPPORTED_KEYS = Map.of("degraded", "degraded reads",
@@ -216,6 +217,7 @@ public final class QueryExpressionParser
         ObjectValue rawFilter = null;
         SortOrder sort = null;
         int candidates = 0;
+        boolean tracksTotal = false;
         for (int i = 0; i < root.size(); i++)
         {
             String key = root.name(i);
@@ -233,6 +235,9 @@ public final class QueryExpressionParser
                 case CANDIDATES:
                     candidates = parseCandidates(value, path);
                     break;
+                case TRACK_TOTAL_HITS:
+                    tracksTotal = booleanValue(value, path);
+                    break;
                 default:
                     if (UNSUPPORTED_KEYS.containsKey(key))
                         throw unsupported(UNSUPPORTED_KEYS.get(key), path);
@@ -245,7 +250,7 @@ public final class QueryExpressionParser
                 throw InvalidExpressionException.at(ValuePath.ROOT.member(CANDIDATES), "Only a sort by " + VECTOR + " has candidates");
             sort = new SortOrder(sort.vector(), candidates);
         }
-        return new QueryExpression(filter, rawFilter, sort, idPath, idConditions, idConditionPaths, maxNumberLength);
+        return new QueryExpression(filter, rawFilter, sort, idPath, idConditions, idConditionPaths, maxNumberLength, tracksTotal);
     }
 
     /**

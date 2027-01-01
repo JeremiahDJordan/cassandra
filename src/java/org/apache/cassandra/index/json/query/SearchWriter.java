@@ -313,6 +313,14 @@ public final class SearchWriter
      */
     public static ByteBuffer expression(@Nullable String filter, @Nullable String sort)
     {
-        return ByteBufferUtil.bytes(object("filter", filter, "sort", sort));
+        return expression(filter, sort, false);
+    }
+
+    /**
+     * @param tracksTotal whether the number of all matches is wanted with the first page
+     */
+    public static ByteBuffer expression(@Nullable String filter, @Nullable String sort, boolean tracksTotal)
+    {
+        return ByteBufferUtil.bytes(object("filter", filter, "sort", sort, QueryExpressionParser.TRACK_TOTAL_HITS, tracksTotal ? "true" : null));
     }
 }

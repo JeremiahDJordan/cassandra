@@ -38,6 +38,7 @@ public final class QueryExpression
     private final List<Filter.Condition> idConditions;
     private final List<ValuePath> idConditionPaths;
     private final int maxNumberLength;
+    private final boolean tracksTotal;
 
     /**
      * @param rawFilter the original {@code filter} object as parsed from the expression, or {@code null} when absent
@@ -46,6 +47,7 @@ public final class QueryExpression
      * @param idConditions kept, and must not change
      * @param idConditionPaths the place of the operand of each of them; kept, and must not change
      * @param maxNumberLength the characters above which a number is unrepresentable, with which it was parsed
+     * @param tracksTotal whether the number of all matches is wanted with the first page
      */
     QueryExpression(Filter filter,
                     @Nullable ObjectValue rawFilter,
@@ -53,7 +55,8 @@ public final class QueryExpression
                     @Nullable ValuePath idPath,
                     List<Filter.Condition> idConditions,
                     List<ValuePath> idConditionPaths,
-                    int maxNumberLength)
+                    int maxNumberLength,
+                    boolean tracksTotal)
     {
         this.filter = filter;
         this.rawFilter = rawFilter;
@@ -62,11 +65,12 @@ public final class QueryExpression
         this.idConditions = Collections.unmodifiableList(idConditions);
         this.idConditionPaths = idConditionPaths;
         this.maxNumberLength = maxNumberLength;
+        this.tracksTotal = tracksTotal;
     }
 
     QueryExpression withFirstOfSort()
     {
-        return new QueryExpression(filter, rawFilter, sort.onlyFirst(), idPath, idConditions, idConditionPaths, maxNumberLength);
+        return new QueryExpression(filter, rawFilter, sort.onlyFirst(), idPath, idConditions, idConditionPaths, maxNumberLength, tracksTotal);
     }
 
     /**
@@ -74,7 +78,7 @@ public final class QueryExpression
      */
     public QueryExpression withFilter(Filter filter)
     {
-        return new QueryExpression(filter, rawFilter, sort, idPath, idConditions, idConditionPaths, maxNumberLength);
+        return new QueryExpression(filter, rawFilter, sort, idPath, idConditions, idConditionPaths, maxNumberLength, tracksTotal);
     }
 
     /**
@@ -107,6 +111,14 @@ public final class QueryExpression
     public SortOrder sort()
     {
         return sort;
+    }
+
+    /**
+     * @return whether the number of all rows that match is wanted with the first page
+     */
+    public boolean tracksTotal()
+    {
+        return tracksTotal;
     }
 
     /**

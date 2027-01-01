@@ -40,7 +40,9 @@ import org.apache.cassandra.db.EmptyIterators;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -129,7 +131,7 @@ final class JsonIndexSearcher implements Index.Searcher
             // most of the work can be done before the first row is found
             SearchLimit work = limit.withCheck(executionController::checkForCancellation);
             view = group.view(ranges, true, work);
-            Rows rows = new Rows(view, ranges, limit, work, executionController, started);
+            Rows rows = new Rows(view, ranges, null, limit, work, executionController, started, false);
             return Transformation.apply(rows, new MatchCounter(rows));
         }
         catch (IOException e)
@@ -142,6 +144,18 @@ final class JsonIndexSearcher implements Index.Searcher
             endFailed(started, view, limit);
             throw t;
         }
+    }
+
+    /**
+     * The rows for another search, which has opened the view and closes it.
+     *
+     * @param after the key that they come after, {@code null} for all in the ranges
+     */
+    UnfilteredPartitionIterator searchIn(JsonIndexView view, List<AbstractBounds<PartitionPosition>> ranges, @Nullable RowKey after, PageLimit limit,
+                                         ReadExecutionController executionController) throws IOException
+    {
+        Rows rows = new Rows(view, ranges, after, limit, limit.withCheck(executionController::checkForCancellation), executionController, nanoTime(), true);
+        return Transformation.apply(rows, new MatchCounter(rows));
     }
 
     private void endFailed(long started, @Nullable JsonIndexView view, PageLimit limit)
@@ -199,6 +213,8 @@ final class JsonIndexSearcher implements Index.Searcher
         private Hits hits;
         private final ReadExecutionController executionController;
         private final long started;
+        /** Whether another search has the view, and counts for the metrics. */
+        private final boolean isPart;
         /** Those that match. */
         private int found;
         /** Of the last hit. */
@@ -206,8 +222,8 @@ final class JsonIndexSearcher implements Index.Searcher
         private RowKey last;
         private boolean isClosed;
 
-        private Rows(JsonIndexView view, List<AbstractBounds<PartitionPosition>> ranges, PageLimit limit, SearchLimit work,
-                     ReadExecutionController executionController, long started) throws IOException
+        private Rows(JsonIndexView view, List<AbstractBounds<PartitionPosition>> ranges, @Nullable RowKey after, PageLimit limit, SearchLimit work,
+                     ReadExecutionController executionController, long started, boolean isPart) throws IOException
         {
             super(cfs, command, executionController);
             this.view = view;
@@ -216,9 +232,10 @@ final class JsonIndexSearcher implements Index.Searcher
             this.ranges = ranges;
             this.limit = limit;
             this.work = work;
-            this.hits = hitsAfter(beforeFirst());
+            this.hits = hitsAfter(after != null ? after : beforeFirst());
             this.executionController = executionController;
             this.started = started;
+            this.isPart = isPart;
         }
 
         /**
@@ -236,6 +253,13 @@ final class JsonIndexSearcher implements Index.Searcher
             Slices slices = command.clusteringIndexFilter(key).getSlices(metadata());
             ClusteringBound<?> start = slices.isEmpty() ? ClusteringBound.BOTTOM : slices.get(0).start();
             return start.isBottom() ? null : RowKey.ofBytes(key, RowKey.bytesOf(start, metadata().comparator));
+        }
+
+        @Override
+        @Nullable
+        protected ImmutableBTreePartition readCounted(SinglePartitionReadCommand read)
+        {
+            return isPart ? limit.read(read) : null;
         }
 
         private Hits hitsAfter(@Nullable RowKey key) throws IOException
@@ -274,6 +298,11 @@ final class JsonIndexSearcher implements Index.Searcher
                 return;
             isClosed = true;
             super.close();
+            if (isPart)
+            {
+                FileUtils.closeQuietly(hits);
+                return;
+            }
             int sstables = view.segments().size();
             FileUtils.closeQuietly(hits, view);
             onSearchEnd(started, sstables, rowsRead(), found, limit);
