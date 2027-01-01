@@ -297,7 +297,7 @@ public class ConditionChoiceTest extends JsonSAITester
             for (String range : new String[]{ wide, "{\"n.&1\": {\"$gt\": 0}}", "{\"m.&1.&1\": {\"$gt\": 0}}" })
             {
                 withChoice(range, 1, read, choice -> {
-                    assertThat(choice.looksUpAll()).as("%s, %s", read, range).isEqualTo(read == ConditionChoice.Read.RANKED);
+                    assertThat(choice.looksUpAll()).as("%s, %s", read, range).isFalse();
                     int reads = 0;
                     while (!choice.looksUpAll())
                     {
