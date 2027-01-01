@@ -27,8 +27,10 @@ import org.junit.runners.Parameterized;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -37,6 +39,7 @@ import org.apache.cassandra.service.paxos.Commit;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 
 /**
@@ -107,5 +110,15 @@ public class PartitionUpdateUpdatedTimestampsStatsTest
         PartitionUpdate deletion = partitionUpdateFactory.fullPartitionDelete(metadata, partitionKey, 2000, FBUtilities.nowInSeconds());
         Commit.Proposal proposal = Commit.Proposal.of(ballot(3000), deletion);
         assertFalse(proposal.isReproposalOf(committed));
+    }
+
+    @Test
+    public void testStatsOfBuiltPartitionDeletion()
+    {
+        PartitionUpdate.Builder builder = partitionUpdateFactory.builder(metadata, partitionKey, metadata.regularAndStaticColumns(), 1);
+        builder.addPartitionDeletion(DeletionTime.build(2000, 1));
+        EncodingStats stats = builder.build().stats();
+        assertEquals(2000, stats.minTimestamp);
+        assertEquals(1, stats.minLocalDeletionTime);
     }
 }
