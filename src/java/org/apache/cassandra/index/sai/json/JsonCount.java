@@ -238,11 +238,6 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             boolean needsView = !areMerged && ArrayWays.areIn(filter);
             FilterConditions conditions = needsView ? null : new FilterConditions(areMerged ? group.index.withWays(filter, null, work) : filter, group.index.patternPaths(),
                                                                                   areMerged ? group.index : null, work, cut);
-            if (areMerged && !cut.isEmpty())
-            {
-                readInstead(group, "the lists alone cannot decide the filter");
-                return;
-            }
             if (!needsView && !(areMerged ? conditions.canBeCounted() : conditions.isExact()))
             {
                 readInstead(group, "the lists cannot decide the filter");
@@ -289,6 +284,11 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                         readInstead(group, "the lists cannot decide the filter");
                         return;
                     }
+                }
+                if (areMerged && hasAny(view, cut, work))
+                {
+                    readInstead(group, "the lists alone cannot decide the filter");
+                    return;
                 }
                 List<SegmentCondition> wanted = FilterConditions.orAnyDocument(conditions.conditions);
                 // otherwise the search has used them
@@ -339,6 +339,33 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             else
                 group.onCountGivenUp(limit.stepsOfSearch());
         }
+    }
+
+    /**
+     * @return whether a row, or a part of one, matches one of the conditions
+     */
+    private boolean hasAny(JsonIndexView view, List<SegmentCondition> conditions, SearchLimit work) throws IOException
+    {
+        if (conditions.isEmpty())
+            return false;
+        List<SegmentCondition> any = List.of(conditions.size() == 1 ? conditions.get(0) : SegmentCondition.union(conditions));
+        for (Segment segment : view.segments())
+        {
+            int[] runs = segment.rowsIn(group.cfs, work);
+            if (runs.length == 0)
+                continue;
+            try (RowSearch search = RowSearch.open(segment.reader, segment, any, runs, true, work))
+            {
+                if (search.nextMatches(batch) > 0)
+                    return true;
+            }
+        }
+        for (int i = 0; i < view.shards().size(); i++)
+        {
+            if (view.shards().get(i).end > 0 && !view.searchedShard(i).rows(any, true, work).isEmpty())
+                return true;
+        }
+        return false;
     }
 
     /** A warm count needs no estimate. Otherwise begin with a few lookups and spend up to half the estimated read cost. */

@@ -46,6 +46,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.JsonCQLTester;
+import org.apache.cassandra.index.sai.disk.json.PatternWalks;
 import org.apache.cassandra.index.sai.geo.GeoUtils;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
@@ -149,6 +150,69 @@ public class DocumentPathsTest extends JsonCQLTester
             assertFinds("collection_count(doc.tags) >= -1", "walk", "maps", "odd");
             assertFinds("doc.key = 5b6962dd-3f90-4c93-8f61-eabfa4a803e2", "odd");
             assertFinds("doc.at = (timestamp) 1700000000000", "odd");
+        });
+    }
+
+    private void assertFilterFinds(String filter, String... expected)
+    {
+        String search = "{\"filter\": " + filter + '}';
+        List<String> ids = new ArrayList<>();
+        for (UntypedResultSet.Row row : executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?)", search))
+            ids.add(row.getString("id"));
+        assertThat(ids).as(filter).containsExactlyInAnyOrder(expected);
+        assertThat(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", search).one().getLong("count")).as(filter).isEqualTo(expected.length);
+    }
+
+    /**
+     * Some documents have a string at the path and others an array, and more match than the strings that match are kept for.
+     */
+    @Test
+    public void testPatternsOnStringsAndElements() throws Throwable
+    {
+        // longer than its key
+        String cut = "jav" + "x".repeat(130);
+        insert("s1", "{\"t\": \"java\"}");
+        insert("s2", "{\"t\": \"javascript\"}");
+        insert("s3", "{\"t\": \"" + cut + "a\"}");
+        insert("s4", "{\"t\": \"" + cut + "b\"}");
+        insert("a1", "{\"t\": [\"other\", \"java\"], \"o\": [{\"b\": \"x\"}, {\"b\": \"java\"}]}");
+        insert("a2", "{\"t\": [\"other\"], \"o\": [{\"b\": \"x\"}]}");
+        insert("a3", "{\"t\": [1, \"" + cut + "a\"], \"o\": [{\"b\": \"" + cut + "a\"}]}");
+        insert("a4", "{\"t\": [\"" + cut + "b\", null], \"o\": [{\"b\": \"" + cut + "b\"}]}");
+        PatternWalks.keepRows(1);
+        try
+        {
+            beforeAndAfterFlush(() -> {
+                assertFilterFinds("{\"t\": {\"$like\": \"jav%\"}}", "s1", "s2", "s3", "s4", "a1", "a3", "a4");
+                assertFilterFinds("{\"t\": {\"$like\": \"jav%a\"}}", "s1", "s3", "a1", "a3");
+                assertFilterFinds("{\"t\": {\"$like\": \"%java\"}}", "s1", "a1");
+                assertFilterFinds("{\"t\": {\"$fuzzy\": \"jaba\"}}", "s1", "a1");
+                assertFilterFinds("{\"o.&+.b\": {\"$like\": \"jav%\"}}", "a1", "a3", "a4");
+                assertFilterFinds("{\"o.&+.b\": {\"$like\": \"jav%a\"}}", "a1", "a3");
+            });
+        }
+        finally
+        {
+            PatternWalks.reset();
+        }
+    }
+
+    @Test
+    public void testArraysWithoutValues() throws Throwable
+    {
+        execute("TRUNCATE %s");
+        insert("null", "{\"o\": [{\"b\": [null]}], \"p\": [null]}");
+        insert("array", "{\"o\": [{\"b\": [[]]}], \"p\": [[]]}");
+        insert("object", "{\"o\": [{\"b\": [{}]}], \"p\": [{}]}");
+        insert("nested", "{\"o\": [{\"b\": [[1]]}], \"p\": [[1]]}");
+        insert("value", "{\"o\": [{\"b\": [1]}], \"p\": [1]}");
+        insert("several", "{\"o\": [{\"b\": null}, {\"b\": 1}], \"p\": [null, 1]}");
+        beforeAndAfterFlush(() -> {
+            for (String path : List.of("o.&+.b", "p"))
+            {
+                assertFilterFinds("{\"" + path + "\": {\"$hasValue\": true}}", "nested", "value", "several");
+                assertFilterFinds("{\"" + path + "\": {\"$hasValue\": false}}", "null", "array", "object");
+            }
         });
     }
 

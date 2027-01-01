@@ -435,8 +435,8 @@ public class JsonCountTest extends JsonSAITester
             assertCount("{\"a\": {\"$elemMatch\": {\"$in\": [null, 2]}}}", 3, 0);
             assertCount("{\"a\": {\"$elemMatch\": {\"$eq\": {\"x\": 1}}}}", 1, 1);
             assertCount("{\"$not\": {\"a\": {\"$elemMatch\": {\"$eq\": {\"x\": 1}}}}}", 9, 1);
-            assertCount("{\"a\": {\"$hasValue\": true}}", 5, 6);
-            assertCount("{\"a\": {\"$hasValue\": false}}", 5, 6);
+            assertCount("{\"a\": {\"$hasValue\": true}}", 5, 5);
+            assertCount("{\"a\": {\"$hasValue\": false}}", 5, 5);
             flush();
         }
     }

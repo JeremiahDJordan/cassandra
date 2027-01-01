@@ -1099,7 +1099,7 @@ final class SegmentMatches implements Closeable
         mark(marks, from, end);
     }
 
-    void keepDoubtful()
+    void keepDoubtful() throws IOException
     {
         if (pattern != null)
             pattern.keepDoubtful();
