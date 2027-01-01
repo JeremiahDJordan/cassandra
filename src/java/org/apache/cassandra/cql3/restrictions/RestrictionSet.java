@@ -31,8 +31,8 @@ import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
 
-import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
+import com.google.common.collect.MultimapBuilder;
 
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.functions.Function;
@@ -409,7 +409,8 @@ public abstract class RestrictionSet implements Restrictions
 
     public static final class Builder
     {
-        private final Multimap<ColumnMetadata, SingleRestriction> newRestrictions = ArrayListMultimap.create();
+        /** In the order of the statement, which is the same on all nodes. The hash codes of columns aren't. */
+        private final Multimap<ColumnMetadata, SingleRestriction> newRestrictions = MultimapBuilder.linkedHashKeys().arrayListValues().build();
         private boolean multiColumn = false;
 
         private ColumnMetadata lastRestrictionColumn;
