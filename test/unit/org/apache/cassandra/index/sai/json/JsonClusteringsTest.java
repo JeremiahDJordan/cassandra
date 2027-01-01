@@ -1480,7 +1480,7 @@ public class JsonClusteringsTest extends JsonClusteringsTester
                                                                                                  1000, false, List.of(), 0, null, false));
         TextQuery query = search.query().sort().search();
         List<AbstractBounds<PartitionPosition>> partitions = List.of(new Bounds<>(key, key));
-        TextStatistics stats = json.statistics(query, partitions, steps -> {});
+        TextStatistics stats = json.statistics(query, partitions, null, steps -> {});
         if (inflateTermCount)
         {
             TextStatistics combined = new TextStatistics(query);

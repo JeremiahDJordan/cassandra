@@ -112,7 +112,7 @@ public class JsonClusteringsDirectTest extends JsonClusteringsTester
         for (List<AbstractBounds<PartitionPosition>> partitions : Arrays.asList(null, List.<AbstractBounds<PartitionPosition>>of(new Bounds<>(key, key))))
         {
             AtomicInteger looks = new AtomicInteger();
-            jsonIndex.statistics(query, partitions, steps -> {
+            jsonIndex.statistics(query, partitions, null, steps -> {
                 OpOrder.Barrier barrier = table.readOrdering.newBarrier();
                 barrier.issue();
                 assertThat(barrier.allPriorOpsAreFinished()).isFalse();
@@ -400,11 +400,11 @@ public class JsonClusteringsDirectTest extends JsonClusteringsTester
             DecoratedKey key = table.decorateKey(Int32Type.instance.decompose(1));
             TextQuery query = jsonIndex.textPaths().query("shoe w7", Map.of("title", 1f), new TextQuery.Options(false, 0, 0, false, null));
             // opens the words
-            jsonIndex.statistics(query, List.of(new Bounds<>(key, key)), steps -> {});
+            jsonIndex.statistics(query, List.of(new Bounds<>(key, key)), null, steps -> {});
             ChunkCache.instance.clear();
             AtomicInteger counted = new AtomicInteger();
             // the first look-up ends at what is missing, and is made again when all lists were asked for
-            jsonIndex.statistics(query, List.of(new Bounds<>(key, key)), steps -> {
+            jsonIndex.statistics(query, List.of(new Bounds<>(key, key)), null, steps -> {
                 if (steps == SearchSteps.LOOKUP && counted.incrementAndGet() == 2)
                     Awaitility.await().untilAsserted(() -> assertThat(chunksInCache(table, "TextRows.db")).isPositive());
             });

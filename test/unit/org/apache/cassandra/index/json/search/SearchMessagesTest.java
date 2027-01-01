@@ -31,6 +31,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.ReadResponse;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.index.json.JsonCQLTester;
@@ -125,13 +126,17 @@ public class SearchMessagesTest extends JsonCQLTester
             {
                 if (question == StatisticsRequest.Question.EXACT_COUNT)
                 {
-                    StatisticsRequest count = new StatisticsRequest(command, false, question, null, null, List.of(range), 7, 300, false);
+                    StatisticsRequest count = new StatisticsRequest(command, false, question, null, null, List.of(range), null, 7, 300, false);
                     assertThat(check(count, StatisticsRequest.serializer).ranges).containsExactly(range);
                     continue;
                 }
                 RankedText known = question == StatisticsRequest.Question.WORDS ? ranked : null;
-                check(new StatisticsRequest(command, true, question, known, null, null, 7, 300, true), StatisticsRequest.serializer);
-                check(new StatisticsRequest(command, true, question, known, new NamedPartitions(List.of(key, other)), null, 7, 300, false), StatisticsRequest.serializer);
+                check(new StatisticsRequest(command, true, question, known, null, null, null, 7, 300, true), StatisticsRequest.serializer);
+                check(new StatisticsRequest(command, true, question, known, new NamedPartitions(List.of(key, other)), null, null, 7, 300, false), StatisticsRequest.serializer);
+                ReplicatedRanges replicated = new ReplicatedRanges();
+                replicated.add(key.getToken().minValue(), key.getToken());
+                StatisticsRequest ofRanges = new StatisticsRequest(command, true, question, known, null, null, replicated, 7, 300, false);
+                assertThat(check(ofRanges, StatisticsRequest.serializer).replicated).isEqualTo(replicated);
             }
             check(new StatisticsAnswer(300, 5, statistics, null), StatisticsAnswer.serializer);
             check(new StatisticsAnswer(300, 0, null, chosenWords()), StatisticsAnswer.serializer);

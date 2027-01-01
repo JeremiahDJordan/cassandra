@@ -30,17 +30,21 @@ import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.sai.json.JsonIndex;
+import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_ROWS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_STATISTICS_VALIDITY_IN_MS;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.Assume.assumeTrue;
 
 /**
  * Searches while each node also has the SSTables of the others, with rows of token ranges that it doesn't replicate. These are old
@@ -255,9 +259,14 @@ public class SearchForeignRowsTest extends JsonIndexTestBase
         return all;
     }
 
-    private void giveToOthers(String name, List<Set<String>> directories)
+    private void give(String name, int node, Set<String> directories)
     {
         String keyspace = "copies" + replicationFactor;
+        cluster.get(node).runOnInstance(() -> assertThat(Keyspace.open(keyspace).getColumnFamilyStore(name).importNewSSTables(directories, false, false, false, false, false, false, true)).isEmpty());
+    }
+
+    private void giveToOthers(String name, List<Set<String>> directories)
+    {
         for (int node = 1; node <= 3; node++)
         {
             Set<String> ofOthers = new HashSet<>();
@@ -266,7 +275,7 @@ public class SearchForeignRowsTest extends JsonIndexTestBase
                 if (other != node)
                     ofOthers.addAll(directories.get(other - 1));
             }
-            cluster.get(node).runOnInstance(() -> assertThat(Keyspace.open(keyspace).getColumnFamilyStore(name).importNewSSTables(ofOthers, false, false, false, false, false, false, true)).isEmpty());
+            give(name, node, ofOthers);
             assertThat(cluster.get(node).executeInternal("SELECT * FROM " + table(name)).length).isEqualTo(ROWS);
         }
     }
@@ -394,6 +403,64 @@ public class SearchForeignRowsTest extends JsonIndexTestBase
         for (String expression : new String[]{ "{\"query\": {\"match\": {\"title\": {\"query\": \"zorb\", \"fuzziness\": 1, \"max_expansions\": 2}}}}",
                                                "{\"query\": {\"match_bool_prefix\": {\"title\": {\"query\": \"zorb\", \"max_expansions\": 2}}}}" })
             assertSameOrder("SELECT id, score() FROM %1$s WHERE expr(%2$s, '" + expression + "') LIMIT 1000", "words");
+    }
+
+    /**
+     * The coordinator says which token ranges a node has. So the words have the same weights when the node has SSTables of others, and when it learns first that its range has moved.
+     */
+    @Test
+    public void testScoresWithForeignSSTables() throws Exception
+    {
+        // with more tokens or replicas each SSTable has rows of every node
+        assumeTrue(tokens == 1);
+        replicationFactor = 1;
+        startCluster();
+        createJson("scores", false);
+        for (int id = 0; id < ROWS; id++)
+            write("json", "scores", id, 0, title(id));
+        flush();
+        List<List<String>> expected = scores();
+
+        // those of the first node are from both ends of the ring
+        List<Set<String>> directories = snapshot("scores");
+        give("scores", 1, directories.get(1));
+        give("scores", 1, directories.get(2));
+        give("scores", 2, directories.get(2));
+        give("scores", 3, directories.get(1));
+        assertThat(scores()).isEqualTo(expected);
+
+        long start = Long.parseLong(cluster.get(1).config().getString("initial_token"));
+        long end = Long.parseLong(cluster.get(2).config().getString("initial_token"));
+        assertThat(start).isLessThan(end);
+        try
+        {
+            setToken(2, start + 1);
+            assertThat(scores()).isEqualTo(expected);
+        }
+        finally
+        {
+            setToken(2, end);
+        }
+    }
+
+    private List<List<String>> scores()
+    {
+        List<List<String>> scores = new ArrayList<>();
+        for (String expression : JSON_RANKED)
+        {
+            List<String> ofSearch = new ArrayList<>();
+            for (Object[] row : select(1, "SELECT id, score() FROM %1$s WHERE expr(%2$s, '" + expression + "') LIMIT 1000", "scores"))
+                ofSearch.add(Arrays.toString(row));
+            assertThat(ofSearch).as(expression).isNotEmpty();
+            scores.add(ofSearch);
+        }
+        return scores;
+    }
+
+    /** Only for the node itself. */
+    private static void setToken(int node, long token)
+    {
+        cluster.get(node).runOnInstance(() -> StorageService.instance.getTokenMetadata().updateNormalTokens(List.of(new Murmur3Partitioner.LongToken(token)), FBUtilities.getBroadcastAddressAndPort()));
     }
 
     /** Four words are only in rows that were overwritten, another one is in 60 rows. */

@@ -314,7 +314,7 @@ final class NarrowSearch
     private SortedEntries entriesOfRows(List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after, boolean isFiltered) throws IOException
     {
         Iterator<AbstractBounds<PartitionPosition>> partitions = ranges.iterator();
-        try (RowKey.Source keys = isFiltered ? NamedKeys.filteredKeys(index, command, expression, ranges, work)
+        try (RowKey.Source keys = isFiltered ? NamedKeys.filteredKeys(index, command, expression, ranges, null, work)
                                             : haveOneRow() ? null : index.filteredKeys(expression.withoutFilter(), ranges, work))
         {
             return entriesOfRows(() -> keys != null ? keys.next() : partitions.hasNext() ? RowKey.of((DecoratedKey) partitions.next().left) : null, after);

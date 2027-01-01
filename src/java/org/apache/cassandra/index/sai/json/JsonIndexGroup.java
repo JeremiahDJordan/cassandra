@@ -52,6 +52,7 @@ import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.CompactionManager;
@@ -1042,15 +1043,25 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      */
     JsonIndexView view(List<AbstractBounds<PartitionPosition>> ranges, boolean readsValues, SearchLimit work)
     {
-        return view(ranges, readsValues ? JsonIndexView.Mode.VALUES : JsonIndexView.Mode.NO_PREFETCH, work, Prefetches::new);
+        return view(ranges, sstable -> true, readsValues ? JsonIndexView.Mode.VALUES : JsonIndexView.Mode.NO_PREFETCH, work, Prefetches::new);
     }
 
     /**
+     * @param isInRanges whether an sstable that has tokens of the ranges is wanted
      * @param newPrefetches for the reads of the search, called at most once for each attempt to take a view
      */
-    JsonIndexView view(List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work, Supplier<Prefetches> newPrefetches)
+    JsonIndexView view(List<AbstractBounds<PartitionPosition>> ranges, Predicate<SSTableReader> isInRanges, SearchLimit work, Supplier<Prefetches> newPrefetches)
     {
-        return view(ranges, JsonIndexView.Mode.VALUES, work, newPrefetches);
+        return view(ranges, isInRanges, JsonIndexView.Mode.VALUES, work, newPrefetches);
+    }
+
+    /**
+     * @param replicated {@code null} for all
+     * @return whether an sstable can have rows of the ranges, by its first and last token
+     */
+    static Predicate<SSTableReader> isIn(@Nullable ReplicatedRanges replicated)
+    {
+        return sstable -> replicated == null || replicated.intersects(sstable.getFirst().getToken(), sstable.getLast().getToken());
     }
 
     /**
@@ -1084,7 +1095,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         }
     }
 
-    private JsonIndexView view(List<AbstractBounds<PartitionPosition>> ranges, JsonIndexView.Mode mode, SearchLimit work, Supplier<Prefetches> newPrefetches)
+    private JsonIndexView view(List<AbstractBounds<PartitionPosition>> ranges, Predicate<SSTableReader> isInRanges, JsonIndexView.Mode mode, SearchLimit work, Supplier<Prefetches> newPrefetches)
     {
         long start = nanoTime();
         int waits = 0;
@@ -1102,7 +1113,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             JsonIndexView view = new JsonIndexView(this, fragment, snapshot, time, takenAt, ranges, deletedIn(fragment.memtables, deletedInMemtables), newPrefetches);
             try
             {
-                if (addMemtables(view, fragment.memtables, mode) && addSegments(view, snapshot, ranges, fragment.sstables, gone, mode, work))
+                if (addMemtables(view, fragment.memtables, mode) && addSegments(view, snapshot, ranges, Iterables.filter(fragment.sstables, isInRanges::test), gone, mode, work))
                 {
                     // the documents of the memtables are gone then
                     if (segments.isClosed())
@@ -1299,7 +1310,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             if (segments.isClosed())
                 throw new AbortedOperationException();
         };
-        try (OpOrder.Group reading = cfs.readOrdering.start(); JsonIndexView view = view(all, JsonIndexView.Mode.COMPARISON, work, Prefetches::new))
+        try (OpOrder.Group reading = cfs.readOrdering.start(); JsonIndexView view = view(all, sstable -> true, JsonIndexView.Mode.COMPARISON, work, Prefetches::new))
         {
             logger.trace("Compared {} shards of memtables with {} segments", view.shards().size(), view.segments().size());
         }
@@ -1410,7 +1421,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             if (used.isEmpty())
                 return;
             withoutPlace.begin();
-            try (JsonIndexView view = view(allRanges(), JsonIndexView.Mode.SSTABLES_ONLY, work, Prefetches::new))
+            try (JsonIndexView view = view(allRanges(), sstable -> true, JsonIndexView.Mode.SSTABLES_ONLY, work, Prefetches::new))
             {
                 if (view.dividedRows() == null)
                     return;
@@ -1562,10 +1573,10 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     /**
      * @return what the segments and memtables of this node have for the weights of the words
      */
-    TextStatistics statistics(TextQuery query, SearchLimit limit)
+    TextStatistics statistics(TextQuery query, @Nullable ReplicatedRanges replicated, SearchLimit limit)
     {
         RepeatableWork work = new RepeatableWork(limit);
-        return readTexts(null, work, (view, onDisk, all) -> {
+        return readTexts(null, replicated, work, (view, onDisk, all) -> {
             try (WordsAhead ahead = new WordsAhead(onDisk, view.prefetches(), work))
             {
                 return ahead.readWords(query, () -> TextStatistics.of(query, all, work));
@@ -1577,10 +1588,10 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      * @return the same with the best words of what somebody types, or {@code null} if these can't be known without a walk through all of them
      */
     @Nullable
-    TextStatistics statisticsOfStart(TextQuery query, SearchLimit limit)
+    TextStatistics statisticsOfStart(TextQuery query, @Nullable ReplicatedRanges replicated, SearchLimit limit)
     {
         RepeatableWork work = new RepeatableWork(limit);
-        return readTexts(null, work, (view, onDisk, all) -> {
+        return readTexts(null, replicated, work, (view, onDisk, all) -> {
             try (WordsAhead ahead = new WordsAhead(onDisk, view.prefetches(), work))
             {
                 return ahead.readStarts(query, () -> TextStatistics.ofStart(query, all, ahead, work));
@@ -1646,9 +1657,9 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      * @param partitions that the query names, {@code null} for none. Others can have the words, too
      * @return the words of this node whose hashes are in the paging state of a search
      */
-    ChosenWords chosenWords(RankedText ranked, @Nullable List<AbstractBounds<PartitionPosition>> partitions, SearchLimit work)
+    ChosenWords chosenWords(RankedText ranked, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, SearchLimit work)
     {
-        return readTexts(partitions, work, (view, onDisk, all) -> ChosenWords.of(ranked, all, work));
+        return readTexts(partitions, replicated, work, (view, onDisk, all) -> ChosenWords.of(ranked, all, work));
     }
 
     private interface TextsRead<T>
@@ -1656,10 +1667,10 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         T read(JsonIndexView view, List<TextSegment> onDisk, List<TextIndex> all) throws IOException;
     }
 
-    private <T> T readTexts(@Nullable List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work, TextsRead<T> read)
+    private <T> T readTexts(@Nullable List<AbstractBounds<PartitionPosition>> ranges, @Nullable ReplicatedRanges replicated, SearchLimit work, TextsRead<T> read)
     {
         List<AbstractBounds<PartitionPosition>> searched = ranges != null ? ranges : Collections.singletonList(AbstractBounds.unbounded(cfs.getPartitioner()));
-        try (OpOrder.Group reading = cfs.readOrdering.start(); JsonIndexView view = view(searched, JsonIndexView.Mode.TEXTS_ONLY, work, Prefetches::new))
+        try (OpOrder.Group reading = cfs.readOrdering.start(); JsonIndexView view = view(searched, isIn(replicated), JsonIndexView.Mode.TEXTS_ONLY, work, Prefetches::new))
         {
             List<TextSegment> onDisk = view.openTexts(work);
             List<TextIndex> all = new ArrayList<>(onDisk.size() + view.texts().size());
