@@ -1002,7 +1002,12 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
     {
         // timestamp and nowInSeconds are defined at transaction execution time to ensure deterministic execution,
         // so we build with normalised times (see TxnWrite.Fragment#normaliseBaseUpdateTimes) that are offset at execution
-        List<? extends IMutation> mutations = getMutations(state, options, false, TxnWrite.ENCODED_TIMESTAMP, TxnWrite.ENCODED_NOW_IN_SEC, new Dispatcher.RequestTime(0, 0), true);
+        return getTxnUpdate(state, options, TxnWrite.ENCODED_TIMESTAMP, true);
+    }
+
+    private List<PartitionUpdate> getTxnUpdate(ClientState state, QueryOptions options, long timestamp, boolean tombstonesPrecedeWrites)
+    {
+        List<? extends IMutation> mutations = getMutations(state, options, false, timestamp, TxnWrite.ENCODED_NOW_IN_SEC, new Dispatcher.RequestTime(0, 0), tombstonesPrecedeWrites);
         if (mutations.isEmpty())
             return Collections.emptyList();
         List<PartitionUpdate> updates = new ArrayList<>(mutations.size());
@@ -1047,10 +1052,15 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         Operations newOperations = operations.asTxnCompatible(metadata);
         if (newOperations == operations)
             return this;
-        return withOperations(newOperations);
+        return with(newOperations, attrs);
     }
 
-    protected abstract ModificationStatement withOperations(Operations operations);
+    public ModificationStatement withoutTimestamp()
+    {
+        return attrs.isTimestampSet() ? with(operations, attrs.withoutTimestamp()) : this;
+    }
+
+    protected abstract ModificationStatement with(Operations operations, Attributes attrs);
 
     @VisibleForTesting
     public Collection<ReferenceOperation> getRefOps()
@@ -1058,9 +1068,12 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         return operations.allRefOps();
     }
 
-    public List<TxnWrite.Fragment> getTxnWriteFragment(int index, ClientState state, QueryOptions options, PartitionKey partitionKey)
+    /**
+     * @param timestamp the timestamp of the base updates, also for their deletions. The caller has to normalise their times.
+     */
+    public List<TxnWrite.Fragment> getTxnWriteFragment(int index, ClientState state, QueryOptions options, PartitionKey partitionKey, long timestamp)
     {
-        return getTxnWriteFragment(index, state, options, baseUpdate -> {
+        return getTxnWriteFragment(index, options, state, getTxnUpdate(state, options, timestamp, false), baseUpdate -> {
             Invariants.require(baseUpdate.partitionKey().equals(partitionKey.partitionKey()), "PartitionUpdate generated a partition key different than the one expected");
             return partitionKey;
         });
@@ -1068,12 +1081,11 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
 
     public List<TxnWrite.Fragment> getTxnWriteFragment(int index, ClientState state, QueryOptions options, KeyCollector keyCollector)
     {
-        return getTxnWriteFragment(index, state, options, baseUpdate -> keyCollector.collect(baseUpdate.metadata(), baseUpdate.partitionKey()));
+        return getTxnWriteFragment(index, options, state, getTxnUpdate(state, options), baseUpdate -> keyCollector.collect(baseUpdate.metadata(), baseUpdate.partitionKey()));
     }
 
-    private List<TxnWrite.Fragment> getTxnWriteFragment(int index, ClientState state, QueryOptions options, java.util.function.Function<PartitionUpdate, PartitionKey> keyCollector)
+    private List<TxnWrite.Fragment> getTxnWriteFragment(int index, QueryOptions options, ClientState state, List<PartitionUpdate> baseUpdates, java.util.function.Function<PartitionUpdate, PartitionKey> keyCollector)
     {
-        List<PartitionUpdate> baseUpdates = getTxnUpdate(state, options);
         TxnReferenceOperations referenceOps = getTxnReferenceOps(options, state);
         long timestamp = attrs.isTimestampSet() ? attrs.getTimestamp(TxnWrite.NO_TIMESTAMP, options) : TxnWrite.NO_TIMESTAMP;
         // late bind operations need the ttl to be available at execution
