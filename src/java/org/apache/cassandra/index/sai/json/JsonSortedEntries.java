@@ -313,7 +313,7 @@ final class JsonSortedEntries extends BatchedEntries
             if (runs.length == 0)
                 continue;
             segments.add(segment);
-            inputs.add(new SortedSearch.Input(segment.reader, segment, segment.token(0), runs));
+            inputs.add(new SortedSearch.Input(segment.reader, segment, segment.tokenBefore(0), runs));
         }
     }
 

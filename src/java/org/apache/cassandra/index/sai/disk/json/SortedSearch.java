@@ -1433,8 +1433,13 @@ public final class SortedSearch
         {
             if (hasFirst)
                 hasFirst = false;
-            else if (next == found && !testMore())
-                return false;
+            else if (next == found)
+            {
+                if (!testMore())
+                    return false;
+                if (found > 0 && isAsking())
+                    loadTokens(List.of(this));
+            }
             isAtMatch = next < found;
             if (isAtMatch)
                 token = segment.input.tableRows.token(matches[next]);
