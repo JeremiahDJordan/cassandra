@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.sai.disk.json;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
@@ -70,6 +71,8 @@ public final class KeyLookups
     {
         if (segments.isEmpty() || keys.isEmpty() || keys.size() > MAX_KEYS || !segments.get(0).isAsking())
             return;
+        List<byte[]> inOrder = new ArrayList<>(keys);
+        inOrder.sort(Arrays::compareUnsigned);
         // for each segment, its pages that this has waited for
         List<Set<Long>> read = new ArrayList<>(segments.size());
         for (int i = 0; i < segments.size(); i++)
@@ -81,7 +84,7 @@ public final class KeyLookups
             incomplete = -1;
             for (int i = 0; i < segments.size(); i++)
             {
-                if (!segments.get(i).askForKeys(keys, read.get(i)) && incomplete < 0)
+                if (!segments.get(i).askForKeys(inOrder, read.get(i)) && incomplete < 0)
                     incomplete = i;
             }
             segments.get(0).startAsked();

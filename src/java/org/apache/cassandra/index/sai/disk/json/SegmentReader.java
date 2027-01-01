@@ -559,6 +559,11 @@ public final class SegmentReader implements Closeable
         return endOfKeys;
     }
 
+    long blockOf(byte[] key)
+    {
+        return blockOf(key, key.length);
+    }
+
     /**
      * @return where the block starts that has the key, if any has
      */
@@ -595,37 +600,65 @@ public final class SegmentReader implements Closeable
     /**
      * Asks for the blocks of keys, or for what is needed to find them.
      *
+     * @param wanted in ascending order, not empty
      * @param read the pages of the index of the blocks that nothing is asked for that needs them and misses them
      * @return whether all others were found
      */
     boolean askForKeys(List<byte[]> wanted, Set<Long> read)
     {
-        boolean isComplete = true;
         if (blockOfKey == null)
             blockOfKey = new IdentityHashMap<>();
-        for (byte[] key : wanted)
+        missing = -1;
+        int last = wanted.size() - 1;
+        askForKey(wanted.get(0), read);
+        askForKey(wanted.get(last), read);
+        askForKeysBetween(wanted, 0, last, read);
+        return missing < 0;
+    }
+
+    private void askForKeysBetween(List<byte[]> wanted, int first, int last, Set<Long> read)
+    {
+        if (last - first < 2)
+            return;
+        Long firstBlock = blockOfKey.get(wanted.get(first));
+        Long lastBlock = blockOfKey.get(wanted.get(last));
+        if (firstBlock != null && lastBlock != null && areDense(firstBlock, lastBlock, last - first + 1))
         {
-            if (blockOfKey.containsKey(key))
-                continue;
-            try
-            {
-                long block = blockOf(key, key.length, prefetches == null ? meta.instantiateRebufferer(null, ReadPattern.RANDOM) : new LoadedPages(meta));
-                blockOfKey.put(key, block);
-                askForKeys(block, endOfBlock(block));
-            }
-            catch (LoadedPages.NotLoadedException e)
-            {
-                if (e.position < 0 || e.position >= meta.dataLength())
-                    throw damagedBlocks("Nothing is at " + e.position);
-                prefetches.ask(meta, e.position, e.position + 1);
-                if (read.contains(PageAware.pageStart(e.position)))
-                    continue;
-                if (isComplete)
-                    missing = e.position;
-                isComplete = false;
-            }
+            askForKeys(firstBlock, endOfBlock(lastBlock));
+            return;
         }
-        return isComplete;
+        int middle = first + last >>> 1;
+        askForKey(wanted.get(middle), read);
+        askForKeysBetween(wanted, first, middle, read);
+        askForKeysBetween(wanted, middle, last, read);
+    }
+
+    /**
+     * @return whether to go through the blocks from the first to the last one takes less than to look up the block of each key
+     */
+    boolean areDense(long firstBlock, long lastBlock, int keys)
+    {
+        return (lastBlock - firstBlock) / PageAware.PAGE_SIZE < keys;
+    }
+
+    private void askForKey(byte[] key, Set<Long> read)
+    {
+        if (blockOfKey.containsKey(key))
+            return;
+        try
+        {
+            long block = blockOf(key, key.length, prefetches == null ? meta.instantiateRebufferer(null, ReadPattern.RANDOM) : new LoadedPages(meta));
+            blockOfKey.put(key, block);
+            askForKeys(block, endOfBlock(block));
+        }
+        catch (LoadedPages.NotLoadedException e)
+        {
+            if (e.position < 0 || e.position >= meta.dataLength())
+                throw damagedBlocks("Nothing is at " + e.position);
+            prefetches.ask(meta, e.position, e.position + 1);
+            if (missing < 0 && !read.contains(PageAware.pageStart(e.position)))
+                missing = e.position;
+        }
     }
 
     /**
