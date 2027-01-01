@@ -17,6 +17,7 @@
 package org.apache.cassandra.locator;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +25,7 @@ import javax.annotation.Nullable;
 
 import com.carrotsearch.hppc.ShortArrayList;
 
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 
@@ -35,7 +37,7 @@ public final class RingReplicas
 {
     final long ringVersion;
 
-    /** The end of each range. The replicas of the first one also have the range after the last token. */
+    /** The end of each range. The replicas of the first one also have the range after the last token, unless that is the minimum token. */
     private final List<Token> tokens;
     private final List<Replica> nodes;
     /** The nodes of range i are those from offsets[i] to offsets[i + 1]. */
@@ -54,15 +56,20 @@ public final class RingReplicas
     }
 
     /**
-     * @return null if there is no such form of the ring, because it is empty, has too many nodes or has a range that
-     * doesn't start at the minimum token
+     * @return null if there is no such form of the ring, because it is empty or has too many nodes
      */
     @Nullable
     static RingReplicas create(AbstractReplicationStrategy strategy, TokenMetadata tokenMetadata)
     {
         List<Token> tokens = tokenMetadata.sortedTokens();
-        if (tokens.isEmpty() || tokens.get(0).isMinimum())
+        if (tokens.isEmpty())
             return null;
+        if (tokens.get(0).isMinimum())
+        {
+            // as the end of a range it is the end of the ring
+            tokens = new ArrayList<>(tokens);
+            Collections.rotate(tokens, -1);
+        }
 
         long ringVersion = tokenMetadata.getRingVersion();
         Token minimum = tokenMetadata.partitioner.getMinimumToken();
@@ -105,12 +112,19 @@ public final class RingReplicas
     }
 
     /**
-     * @return the number of ranges with a set of replicas each, one less than there are ranges between the minimum
-     * token, the tokens of the nodes and the minimum token again
+     * @return the number of ranges with a set of replicas each
      */
     public int size()
     {
         return tokens.size();
+    }
+
+    /**
+     * @return the number of ranges between the minimum token, the tokens of the nodes and the minimum token again
+     */
+    public int rangeCount()
+    {
+        return tokens.get(tokens.size() - 1).isMinimum() ? tokens.size() : tokens.size() + 1;
     }
 
     public int maxReplicas()
@@ -129,6 +143,32 @@ public final class RingReplicas
         for (int i = 0; i < count; i++)
             target[i] = replicas[offsets[range] + i];
         return count;
+    }
+
+    /**
+     * @param isWanted for each of {@link #nodes}
+     * @return the ranges of each of these nodes, {@code null} for the others
+     */
+    public ReplicatedRanges[] replicatedRanges(boolean[] isWanted)
+    {
+        ReplicatedRanges[] rangesOfNodes = new ReplicatedRanges[isWanted.length];
+        Token minimum = end(0).minValue();
+        Token start = minimum;
+        for (int range = 0; range < rangeCount(); range++)
+        {
+            Token end = range < size() ? end(range) : minimum;
+            for (int i = offsets[range % size()]; i < offsets[range % size() + 1]; i++)
+            {
+                int node = replicas[i];
+                if (!isWanted[node])
+                    continue;
+                if (rangesOfNodes[node] == null)
+                    rangesOfNodes[node] = new ReplicatedRanges();
+                rangesOfNodes[node].add(start, end);
+            }
+            start = end;
+        }
+        return rangesOfNodes;
     }
 
     /**
