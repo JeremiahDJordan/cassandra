@@ -23,11 +23,14 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
 
@@ -41,8 +44,10 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionIterators;
@@ -53,6 +58,7 @@ import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.io.util.CheckedInput;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -75,49 +81,107 @@ import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
+
 /**
- * Pages a {@link SortedReadQuery}. The paging state has the place of the last row, so no node keeps anything between two
- * pages.
+ * Pages a query whose rows an index orders. The paging state has the place of the last row, so no node keeps anything
+ * between two pages.
  */
-final class SortedReadPager implements QueryPager
+public class SortedReadPager implements QueryPager
 {
     /** "SORT" */
     private static final int STATE_MAGIC = 0x534F5254;
-    private static final int STATE_HEADER_BYTES = Integer.BYTES + Long.BYTES;
+    @VisibleForTesting
+    public static final int STATE_HEADER_BYTES = Integer.BYTES + Long.BYTES;
     /** Version 3 of the native protocol refuses one above 32 KB when it comes back. */
     private static final int MAX_STATE_BYTES = Short.MAX_VALUE;
     /** For a page that is limited in bytes, until the size of its rows is known. */
     private static final int FIRST_ROWS_OF_BYTES = 100;
     private static final String LONG_STATE = "The query can't go on after this page, as the value and the key of its last row are too long. The paging state would have " +
                                              "%d bytes, and the limit is %d. Use a page that ends with another row, or none after this one.";
+    protected static final int ROWS_READ_AT_ONCE = 1000;
+    /** Those of a larger page are read while they are asked for, so that they aren't in memory together. */
+    private static final int MAX_ROWS_IN_MEMORY = 5000;
 
-    private final SortedReadQuery sorted;
     /** For the whole query, or the first one of its partitions. */
-    private final ReadCommand command;
+    protected final ReadCommand command;
     /** The query if it names partitions. */
     @Nullable
-    private final SinglePartitionReadCommand.Group group;
-    private final SortedOrder order;
+    protected final SinglePartitionReadCommand.Group group;
+    private final DataLimits limits;
+    /** Whether the client gets all rows at once. */
+    private final boolean hasOnePage;
+    protected SortedOrder order;
     @Nullable
-    private SortedPlace last;
-    private int remaining;
-    private boolean isExhausted;
+    protected SortedPlace last;
+    protected int remaining;
+    protected boolean isExhausted;
 
-    SortedReadPager(SortedReadQuery sorted, @Nullable PagingState state)
+    /**
+     * @param query of token ranges or of named partitions
+     * @param limits that the client has asked for
+     */
+    protected SortedReadPager(ReadQuery query, DataLimits limits, boolean hasOnePage)
     {
-        this.sorted = sorted;
-        this.group = sorted.query instanceof SinglePartitionReadCommand.Group ? (SinglePartitionReadCommand.Group) sorted.query : null;
-        this.command = group == null ? (PartitionRangeReadCommand) sorted.query : group.queries.get(0);
+        this.group = query instanceof SinglePartitionReadCommand.Group ? (SinglePartitionReadCommand.Group) query : null;
+        this.command = group == null ? (PartitionRangeReadCommand) query : group.queries.get(0);
+        this.limits = limits;
+        this.hasOnePage = hasOnePage;
         this.order = command.indexQueryPlan().sortedOrder();
-        this.remaining = sorted.limits().count();
+        this.remaining = limits.count();
+    }
+
+    static SortedReadPager of(SortedReadQuery sorted, @Nullable PagingState state)
+    {
+        SortedReadPager pager = new SortedReadPager(sorted.query, sorted.limits(), sorted.hasOnePage);
         if (state != null)
-            restore(state);
+            pager.restore(state);
+        return pager;
+    }
+
+    /**
+     * Called before the rows of a page are read.
+     *
+     * @param page with what it can find out from the nodes
+     */
+    protected void prepare(Page page)
+    {
+    }
+
+    /**
+     * @return the time for a page
+     */
+    protected long timeoutNanos()
+    {
+        return command.getTimeout(NANOSECONDS);
+    }
+
+    /**
+     * Writes what the index needs for the next page beside the place.
+     */
+    protected void writeState(DataOutputPlus out) throws IOException
+    {
+    }
+
+    /**
+     * @param in has what {@link #writeState} has written
+     */
+    protected void readState(DataInputPlus in) throws IOException
+    {
+    }
+
+    /**
+     * @return the failure as the client gets it
+     */
+    protected RuntimeException explain(ReadFailureException failure)
+    {
+        return failure;
     }
 
     @Override
     public ReadExecutionController executionController()
     {
-        return sorted.executionController();
+        return command.executionController();
     }
 
     @Override
@@ -146,57 +210,182 @@ final class SortedReadPager implements QueryPager
     private PartitionIterator fetchPage(PageSize pageSize, ConsistencyLevel consistency, @Nullable Replica self, Dispatcher.RequestTime requestTime,
                                         QueryInfoTracker.ReadTracker readTracker)
     {
-        int rowsAtOnce = command.limits().count();
-        boolean isPaged = pageSize.isDefined() && !sorted.hasOnePage;
-        int pageRows = isPaged ? pageSize.minRowsCount(remaining) : remaining;
-        int pageBytes = Math.min(sorted.limits().bytes(), isPaged ? pageSize.minBytesCount(DataLimits.NO_LIMIT) : DataLimits.NO_LIMIT);
-        long bytesLeft = pageBytes == DataLimits.NO_LIMIT ? Long.MAX_VALUE : pageBytes;
+        boolean isPaged = pageSize.isDefined() && !hasOnePage;
+        int most = Math.min(remaining, limits.count());
+        int rows = isPaged ? pageSize.minRowsCount(most) : most;
+        int bytes = Math.min(limits.bytes(), isPaged ? pageSize.minBytesCount(DataLimits.NO_LIMIT) : DataLimits.NO_LIMIT);
 
-        List<FilteredPartition> rows = new ArrayList<>();
-        // all reads of a page ask the same nodes, as a row that has changed on some could come twice or not at all otherwise
-        SortedReadPlan plan = plan(consistency, self);
-        while (rows.size() < pageRows && bytesLeft > 0 && !isExhausted)
-        {
-            List<FilteredPartition> found = new ArrayList<>();
-            List<SortedPlace> places = new ArrayList<>();
-            int wanted = Math.min(rowsAtOnce, pageRows - rows.size());
-            // the limit for each partition counts within one read
-            if (pageBytes != DataLimits.NO_LIMIT && !sorted.hasOnePage)
-                wanted = Math.min(wanted, rowsOfBytes(bytesLeft, rows.size(), pageBytes - bytesLeft));
-            SortedRead read = new SortedRead(command, plan, last, wanted, consistency, requestTime, readTracker);
-            read.read((place, row) -> {
-                places.add(place);
-                found.add(row);
-            });
-            plan = read.plan();
-            isExhausted = found.size() < wanted;
-            for (int i = 0; i < found.size(); i++)
-            {
-                if (bytesLeft <= 0)
-                {
-                    isExhausted = false;
-                    break;
-                }
-                rows.add(found.get(i));
-                last = places.get(i);
-                bytesLeft -= sizeOf(found.get(i));
-            }
-        }
+        Page page = new Page(consistency, self, requestTime, readTracker, bytes == DataLimits.NO_LIMIT ? Long.MAX_VALUE : bytes);
+        prepare(page);
+        if (isExhausted())
+            return PartitionIterators.concat(Collections.emptyList());
+        if (rows > MAX_ROWS_IN_MEMORY && bytes == DataLimits.NO_LIMIT)
+            return new LargePage(page, rows);
+
+        isExhausted = read(page, rows) || hasOnePage;
+        if (!page.places.isEmpty())
+            last = page.places.get(page.places.size() - 1);
         if (remaining != DataLimits.NO_LIMIT)
-            remaining -= rows.size();
-        isExhausted |= sorted.hasOnePage;
-        return iterator(rows);
+            remaining -= page.rows.size();
+        return iterator(page.rows);
     }
 
     /**
-     * @param bytesRead of the rows that the page has already
-     * @return about how many more rows the page can take
+     * Reads the next rows of a page.
+     *
+     * @return whether the query has no more rows after them
      */
-    private static int rowsOfBytes(long bytesLeft, int rowsRead, long bytesRead)
+    protected boolean read(Page page, int rows)
     {
-        if (rowsRead == 0)
-            return FIRST_ROWS_OF_BYTES;
-        return (int) Math.min(Integer.MAX_VALUE, 1 + bytesLeft * rowsRead / Math.max(1, bytesRead));
+        while (page.rows.size() < rows && page.bytesLeft > 0)
+        {
+            SortedPlace after = page.places.isEmpty() ? last : page.places.get(page.places.size() - 1);
+            int wanted = rows - page.rows.size();
+            // the limit for each partition counts within one read
+            if (page.bytesOfPage != Long.MAX_VALUE && !hasOnePage)
+                wanted = Math.min(wanted, page.rowsOfBytes());
+            try
+            {
+                if (page.read(order, after, Collections.emptySet(), wanted, page.deadline))
+                    return true;
+            }
+            catch (ReadFailureException e)
+            {
+                throw explain(e);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The rows that are read for a page.
+     */
+    protected final class Page
+    {
+        public final ConsistencyLevel consistency;
+        /** The only replica to read, or {@code null} for those of the level. */
+        @Nullable
+        public final Replica self;
+        public final Dispatcher.RequestTime requestTime;
+        public final QueryInfoTracker.ReadTracker readTracker;
+        public final long deadline;
+        public final List<FilteredPartition> rows = new ArrayList<>();
+        public final List<SortedPlace> places = new ArrayList<>();
+        /** {@link Long#MAX_VALUE} if they aren't limited. */
+        private final long bytesOfPage;
+        /** The last row can be larger. */
+        private long bytesLeft;
+        /** All reads of a page ask the same nodes, as a row that has changed on some could come twice or not at all otherwise. */
+        @Nullable
+        private SortedReadPlan plan;
+
+        private Page(ConsistencyLevel consistency, @Nullable Replica self, Dispatcher.RequestTime requestTime, QueryInfoTracker.ReadTracker readTracker, long bytes)
+        {
+            this.consistency = consistency;
+            this.self = self;
+            this.requestTime = requestTime;
+            this.readTracker = readTracker;
+            this.deadline = requestTime.computeDeadline(timeoutNanos());
+            this.bytesOfPage = bytes;
+            this.bytesLeft = bytes;
+        }
+
+        /**
+         * @return about how many more rows the page can take
+         */
+        private int rowsOfBytes()
+        {
+            if (rows.isEmpty())
+                return FIRST_ROWS_OF_BYTES;
+            return (int) Math.min(Integer.MAX_VALUE, 1 + bytesLeft * rows.size() / Math.max(1, bytesOfPage - bytesLeft));
+        }
+
+        public boolean hasBytesLeft()
+        {
+            return bytesLeft > 0;
+        }
+
+        /**
+         * Adds rows, at most {@link #ROWS_READ_AT_ONCE}.
+         *
+         * @param given keys of rows that the client has already
+         * @return whether there are no more rows after them
+         */
+        public boolean read(SortedOrder order, @Nullable SortedPlace after, Set<RowKey> given, int wanted, long deadline)
+        {
+            int limit = Math.min(Math.min(ROWS_READ_AT_ONCE, command.limits().count()), wanted);
+            if (plan == null)
+                plan = plan(consistency, self);
+            int[] found = { 0 };
+            int[] added = { 0 };
+            SortedRead read = new SortedRead(command, order, plan, after, given, limit, consistency, requestTime, deadline, readTracker);
+            read.read((place, row) -> {
+                found[0]++;
+                if (bytesLeft <= 0)
+                    return;
+                added[0]++;
+                places.add(place);
+                rows.add(order.result(place, row));
+                bytesLeft -= sizeOf(row);
+            });
+            plan = read.plan();
+            return found[0] < limit && added[0] == found[0];
+        }
+    }
+
+    /**
+     * The next rows are read when those before have been given out. The pager is always at the last one of these.
+     */
+    private final class LargePage implements PartitionIterator
+    {
+        private final Page page;
+        private int left;
+        private Iterator<FilteredPartition> rows = Collections.emptyIterator();
+        private Iterator<SortedPlace> places = Collections.emptyIterator();
+        /** Whether there are no more rows after these. */
+        private boolean isEnd;
+
+        private LargePage(Page page, int rows)
+        {
+            this.page = page;
+            this.left = rows;
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            if (!rows.hasNext() && !isEnd && left > 0)
+            {
+                page.rows.clear();
+                page.places.clear();
+                isEnd = SortedReadPager.this.read(page, Math.min(left, ROWS_READ_AT_ONCE));
+                rows = page.rows.iterator();
+                places = page.places.iterator();
+            }
+            if (rows.hasNext())
+                return true;
+            isExhausted |= isEnd || hasOnePage;
+            return false;
+        }
+
+        @Override
+        public RowIterator next()
+        {
+            if (!hasNext())
+                throw new NoSuchElementException();
+            last = places.next();
+            left--;
+            if (remaining != DataLimits.NO_LIMIT)
+                remaining--;
+            return rows.next().rowIterator();
+        }
+
+        @Override
+        public void close()
+        {
+            rows = Collections.emptyIterator();
+            left = 0;
+        }
     }
 
     /**
@@ -205,7 +394,11 @@ final class SortedReadPager implements QueryPager
     private long sizeOf(FilteredPartition row)
     {
         Row only = row.lastRow();
-        return only == null ? 0 : only.liveDataSize(command.nowInSec());
+        long bytes = only == null ? 0 : only.liveDataSize(command.nowInSec());
+        // each row of the result has the static columns that are selected
+        if (!row.staticRow().isEmpty() && !command.columnFilter().queriedColumns().statics.isEmpty())
+            bytes += row.staticRow().liveDataSize(command.nowInSec());
+        return bytes;
     }
 
     private static PartitionIterator iterator(List<FilteredPartition> found)
@@ -232,7 +425,7 @@ final class SortedReadPager implements QueryPager
         };
     }
 
-    private SortedReadPlan plan(ConsistencyLevel consistency, @Nullable Replica self)
+    protected final SortedReadPlan plan(ConsistencyLevel consistency, @Nullable Replica self)
     {
         if (group == null && self == null)
             return RangeCommands.sortedReadPlan((PartitionRangeReadCommand) command, consistency);
@@ -282,7 +475,17 @@ final class SortedReadPager implements QueryPager
     @Override
     public QueryPager withUpdatedLimit(DataLimits newLimits)
     {
-        throw new UnsupportedOperationException();
+        SortedReadPager pager = copy(newLimits);
+        pager.order = order;
+        pager.last = last;
+        pager.remaining = remaining;
+        pager.isExhausted = isExhausted;
+        return pager;
+    }
+
+    protected SortedReadPager copy(DataLimits newLimits)
+    {
+        return new SortedReadPager(group == null ? command : group, newLimits, hasOnePage);
     }
 
     /**
@@ -296,6 +499,7 @@ final class SortedReadPager implements QueryPager
             return null;
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
+            writeState(out);
             writePlace(last, command.metadata().comparator, out);
             ByteBuffer content = out.buffer(false);
             if (content.remaining() > MAX_STATE_BYTES - STATE_HEADER_BYTES)
@@ -312,7 +516,7 @@ final class SortedReadPager implements QueryPager
         }
     }
 
-    private void restore(PagingState state)
+    protected final void restore(PagingState state)
     {
         ByteBuffer content = state.partitionKey == null ? ByteBufferUtil.EMPTY_BYTE_BUFFER : state.partitionKey.duplicate();
         if (state.rowMark != null || state.remaining <= 0 || state.remainingInPartition != 0
@@ -323,6 +527,7 @@ final class SortedReadPager implements QueryPager
         try (DataInputBuffer in = new DataInputBuffer(content, true))
         {
             TableMetadata metadata = command.metadata();
+            readState(in);
             SortedPlace place = readPlace(in, metadata);
             metadata.partitionKeyType.validate(place.key.partitionKey.getKey());
             order.validate(place);
@@ -377,7 +582,8 @@ final class SortedReadPager implements QueryPager
      * A place in the order of another query would leave rows out. The values of conditions don't count, as those of functions such as {@code now()}
      * are others for each page.
      */
-    private long hash(ByteBuffer content)
+    @VisibleForTesting
+    public long hash(ByteBuffer content)
     {
         IndexMetadata index = order.index();
         Hasher hasher = Hashing.murmur3_128()
@@ -390,6 +596,12 @@ final class SortedReadPager implements QueryPager
         {
             for (DecoratedKey key : partitions())
                 hasher.putInt(key.getKey().remaining()).putBytes(key.getKey().duplicate());
+        }
+        // the value of an index's own expression can name the order
+        for (RowFilter.Expression expression : command.rowFilter().expressions())
+        {
+            if (expression.isCustom())
+                hasher.putInt(expression.getIndexValue().remaining()).putBytes(expression.getIndexValue().duplicate());
         }
         ReadCommand unlimited = command.withUpdatedLimit(DataLimits.NONE);
         return hasher.putString(unlimited.toRedactedCQLString(), StandardCharsets.UTF_8)
