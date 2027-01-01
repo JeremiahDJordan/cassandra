@@ -101,7 +101,9 @@ public class SortedJsonReadsTest extends JsonIndexTestBase
         cluster = init(Cluster.build(3)
                               .withConfig(config -> config.with(Feature.GOSSIP, Feature.NETWORK)
                                                           .set("hinted_handoff_enabled", false)
-                                                          .set("dynamic_snitch", false))
+                                                          .set("dynamic_snitch", false)
+                                                          // the rows of a page share 1/8 of it
+                                                          .set("internode_max_message_size", "512KiB"))
                               .withInstanceInitializer((loader, node) -> Readiness.install(loader))
                               .start());
         cluster.schemaChange("CREATE KEYSPACE " + SPREAD + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
@@ -148,6 +150,12 @@ public class SortedJsonReadsTest extends JsonIndexTestBase
     private String select(String expression)
     {
         return "SELECT * FROM " + table + " WHERE expr(" + table.substring(table.indexOf('.') + 1) + "_idx, '" + expression + "') LIMIT 100";
+    }
+
+    private long readsByKey()
+    {
+        String name = table.substring(table.indexOf('.') + 1);
+        return cluster.get(2).callOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore(name).metric.readRequests.getCount());
     }
 
     private static long ofRanges(String metric)
@@ -216,9 +224,9 @@ public class SortedJsonReadsTest extends JsonIndexTestBase
         cluster.get(2).executeInternal("UPDATE " + table + " SET note = 'other' WHERE id = 'r1'");
         for (String expression : EXPRESSIONS)
         {
-            long before = rowsFetched(2, table);
+            long before = readsByKey();
             assertThat(cluster.coordinator(1).execute(select(expression), ConsistencyLevel.ALL).length).as(expression).isEqualTo(10);
-            assertThat(rowsFetched(2, table) - before).as(expression).isEqualTo(11);
+            assertThat(readsByKey() - before).as(expression).isEqualTo(1);
         }
     }
 
@@ -244,15 +252,18 @@ public class SortedJsonReadsTest extends JsonIndexTestBase
         createTable(SPREAD);
         // too large to come with the hits
         insert(0, 12, 50_000);
-        for (Verb verb : new Verb[]{ Verb.JSON_SEARCH_REQ, Verb.JSON_ROWS_REQ, Verb.JSON_STATISTICS_REQ })
+        for (String requests : new String[]{ "hits", "rows", "statistics" })
         {
             String select = select(EXPRESSIONS[1]);
-            assertThat(cluster.coordinator(1).execute(select, ConsistencyLevel.ONE).length).as(verb.toString()).isEqualTo(12);
-            IMessageFilters.Filter filter = cluster.filters().outbound().verbs(verb.id).messagesMatching((from, to, message) -> {
+            assertThat(cluster.coordinator(1).execute(select, ConsistencyLevel.ONE).length).as(requests).isEqualTo(12);
+            IMessageFilters.Matcher start = (from, to, message) -> {
                 cluster.get(to).runOnInstance(() -> Readiness.isStarting = true);
                 return false;
-            }).drop();
-            assertThatThrownBy(() -> cluster.coordinator(1).execute(select, ConsistencyLevel.ONE)).as(verb.toString()).hasMessageContaining("Operation failed");
+            };
+            boolean areCounts = requests.equals("statistics");
+            IMessageFilters.Filter filter = cluster.filters().outbound().verbs(areCounts ? Verb.JSON_STATISTICS_REQ.id : Verb.SORTED_READ_REQ.id)
+                                                   .messagesMatching(areCounts ? start : SAIUtil.sortedReads(cluster, requests.equals("rows"), start)).drop();
+            assertThatThrownBy(() -> cluster.coordinator(1).execute(select, ConsistencyLevel.ONE)).as(requests).hasMessageContaining("Operation failed");
             filter.off();
             cluster.forEach(node -> node.runOnInstance(() -> Readiness.isStarting = false));
         }
@@ -270,7 +281,7 @@ public class SortedJsonReadsTest extends JsonIndexTestBase
             assertThatThrownBy(() -> cluster.coordinator(1).execute(select(expression), ConsistencyLevel.THREE)).as(expression).hasMessageContaining("Cannot achieve consistency level THREE");
             assertThat(ofRanges("Unavailables") - before).as(expression).isEqualTo(1);
         }
-        for (Verb verb : new Verb[]{ Verb.JSON_STATISTICS_REQ, Verb.JSON_SEARCH_REQ })
+        for (Verb verb : new Verb[]{ Verb.JSON_STATISTICS_REQ, Verb.SORTED_READ_REQ })
         {
             IMessageFilters.Filter filter = cluster.filters().outbound().verbs(verb.id).drop();
             long timeoutsBefore = ofRanges("Timeouts");

@@ -1245,7 +1245,7 @@ JSON indexes require `Murmur3Partitioner` and count toward the `sai_indexes_per_
 
 | `cassandra.index.json.search_step_limit`
 | 80% of range timeout (2.7 billion at 10 s)
-| Work limit per page on a node (1 per list entry, 5,000 per row read).
+| Work limit of each request of a page on a node (1 per list entry, 5,000 per row read).
 
 | `cassandra.index.json.statistics_validity_in_ms`
 | `10000`
@@ -1277,7 +1277,7 @@ JSON indexes appear in the same virtual tables as SAI indexes, with `null` in co
 
 Sorted searches are also recorded in the slow query log.
 
-To find a search that reads many rows and returns few of them, compare `TotalRowsFetched` with `TotalRowsReturned`. The slow query log has both numbers for each search as `rowsFetched` and `rowsReturned`.
+To find a search that reads many rows and returns few of them, compare `TotalRowsFetched` with `TotalRowsReturned`. The slow query log has both numbers for each search as `rowsFetched` and `rowsReturned`. Rows that a coordinator reads by key, because the replicas differ or the rows were too large to come with their hits, count as reads of the table and not here.
 The table counts all rows that a search reads in its scanned rows and tombstones, also those that don't match, so the tombstone guardrail and the `local_read_size` thresholds can end such a search.
 
 [cols="2,3,3",options="header"]

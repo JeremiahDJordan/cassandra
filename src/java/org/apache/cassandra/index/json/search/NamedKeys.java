@@ -27,7 +27,7 @@ import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.Row;
@@ -45,7 +45,7 @@ import org.apache.cassandra.service.reads.sorted.RowKey;
  */
 final class NamedKeys implements RowKey.Source
 {
-    private final PartitionRangeReadCommand command;
+    private final ReadCommand command;
     private final JsonExpression expression;
     private final SearchLimit work;
     private final FilteredKeys others;
@@ -56,7 +56,7 @@ final class NamedKeys implements RowKey.Source
     private RowKey nextOther;
     private boolean areOthersOver;
 
-    private NamedKeys(PartitionRangeReadCommand command, JsonExpression expression, SearchLimit work, FilteredKeys others, List<RowKey> named)
+    private NamedKeys(ReadCommand command, JsonExpression expression, SearchLimit work, FilteredKeys others, List<RowKey> named)
     {
         this.command = command;
         this.expression = expression;
@@ -71,7 +71,7 @@ final class NamedKeys implements RowKey.Source
      * @return the keys of the rows on this node that the filter may keep. One that the filter names is there only if its row matches, or if the rest of the
      * filter finds it
      */
-    static RowKey.Source filteredKeys(AbstractJsonIndex index, PartitionRangeReadCommand command, JsonExpression expression,
+    static RowKey.Source filteredKeys(AbstractJsonIndex index, ReadCommand command, JsonExpression expression,
                                      List<AbstractBounds<PartitionPosition>> ranges, @Nullable ReplicatedRanges replicated, SearchLimit work)
     {
         Set<ByteBuffer> ids = new LinkedHashSet<>();
@@ -128,7 +128,7 @@ final class NamedKeys implements RowKey.Source
     private boolean isMatch(RowKey key)
     {
         work.spend(SearchSteps.ROW_READ);
-        ImmutableBTreePartition partition = work.read(ReplicaSearch.readByKey(command, key));
+        ImmutableBTreePartition partition = work.read(JsonSortedSearcher.readByKey(command, key));
         Row row = partition.getRow(key.clustering(command.metadata().comparator));
         return row != null && expression.isSatisfiedBy(key.partitionKey, row, command.nowInSec(), null, work);
     }

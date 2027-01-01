@@ -576,12 +576,11 @@ public class SortedReadsTest extends JsonIndexTester
     @Test
     public void testSizeOfStaticRow()
     {
-        assertSizeOfStaticRow(30_000, 1);
-        // the answer is over the weight of one page
-        assertSizeOfStaticRow(100_000, 2);
+        assertSizeOfStaticRow(30_000);
+        assertSizeOfStaticRow(100_000);
     }
 
-    private void assertSizeOfStaticRow(int bytes, int requests)
+    private void assertSizeOfStaticRow(int bytes)
     {
         createTable("CREATE TABLE %s (tenant text, id text, doc text, s text static, PRIMARY KEY (tenant, id))");
         disableCompaction();
@@ -594,7 +593,7 @@ public class SortedReadsTest extends JsonIndexTester
         {
             DatabaseDescriptor.setReadThresholdsEnabled(true);
             for (String select : new String[]{ "SELECT * FROM %s", search("{\"filter\": {\"price\": {\"$gte\": 0}}}"), search("{\"sort\": {\"price\": 1}}") })
-                assertThat(new Scanned(select, select.contains("sort") ? requests : 1).bytes).as(select).isBetween((long) bytes, bytes + 30_000L);
+                assertThat(new Scanned(select).bytes).as(select).isBetween((long) bytes, bytes + 30_000L);
             // each row has the static column in the result
             for (com.datastax.driver.core.Row row : sessionNet().execute(formatQuery(search("{\"sort\": {\"price\": 1}}"))))
                 assertThat(row.getString("s")).hasSize(bytes);

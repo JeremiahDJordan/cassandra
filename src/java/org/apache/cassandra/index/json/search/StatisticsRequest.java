@@ -17,19 +17,24 @@
 package org.apache.cassandra.index.json.search;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadCommandVerbHandler;
 import org.apache.cassandra.db.ReplicaRead;
 import org.apache.cassandra.db.ReplicatedRanges;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.text.ChosenWords;
@@ -47,6 +52,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.reads.CountedRows;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteArrayUtil;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.concurrent.Future;
 
 /**
@@ -151,7 +157,7 @@ public final class StatisticsRequest
 
     private StatisticsAnswer answer(PageLimit work, InetAddressAndPort coordinator)
     {
-        AbstractJsonIndex index = ReplicaSearch.index(command);
+        AbstractJsonIndex index = index(command);
         JsonExpression expression = AbstractJsonIndex.expression(command);
         List<AbstractBounds<PartitionPosition>> named = partitions == null ? null : partitions.ranges;
         switch (question)
@@ -200,7 +206,7 @@ public final class StatisticsRequest
     {
         List<AbstractBounds<PartitionPosition>> ranges = named == null ? Collections.singletonList(command.dataRange().keyRange()) : named;
         // it reads the rows that the filter names
-        try (CountedRows counted = work.countIn(new CountedRows(ReplicaSearch.localRead(command, ranges), () -> work.countRowsRead(1)));
+        try (CountedRows counted = work.countIn(new CountedRows(localRead(command, ranges), () -> work.countRowsRead(1)));
              RowKey.Source keys = NamedKeys.filteredKeys(index, command, expression, ranges, replicated, work))
         {
             return NarrowSearch.countRows(keys);
@@ -213,6 +219,73 @@ public final class StatisticsRequest
         {
             index.onRowsFetched(work.rowsRead());
         }
+    }
+
+    /**
+     * @return the index of a command, if this node can answer with it
+     */
+    static AbstractJsonIndex index(PartitionRangeReadCommand command)
+    {
+        if (command.indexQueryPlan() == null)
+            throw new IndexNotAvailableException(command.metadata());
+        Keyspace.openAndGetStore(command.metadata()).indexManager.checkQueryability(command.indexQueryPlan());
+        return (AbstractJsonIndex) command.indexQueryPlan().getFirst();
+    }
+
+    /**
+     * @return the read that a search is for the metrics and limits of the table
+     */
+    static ReadCommand localRead(PartitionRangeReadCommand command, List<AbstractBounds<PartitionPosition>> ranges)
+    {
+        if (!NamedPartitions.areNamed(ranges))
+            return command;
+        DecoratedKey key = NamedPartitions.key(ranges.get(0));
+        return trackingAs(command, SinglePartitionReadCommand.create(command.metadata(), command.nowInSec(), key, command.columnFilter(), command.clusteringIndexFilter(key)));
+    }
+
+    private static SinglePartitionReadCommand trackingAs(ReadCommand command, SinglePartitionReadCommand read)
+    {
+        if (command.isTrackingWarnings())
+            read.trackWarnings();
+        return read;
+    }
+
+    private static void writeRanges(List<AbstractBounds<PartitionPosition>> ranges, DataOutputPlus out, int version) throws IOException
+    {
+        boolean named = NamedPartitions.areNamed(ranges);
+        out.writeBoolean(named);
+        out.writeUnsignedVInt32(ranges.size());
+        for (AbstractBounds<PartitionPosition> range : ranges)
+        {
+            if (named)
+                ByteBufferUtil.writeWithVIntLength(NamedPartitions.key(range).getKey(), out);
+            else
+                AbstractBounds.rowPositionSerializer.serialize(range, out, version);
+        }
+    }
+
+    private static List<AbstractBounds<PartitionPosition>> readRanges(PartitionRangeReadCommand command, DataInputPlus in, int version) throws IOException
+    {
+        List<AbstractBounds<PartitionPosition>> ranges;
+        if (in.readBoolean())
+            ranges = NamedPartitions.readFrom(in).ranges;
+        else
+        {
+            int count = CheckedInput.readCount(in, Integer.MAX_VALUE);
+            ranges = new ArrayList<>();
+            for (int i = 0; i < count; i++)
+                ranges.add(AbstractBounds.rowPositionSerializer.deserialize(in, command.metadata().partitioner, version));
+        }
+        return ranges;
+    }
+
+    private static long sizeOfRanges(List<AbstractBounds<PartitionPosition>> ranges, int version)
+    {
+        long size = TypeSizes.BOOL_SIZE + TypeSizes.sizeofUnsignedVInt(ranges.size());
+        boolean named = NamedPartitions.areNamed(ranges);
+        for (AbstractBounds<PartitionPosition> range : ranges)
+            size += named ? ByteBufferUtil.serializedSizeWithVIntLength(NamedPartitions.key(range).getKey()) : AbstractBounds.rowPositionSerializer.serializedSize(range, version);
+        return size;
     }
 
     private static final class Serializer implements IVersionedSerializer<StatisticsRequest>
@@ -239,7 +312,7 @@ public final class StatisticsRequest
             if (request.question == Question.WORDS)
                 RankedText.stateSerializer.serialize(request.ranked, out, version);
             if (request.question == Question.EXACT_COUNT)
-                SearchRequest.writeRanges(request.ranges, out, version);
+                writeRanges(request.ranges, out, version);
             else
             {
                 out.writeBoolean(request.partitions != null);
@@ -260,7 +333,7 @@ public final class StatisticsRequest
             Question question = Question.values()[in.readByte()];
             boolean countRows = question.isAboutCounts() && in.readBoolean();
             RankedText ranked = question == Question.WORDS ? RankedText.stateSerializer.deserialize(in, version) : null;
-            List<AbstractBounds<PartitionPosition>> ranges = question == Question.EXACT_COUNT ? SearchRequest.readRanges(command, in, version) : null;
+            List<AbstractBounds<PartitionPosition>> ranges = question == Question.EXACT_COUNT ? readRanges(command, in, version) : null;
             NamedPartitions partitions = ranges == null && in.readBoolean() ? NamedPartitions.readFrom(in) : null;
             byte[] bytes = ranges == null && partitions == null ? CheckedInput.readBytes(in, MAX_BYTES_OF_RANGES) : ByteArrayUtil.EMPTY_BYTE_ARRAY;
             ReplicatedRanges replicated = bytes.length == 0 ? null : ReplicatedRanges.deserialize(bytes, command.metadata().partitioner);
@@ -273,7 +346,7 @@ public final class StatisticsRequest
             return ReadCommand.serializer.serializedSize(request.command, version)
                    + 1 + (request.question.isAboutCounts() ? TypeSizes.BOOL_SIZE : 0)
                    + (request.question == Question.WORDS ? RankedText.stateSerializer.serializedSize(request.ranked, version) : 0)
-                   + (request.question == Question.EXACT_COUNT ? SearchRequest.sizeOfRanges(request.ranges, version)
+                   + (request.question == Question.EXACT_COUNT ? sizeOfRanges(request.ranges, version)
                                                                : TypeSizes.BOOL_SIZE + (request.partitions != null ? request.partitions.size()
                                                                                                                          : ByteArrayUtil.serializedSizeWithVIntLength(replicated(request))))
                    + TypeSizes.sizeofUnsignedVInt(request.page) + TypeSizes.sizeofUnsignedVInt(request.usedSteps) + TypeSizes.sizeof(request.mayRefuse);
