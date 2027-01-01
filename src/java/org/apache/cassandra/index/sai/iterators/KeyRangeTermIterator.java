@@ -76,8 +76,10 @@ public class KeyRangeTermIterator extends KeyRangeIterator
     {
         final List<KeyRangeIterator> tokens = new ArrayList<>(1 + view.sstableIndexes.size());
 
+        // The iterator of a memtable covers all tokens of its shards until it is used. Without matches it's left out, so
+        // that sstables whose keys don't overlap aren't merged because of it.
         KeyRangeIterator memtableIterator = e.context.searchMemtable(queryContext, view.memtableIndexes, e, keyRange);
-        if (memtableIterator != null)
+        if (hasKeys(memtableIterator))
             tokens.add(memtableIterator);
 
         for (final SSTableIndex index : view.sstableIndexes)
@@ -113,6 +115,24 @@ public class KeyRangeTermIterator extends KeyRangeIterator
         }
 
         return KeyRangeUnionIterator.build(tokens);
+    }
+
+    /**
+     * Returns whether the iterator has a key, and closes it if it has none or fails.
+     */
+    private static boolean hasKeys(KeyRangeIterator iterator)
+    {
+        boolean hasKeys = false;
+        try
+        {
+            hasKeys = iterator != null && iterator.hasNext();
+        }
+        finally
+        {
+            if (!hasKeys)
+                FileUtils.closeQuietly(iterator);
+        }
+        return hasKeys;
     }
 
     protected PrimaryKey computeNext()
