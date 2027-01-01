@@ -2009,6 +2009,34 @@ public class SegmentTest
     }
 
     /**
+     * The segments follow each other in the order. The first one has fewer matches than the page needs, and each of the others has enough for the rest.
+     */
+    @Test
+    public void testCollectsInNoMoreSegmentsThanThePageNeeds() throws Exception
+    {
+        int rows = 2000;
+        List<SortedSearch.Input> inputs = new ArrayList<>();
+        try
+        {
+            for (int input = 0; input < 8; input++)
+            {
+                String[] documents = new String[rows];
+                for (int row = 0; row < rows; row++)
+                    documents[row] = "{\"a\":" + (input * rows + row) + ",\"b\":" + (row < (input == 0 ? 10 : 500)) + '}';
+                inputs.add(new SortedSearch.Input(segment(documents), rows(rows), 0));
+            }
+            SortedSearch search = new SortedSearch(inputs, "a", false, List.of(SegmentCondition.anyOf("b", value("true"))), null, 25, SortedSearch.Way.COLUMN);
+            assertThat(search.search()).extracting(hit -> hit.input * rows + hit.row).containsExactlyElementsOf(IntStream.concat(IntStream.range(0, 10), IntStream.range(rows, rows + 15)).boxed().collect(Collectors.toList()));
+            assertThat(search.collected()).isEqualTo(510);
+        }
+        finally
+        {
+            for (SortedSearch.Input input : inputs)
+                input.segment().close();
+        }
+    }
+
+    /**
      * The first segment has the earliest dates, but at the same price the last segment has the first token.
      */
     @Test
