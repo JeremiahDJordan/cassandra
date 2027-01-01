@@ -47,6 +47,7 @@ import com.google.common.base.Strings;
 import org.assertj.core.api.ThrowableAssert;
 import org.junit.Test;
 
+import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.json.search.FilterTooLargeException;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
@@ -1203,7 +1204,7 @@ public class TextSegmentTest
                 filter.restart();
                 assertThat(hits(segment.ranked(ranked, null, arrays).best(2, filter, first.get(1), new WorstScore(), work)))
                           .isEqualTo(expected.subList(2, 4));
-                assertThat(walked[0]).isGreaterThan((long) rows * SearchSteps.MIN_WALKED);
+                assertThat(walked[0]).isGreaterThan((long) rows * SearchSteps.WORD_WALKED);
                 assertThat(held).isEmpty();
                 if (narrow && isRoom)
                 {
@@ -1279,6 +1280,30 @@ public class TextSegmentTest
                 assertThat(filter.starts).isEqualTo(1);
                 // each other word would be looked at, and its row
                 assertThat(spent[0]).as("cheap: " + isCheap).isLessThan(rows * (long) SearchSteps.MATCH / 2);
+            }
+        }
+    }
+
+    /**
+     * A pattern with a wildcard is compared with all letters of a word, and a word with edits only with the first ones of most others.
+     */
+    @Test
+    public void testStepsOfLongWords() throws Exception
+    {
+        int words = 20_000;
+        Random random = new Random(3);
+        try (TextSegment segment = segment(IntStream.range(0, words).mapToObj(row -> random.ints(64, 'a', 'g').mapToObj(Character::toString).collect(Collectors.joining()))))
+        {
+            for (StringPattern pattern : List.of(StringPattern.like("%zz_z%", null), StringPattern.fuzzy("abcdefabcdef", 2, 0)))
+            {
+                long[] steps = new long[1];
+                Words list = segment.wordList(0);
+                for (boolean hasMatch = list.startMatching(pattern, more -> (steps[0] += more) > 0); hasMatch; )
+                    hasMatch = list.nextMatch(more -> (steps[0] += more) > 0);
+                if (pattern.isLengthLimited())
+                    assertThat(steps[0]).as(pattern.definition()).isLessThan(10L * words);
+                else
+                    assertThat(steps[0]).as(pattern.definition()).isGreaterThan(20L * words);
             }
         }
     }

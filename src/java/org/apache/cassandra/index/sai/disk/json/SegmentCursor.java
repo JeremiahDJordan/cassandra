@@ -359,7 +359,7 @@ public final class SegmentCursor implements KeySource
                 }
                 int dead = wanted.deadLength();
                 if (dead > 0)
-                    wanted.countSkipped(skipKeys(dead, wanted.stringAt()));
+                    wanted.countSkipped(skipKeys(dead));
             }
             byte[] next = wanted.next();
             if (wanted.isOver() || blockEnd == segment.endOfKeys())
@@ -400,18 +400,17 @@ public final class SegmentCursor implements KeySource
     /**
      * Goes to the last of the next keys in the block that all share so many bytes with the current one.
      *
-     * @param from the part of the keys before it isn't counted
-     * @return the steps of a test of each of them
+     * @return how many they are
      */
-    private long skipKeys(int shared, int from) throws IOException
+    private int skipKeys(int shared) throws IOException
     {
-        long steps = 0;
+        int skipped = 0;
         while ((entry + 1 < entries || readEntries(ENTRIES_AT_ONCE)) && sharedOf[entry + 1] >= shared)
         {
             entry++;
-            steps += SearchSteps.walked(lengthOf[entry] - from);
+            skipped++;
         }
-        return steps;
+        return skipped;
     }
 
     /**

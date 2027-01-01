@@ -71,6 +71,7 @@ import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.search.FilterTooLargeException;
+import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.json.text.RowFilter;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -3944,6 +3945,36 @@ public class SegmentTest
             assertEquals(2, rows.next());
             assertEquals(3, rows.next());
             assertEquals(5, rows.next());
+        }
+    }
+
+    /**
+     * A search that has to stop closes its filters without another error.
+     */
+    @Test
+    public void testFilterOfStoppedSearchCloses() throws Exception
+    {
+        String[] documents = new String[4000];
+        Arrays.setAll(documents, row -> "{\"a\": " + row % 4 + '}');
+        List<SegmentCondition> conditions = List.of(SegmentCondition.range("a", number(0), false, null, false));
+        try (SegmentReader segment = segment(documents))
+        {
+            for (RuntimeException reason : List.of(new SearchTooExpensiveException("Too many steps"), new AbortedOperationException()))
+            {
+                boolean[] isStopped = new boolean[1];
+                int[] refused = new int[1];
+                SegmentFilter filter = new SegmentFilter(segment, rows(documents.length), conditions, new int[]{ 0, documents.length }, steps -> {
+                    if (isStopped[0])
+                    {
+                        refused[0]++;
+                        throw reason;
+                    }
+                });
+                assertEquals(1, filter.rows().next());
+                isStopped[0] = true;
+                filter.close();
+                assertEquals(1, refused[0]);
+            }
         }
     }
 

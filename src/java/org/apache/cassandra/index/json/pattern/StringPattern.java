@@ -82,6 +82,7 @@ public final class StringPattern
     private final int[] borders;
     private final boolean isPrefix;
     private final boolean isOneString;
+    private final boolean isLengthLimited;
     /** The same word with fewer edits, from none on; empty for a pattern with wildcards, {@code null} when distances aren't needed. */
     @Nullable
     private final StringPattern[] nearer;
@@ -101,6 +102,7 @@ public final class StringPattern
             automaton = compiled.type == CompiledAutomaton.AUTOMATON_TYPE.ALL ? Automata.makeAnyBinary() : compiled.type == CompiledAutomaton.AUTOMATON_TYPE.NONE ? none() : compiled.automaton;
         this.run = isOneString || compiled.runAutomaton == null ? new ByteRunAutomaton(automaton, true, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT) : compiled.runAutomaton;
         this.prefix = AutomatonQueries.commonPrefixBytes(compiled);
+        this.isLengthLimited = isOneString || Boolean.TRUE.equals(compiled.finite);
         this.isPrefix = false;
         this.literal = null;
         this.trailing = false;
@@ -119,6 +121,7 @@ public final class StringPattern
         this.grams = grams;
         this.isPrefix = !leading && trailing;
         this.isOneString = !leading && !trailing;
+        this.isLengthLimited = isOneString;
         this.automaton = null;
         this.run = null;
         this.nearer = new StringPattern[0];
@@ -612,6 +615,14 @@ public final class StringPattern
             liveTable = table;
         }
         return table;
+    }
+
+    /**
+     * @return whether only strings up to some length match, as those with a few edits. Most others are then ruled out by a few of their first bytes
+     */
+    public boolean isLengthLimited()
+    {
+        return isLengthLimited;
     }
 
     /**

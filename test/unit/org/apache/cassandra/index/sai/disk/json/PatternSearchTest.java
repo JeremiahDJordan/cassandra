@@ -34,6 +34,8 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import com.google.common.base.Strings;
+
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
@@ -54,6 +56,7 @@ import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.json.text.FilterCache;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.json.text.SharedWalk;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Injections;
@@ -552,17 +555,34 @@ public class PatternSearchTest
             memory.add(ByteBufferUtil.bytes("{\"s\":\"" + row * 7919 % 100_000 + "-" + row + "\",\"few\":" + row % 5000 + '}'));
         try (SegmentReader segment = segment(memory))
         {
-            // a step for each letter of 20,000 strings of 8 to 11 letters, two if they are compressed
-            assertTooExpensive(memory, segment, "%-4410%", 150_000);
+            // each of 20,000 strings is walked over
+            assertTooExpensive(memory, segment, "%-4410%", 20_000 * SearchSteps.KEY_WALKED);
             List<SegmentCondition> found = List.of(limited("%-4410%", 450_000));
             // a search pays once for all of its pages, and as much when another one has found the rows before
             for (int page = 0; page < 5; page++)
                 assertThat(rows(segment, found, 10)).containsExactly(4410);
-            assertThatThrownBy(() -> rows(segment, List.of(limited("%-4410%", 150_000)), 10)).isInstanceOf(SearchTooExpensiveException.class);
+            assertThatThrownBy(() -> rows(segment, List.of(limited("%-4410%", 20_000 * SearchSteps.KEY_WALKED)), 10)).isInstanceOf(SearchTooExpensiveException.class);
             // only the blocks with strings that begin like the pattern are read
             assertThat(rows(segment, List.of(limited("470__-1395", 30_000)), 10)).containsExactly(1395);
             // the strings of four rows are looked up
             assertThat(rows(segment, List.of(SegmentCondition.anyOf("few", number(4410)), limited("%-4410", 30_000)), 10)).containsExactly(4410);
+        }
+    }
+
+    /**
+     * Long strings that begin alike take about as long as short ones, so a search may look at as many of them.
+     */
+    @Test
+    public void testLimitOfStringsThatShareStarts() throws Exception
+    {
+        String start = Strings.repeat("shared", 20);
+        int rows = 20_000;
+        MemorySegment memory = new MemorySegment(new OpOrder());
+        for (int row = 0; row < rows; row++)
+            memory.add(ByteBufferUtil.bytes("{\"s\":\"" + start + row + "\"}"));
+        try (SegmentReader segment = segment(memory))
+        {
+            assertThat(rows(segment, List.of(limited("%d4410%", 450_000)), 10)).containsExactly(4410);
         }
     }
 
