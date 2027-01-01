@@ -91,6 +91,8 @@ public abstract class SortedReadTester extends TestBaseImpl
         Cluster cluster = Cluster.build(nodes)
                                  .withConfig(config -> config.with(Feature.GOSSIP, Feature.NETWORK)
                                                              .set("dynamic_snitch", false)
+                                                             // no node is avoided because it was slow before
+                                                             .set("dynamic_snitch_badness_threshold", Double.MAX_VALUE)
                                                              .set("hinted_handoff_enabled", false))
                                  .start();
         cluster.setUncaughtExceptionsFilter(t -> INJECTED.equals(t.getMessage()));
@@ -268,7 +270,7 @@ public abstract class SortedReadTester extends TestBaseImpl
         long ringVersion = StorageService.instance.getTokenMetadata().getRingVersion();
         DecoratedKey key = ((SinglePartitionReadCommand) command).partitionKey();
         ReplicaPlan.ForRangeRead plan = ReplicaPlans.forRangeRead(Keyspace.open(KEYSPACE), command.indexQueryPlan(), consistency, new Bounds<>(key, key), 1);
-        return SortedReadPlan.of(Collections.singletonList(plan), ringVersion);
+        return SortedReadPlan.of(Collections.singletonList(plan), null, ringVersion);
     }
 
     private static NonThrowingCloseable changeRing(String change)

@@ -16,6 +16,7 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -217,8 +218,10 @@ public class SortedReadRetryTest extends SortedReadTester
         setRetry("100ms");
         IMessageFilters.Filter silent = cluster.filters().outbound().verbs(Verb.SORTED_READ_RSP.id).from(2).drop();
         int retried = 0;
-        for (int key = 0; key < PARTITIONS; key++)
+        // the nodes take turns at being the first one
+        for (int i = 0; i < 20 * PARTITIONS && retried < 3; i++)
         {
+            int key = i % PARTITIONS;
             List<Integer> asked = new CopyOnWriteArrayList<>();
             IMessageFilters.Filter record = cluster.filters().outbound().verbs(Verb.SORTED_READ_REQ.id).from(1).messagesMatching((from, to, message) -> {
                 asked.add(to);
@@ -236,6 +239,34 @@ public class SortedReadRetryTest extends SortedReadTester
     }
 
     /**
+     * A large page needs several reads. A coordinator without the partition can ask each of its replicas.
+     */
+    @Test
+    public void testLargePageWhileReplicasDiffer()
+    {
+        setRetry("NEVER");
+        int rows = 5500;
+        for (int start = 0; start < rows; start += 500)
+        {
+            StringBuilder batch = new StringBuilder("BEGIN UNLOGGED BATCH ");
+            for (int c = start; c < start + 500; c++)
+                batch.append("INSERT INTO ").append(table).append(" (k, c, v) VALUES (1000, ").append(c).append(", ").append(c).append("); ");
+            cluster.coordinator(1).execute(batch + "APPLY BATCH", ConsistencyLevel.ALL);
+        }
+        for (int node = 1; node <= 4; node++)
+        {
+            for (int c = 0; c < 100; c++)
+                cluster.get(node).executeInternal("UPDATE " + table + " SET v = ? WHERE k = 1000 AND c = ?", (c * 53 + node * 1300) % rows, c);
+        }
+        for (int coordinator = 1; coordinator <= 4; coordinator++)
+        {
+            Object[][] found = cluster.coordinator(coordinator).execute("SELECT c FROM " + table + " WHERE k = 1000 ORDER BY v LIMIT 6000", ConsistencyLevel.ONE);
+            assertThat(found.length).as("coordinator %s", coordinator).isEqualTo(rows);
+            assertThat(Arrays.stream(found).map(row -> row[0]).distinct().count()).as("coordinator %s", coordinator).isEqualTo(rows);
+        }
+    }
+
+    /**
      * The node that was asked first answers late, and the spare one not at all.
      */
     @Test
@@ -245,27 +276,22 @@ public class SortedReadRetryTest extends SortedReadTester
         for (int key = 0; key < PARTITIONS; key++)
         {
             String query = "SELECT c FROM " + table + " WHERE k = " + key + " ORDER BY v LIMIT 5";
+            Object[][] rows = cluster.coordinator(1).execute(query, ConsistencyLevel.ALL);
+            assertThat(rows.length).isEqualTo(5);
             List<Integer> asked = new CopyOnWriteArrayList<>();
-            IMessageFilters.Filter record = cluster.filters().outbound().verbs(Verb.SORTED_READ_REQ.id).from(1).messagesMatching((from, to, message) -> {
+            IMessageFilters.Filter requests = cluster.filters().outbound().verbs(Verb.SORTED_READ_REQ.id).from(1).messagesMatching((from, to, message) -> {
                 asked.add(to);
                 return false;
             }).drop();
-            Object[][] rows = cluster.coordinator(1).execute(query, ConsistencyLevel.ONE);
-            record.off();
-            assertThat(rows.length).isEqualTo(5);
-            // the coordinator has the partition itself
-            if (asked.isEmpty())
-                continue;
-
-            int first = asked.get(0);
-            IMessageFilters.Filter late = cluster.filters().outbound().verbs(Verb.SORTED_READ_RSP.id).messagesMatching((from, to, message) -> {
-                if (from != first)
+            IMessageFilters.Filter answers = cluster.filters().outbound().verbs(Verb.SORTED_READ_RSP.id).messagesMatching((from, to, message) -> {
+                if (from != asked.get(0))
                     return true;
                 Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
                 return false;
             }).drop();
             assertThat(cluster.coordinator(1).execute(query, ConsistencyLevel.ONE)).as("partition %s", key).isDeepEqualTo(rows);
-            late.off();
+            requests.off();
+            answers.off();
         }
     }
 }

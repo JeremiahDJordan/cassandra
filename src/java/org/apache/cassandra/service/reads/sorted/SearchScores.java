@@ -13,17 +13,20 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.cassandra.index.json.search;
+package org.apache.cassandra.service.reads.sorted;
 
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
+import java.util.function.ToDoubleFunction;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.utils.Clock;
 
@@ -33,15 +36,15 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 /**
  * The time a node takes to answer compared with the other nodes asked the same question.
  */
-final class SearchScores
+public final class SearchScores
 {
     @VisibleForTesting
-    static volatile SearchScores instance = new SearchScores(Clock.Global::nanoTime);
+    public static volatile SearchScores instance = new SearchScores(Clock.Global::nanoTime);
     private static final double MAX = 10;
     /** Answers in less time than this are equally good. */
     private static final long MIN_NANOS = MILLISECONDS.toNanos(1);
     private static final long HALF_LIFE = SECONDS.toNanos(10);
-    private static final long RETRY_INTERVAL = MILLISECONDS.toNanos(4 * NodeSearches.MAX_WAIT_MILLIS);
+    private static final long RETRY_INTERVAL = MILLISECONDS.toNanos(4 * RankedReads.MAX_WAIT_MILLIS);
 
     private static final class Score
     {
@@ -72,7 +75,7 @@ final class SearchScores
         this.clock = clock;
     }
 
-    double of(InetAddressAndPort node)
+    public double of(InetAddressAndPort node)
     {
         Score score = scores.get(node);
         if (score == null)
@@ -85,6 +88,18 @@ final class SearchScores
     }
 
     /**
+     * Keeps the given order among those close enough to the best.
+     */
+    public static <T> Comparator<T> byScore(Iterable<T> choices, ToDoubleFunction<T> score)
+    {
+        double best = Double.MAX_VALUE;
+        for (T choice : choices)
+            best = Math.min(best, score.applyAsDouble(choice));
+        double limit = best * (1 + DatabaseDescriptor.getDynamicBadnessThreshold());
+        return Comparator.comparingDouble(choice -> Math.max(limit, score.applyAsDouble(choice)));
+    }
+
+    /**
      * @return whether the answer can be that to a request from before the failure, which doesn't say that the node is well again
      */
     private static boolean isFailed(@Nullable Score score, long now)
@@ -92,7 +107,7 @@ final class SearchScores
         return score != null && score.lastChoice != null && score.at(now) > MAX / 2;
     }
 
-    void onFailure(InetAddressAndPort node)
+    public void onFailure(InetAddressAndPort node)
     {
         scores.put(node, new Score(MAX, clock.getAsLong(), true));
     }
@@ -100,7 +115,7 @@ final class SearchScores
     /**
      * A node that is faster than the others doesn't make them slow, as the coordinator itself often is.
      */
-    void record(Map<InetAddressAndPort, Long> times)
+    public void record(Map<InetAddressAndPort, Long> times)
     {
         if (times.size() < 2)
         {

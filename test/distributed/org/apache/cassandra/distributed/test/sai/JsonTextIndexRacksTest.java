@@ -47,9 +47,9 @@ import org.apache.cassandra.index.json.JsonTableModel.Row;
 import org.apache.cassandra.index.json.ScanningJsonIndex;
 import org.apache.cassandra.index.json.TextModel;
 import org.apache.cassandra.index.json.search.JsonSearchMetrics;
-import org.apache.cassandra.index.json.search.SearchScoresTest;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.reads.sorted.SearchScoresTest;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;

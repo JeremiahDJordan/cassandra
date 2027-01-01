@@ -16,9 +16,11 @@
 package org.apache.cassandra.service.reads.sorted;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionPosition;
@@ -85,8 +87,9 @@ public final class SortedReadPlan
 
     /**
      * @param plans in the order of the ring, each with a token range or a named partition
+     * @param order in which the replicas are asked, {@code null} for that of the plans
      */
-    public static SortedReadPlan of(List<ReplicaPlan.ForRangeRead> plans, long ringVersion)
+    public static SortedReadPlan of(List<ReplicaPlan.ForRangeRead> plans, @Nullable Comparator<Replica> order, long ringVersion)
     {
         List<Range> ranges = new ArrayList<>(plans.size());
         Set<InetAddressAndPort> all = new LinkedHashSet<>();
@@ -101,6 +104,8 @@ public final class SortedReadPlan
                 if (!plan.contacts().contains(replica))
                     candidates.add(replica);
             }
+            if (order != null)
+                candidates.sort(order);
             ranges.add(new Range(plan.range(), new Replicas(candidates, plan.contacts().size())));
         }
         ReplicaPlan.ForRangeRead first = plans.get(0);
