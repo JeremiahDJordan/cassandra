@@ -177,8 +177,7 @@ final class SegmentMatches implements Closeable
         this.wanted = wanted;
         this.runs = runs;
         this.work = work;
-        boolean isRange = wanted.kind == SegmentCondition.Kind.PATTERN && wanted.pattern.isPrefix() && wanted.pattern.prefix().length <= SegmentKeys.MAX_STRING_BYTES
-                          && !PatternMatches.hasElements(wanted, cursor);
+        boolean isRange = wanted.isStartOfString() && !PatternMatches.hasElements(wanted, cursor);
         this.condition = isRange ? wanted.rangeOfStrings() : wanted;
         try
         {
