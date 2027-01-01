@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Set;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
@@ -170,7 +171,7 @@ public final class JsonSortedPager extends SortedReadPager
     protected long timeoutNanos()
     {
         // the counts before the hits have the time of a range read, also for named partitions
-        return ofCounts.getTimeout(NANOSECONDS);
+        return wantsTotal() ? DatabaseDescriptor.getAggregationRpcTimeout(NANOSECONDS) : ofCounts.getTimeout(NANOSECONDS);
     }
 
     @Override
