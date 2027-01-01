@@ -625,7 +625,8 @@ public class PatternSearchTest
                 };
                 List<SegmentCondition> conditions = List.of(SegmentCondition.matching("s", StringPattern.like("%-4410%", null), false, limit));
                 walks.reset();
-                PatternMatches.findInAll(List.of(segment, other), conditions, limit);
+                List<int[]> all = List.of(new int[]{ 0, segment.rowCount() }, new int[]{ 0, other.rowCount() });
+                PatternMatches.findInAll(List.of(segment, other), all, conditions, limit);
                 assertThat(shared.get()).as("capacity " + ofTest).isOne();
                 assertThat(rows(segment, conditions, 10)).containsExactly(4410);
                 assertThat(rows(other, conditions, 10)).containsExactly(4410);
@@ -634,9 +635,9 @@ public class PatternSearchTest
                 assertThat(walks.get()).as("capacity " + ofTest).isEqualTo(2);
 
                 // the strings with a start are in one place, which the search goes to itself, but not if they are in arrays
-                PatternMatches.findInAll(List.of(segment, other), List.of(SegmentCondition.matching("s", StringPattern.like("4410%", null), false, limit)), limit);
+                PatternMatches.findInAll(List.of(segment, other), all, List.of(SegmentCondition.matching("s", StringPattern.like("4410%", null), false, limit)), limit);
                 assertThat(shared.get()).as("capacity " + ofTest).isOne();
-                PatternMatches.findInAll(List.of(segment, other), List.of(SegmentCondition.matching("e", StringPattern.like("4410%", null), false, limit)), limit);
+                PatternMatches.findInAll(List.of(segment, other), all, List.of(SegmentCondition.matching("e", StringPattern.like("4410%", null), false, limit)), limit);
                 assertThat(shared.get()).as("capacity " + ofTest).isEqualTo(2);
             }
         }
@@ -715,6 +716,90 @@ public class PatternSearchTest
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * If nearly all strings have the pieces of a pattern, it takes less to walk over the strings than to look up each of them. The pieces still tell which long strings can't match.
+     */
+    @Test
+    public void testFrequentAndRarePiecesOfStrings() throws Exception
+    {
+        int rows = 20_000;
+        MemorySegment memory = new MemorySegment(new OpOrder(), BufferType.OFF_HEAP, Set.of("s"), null);
+        List<String> strings = new ArrayList<>();
+        for (int row = 0; row < rows; row++)
+        {
+            String end = row % 100 == 7 ? "long".repeat(SegmentKeys.MAX_STRING_BYTES / 4) : "";
+            strings.add((row % 50 == 7 ? "a " : "the ") + "number " + row + ' ' + end + (row % 1000 == 7 ? " the end" : ""));
+            memory.add(ByteBufferUtil.bytes("{\"s\":\"" + strings.get(row) + "\"}"));
+        }
+        try (SegmentReader segment = segment(memory))
+        {
+            for (String part : List.of("the", "number 4711 ", "the number 12"))
+            {
+                // a look-up for each of the rows with "the" would take 20 million
+                SearchLimit limit = limit(part.equals("the") ? 1_000_000 : 100_000 + 2000 * strings.stream().filter(string -> string.contains(part)).count());
+                SegmentCondition condition = SegmentCondition.matching("s", StringPattern.like("%" + part + "%", null), true, limit);
+                // of a string that is longer than its key only a read tells, unless it lacks a piece
+                List<Integer> toRead = new ArrayList<>();
+                long count = RowSearch.count(segment, List.of(condition), new int[]{ 0, rows }, new int[0], toRead::add, null, steps -> {});
+                assertThat(toRead).as(part).allMatch(row -> strings.get(row).contains(part));
+                assertThat(count + toRead.size()).as(part).isEqualTo(strings.stream().filter(string -> string.contains(part)).count());
+            }
+        }
+    }
+
+    @Test
+    public void testPiecesOfStringsWithOneLongStart() throws Exception
+    {
+        int rows = 20_000;
+        MemorySegment memory = new MemorySegment(new OpOrder(), BufferType.OFF_HEAP, Set.of("s"), null);
+        String start = "x".repeat(SegmentKeys.MAX_STRING_BYTES);
+        for (int row = 0; row < rows; row++)
+            memory.add(ByteBufferUtil.bytes("{\"s\":\"" + start + (row % 1000 == 7 ? " needle " : " other ") + row + "\"}"));
+        try (SegmentReader segment = segment(memory))
+        {
+            SegmentCondition condition = SegmentCondition.matching("s", StringPattern.like("%needle%", null), true, NO_LIMIT);
+            List<Integer> toRead = new ArrayList<>();
+            assertThat(RowSearch.count(segment, List.of(condition), new int[]{ 0, rows }, new int[0], toRead::add, null, NO_LIMIT)).isZero();
+            assertThat(toRead).hasSize(rows / 1000).allMatch(row -> row % 1000 == 7);
+        }
+    }
+
+    @Test
+    public void testFrequentPiecesInFewRows() throws Throwable
+    {
+        int rows = 20_000;
+        MemorySegment memory = new MemorySegment(new OpOrder(), BufferType.OFF_HEAP, Set.of("s"), null);
+        for (int row = 0; row < rows; row++)
+            memory.add(ByteBufferUtil.bytes("{\"s\":\"the number " + row + "\"}"));
+        long capacity = FilterCache.instance.capacity();
+        FilterCache.instance.setCapacity(0);
+        Injections.Counter walks = Injections.newCounter("walks_over_strings_with_pieces")
+                                             .add(InvokePointBuilder.newInvokePoint().onClass(PatternMatches.class).onMethod("walkOverKeys"))
+                                             .build();
+        Injections.inject(walks);
+        try (SegmentReader first = segment(memory); SegmentReader second = segment(memory))
+        {
+            for (int end : new int[]{ 0, 10, rows })
+            {
+                List<SegmentReader> segments = List.of(first.forSearch(null), second.forSearch(null));
+                List<SegmentCondition> conditions = List.of(SegmentCondition.matching("s", StringPattern.like("%the%", null), true, NO_LIMIT));
+                int[] runs = end == 0 ? new int[0] : new int[]{ 0, end };
+                walks.reset();
+                PatternMatches.findInAll(segments, List.of(runs, runs), conditions, NO_LIMIT);
+                long count = 0;
+                for (SegmentReader segment : segments)
+                    count += end == 0 ? 0 : RowSearch.count(segment, conditions, runs, new int[0], row -> {}, null, NO_LIMIT);
+                assertThat(count).isEqualTo(2L * end);
+                assertThat(walks.get()).as("rows " + end).isEqualTo(end == rows ? 2 : 0);
+            }
+        }
+        finally
+        {
+            Injections.deleteAll();
+            FilterCache.instance.setCapacity(capacity);
         }
     }
 
