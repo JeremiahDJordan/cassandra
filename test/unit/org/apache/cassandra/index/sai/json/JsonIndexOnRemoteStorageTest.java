@@ -381,6 +381,42 @@ public class JsonIndexOnRemoteStorageTest
         }
 
         /**
+         * A merge compares what it reads with the checksums, and reads it again if that is damaged.
+         */
+        @Test
+        public void testDamagedReadOfMerge() throws Exception
+        {
+            int[] reads = new int[2];
+            for (boolean isDamaged : new boolean[]{ false, true })
+            {
+                createTable("CREATE TABLE %s (id int PRIMARY KEY, doc text)");
+                disableCompaction();
+                String index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + '\'');
+                for (int i = 0; i < 2000; i++)
+                {
+                    execute("INSERT INTO %s (id, doc) VALUES (?, ?)", i, "{\"n\": " + i + '}');
+                    if (i % 1000 == 999)
+                        flush();
+                }
+                NetworkStorageProvider.fileSystem().damageNextReadOf(isDamaged ? "SAI Keys.db" : null);
+                try
+                {
+                    StorageReads.Recording merge = NetworkStorageProvider.readsOf(() -> {
+                        compact();
+                        return null;
+                    });
+                    reads[isDamaged ? 1 : 0] = merge.countBy(read -> read.kind).get("SAI Keys.db");
+                }
+                finally
+                {
+                    NetworkStorageProvider.fileSystem().damageNextReadOf(null);
+                }
+                assertThat(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"n\": {\"$gte\": 0}}}')")).hasSize(2000);
+            }
+            assertThat(reads[1]).isEqualTo(reads[0] + 1);
+        }
+
+        /**
          * Each request takes about as long as a read.
          */
         @Test
