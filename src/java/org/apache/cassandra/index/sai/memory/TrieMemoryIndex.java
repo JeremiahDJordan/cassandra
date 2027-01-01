@@ -375,7 +375,7 @@ public class TrieMemoryIndex extends MemoryIndex
         {
             return KeyRangeIterator.empty();
         }
-        return new FilteringKeyRangeIterator(new SortedSetKeyRangeIterator(primaryKeys.keys()), keyRange);
+        return new FilteringKeyRangeIterator(new SortedSetKeyRangeIterator(primaryKeys.keys()), keyRange, indexContext.keyFactory());
     }
 
     private KeyRangeIterator rangeMatch(Expression expression, AbstractBounds<PartitionPosition> keyRange)
@@ -401,7 +401,7 @@ public class TrieMemoryIndex extends MemoryIndex
 
         return mergingIteratorBuilder.isEmpty()
                ? KeyRangeIterator.empty()
-               : new FilteringKeyRangeIterator(mergingIteratorBuilder.build(), keyRange);
+               : new FilteringKeyRangeIterator(mergingIteratorBuilder.build(), keyRange, indexContext.keyFactory());
     }
 
     @Override
