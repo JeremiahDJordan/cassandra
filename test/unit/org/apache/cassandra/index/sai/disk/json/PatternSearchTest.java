@@ -574,7 +574,7 @@ public class PatternSearchTest
     {
         MemorySegment memory = new MemorySegment(new OpOrder());
         for (int row = 0; row < 20_000; row++)
-            memory.add(ByteBufferUtil.bytes("{\"s\":\"" + row * 7919 % 100_000 + "-" + row + "\"}"));
+            memory.add(ByteBufferUtil.bytes("{\"s\":\"" + row * 7919 % 100_000 + "-" + row + "\",\"e\":[\"" + row + "\"]}"));
         long capacity = FilterCache.instance.capacity();
         long nanosAlone = SharedWalk.nanosAlone;
         SharedWalk.nanosAlone = 0;
@@ -609,6 +609,12 @@ public class PatternSearchTest
                 assertThat(rows(other, conditions, 10)).containsExactly(4410);
                 // one for each segment, as the search takes what was found before
                 assertThat(walks.get()).as("capacity " + ofTest).isEqualTo(2);
+
+                // the strings with a start are in one place, which the search goes to itself, but not if they are in arrays
+                PatternMatches.findInAll(List.of(segment, other), List.of(SegmentCondition.matching("s", StringPattern.like("4410%", null), false, limit)), limit);
+                assertThat(shared.get()).as("capacity " + ofTest).isOne();
+                PatternMatches.findInAll(List.of(segment, other), List.of(SegmentCondition.matching("e", StringPattern.like("4410%", null), false, limit)), limit);
+                assertThat(shared.get()).as("capacity " + ofTest).isEqualTo(2);
             }
         }
         finally

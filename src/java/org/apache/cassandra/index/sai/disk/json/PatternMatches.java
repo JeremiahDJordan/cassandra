@@ -377,6 +377,8 @@ public final class PatternMatches implements Closeable
         List<KeyWalk> walks = new ArrayList<>(segments.size());
         for (SegmentReader segment : segments)
         {
+            if (isRange(pattern, segment))
+                continue;
             // the rows or the ranks, and those in doubt
             long bytes = 2L * segment.rowCount() / Byte.SIZE;
             boolean isKept = FilterCache.instance.canHold(bytes);
@@ -385,6 +387,19 @@ public final class PatternMatches implements Closeable
         }
         walks.sort(Comparator.comparingInt(walk -> -walk.segment.rowCount()));
         SharedWalk.start(walks, limit);
+    }
+
+    /**
+     * @return whether the search takes the rows from the keys of the strings with a start, which are in one place
+     */
+    private static boolean isRange(SegmentCondition pattern, SegmentReader segment) throws IOException
+    {
+        if (!pattern.isStartOfString())
+            return false;
+        try (SegmentCursor cursor = segment.cursor())
+        {
+            return !hasElements(pattern, cursor);
+        }
     }
 
     private static final class KeyWalk implements SharedWalk.Part

@@ -1035,6 +1035,14 @@ public final class SegmentCondition
     }
 
     /**
+     * @return whether it is a pattern for strings with a start that a key has, whose keys are in one place
+     */
+    boolean isStartOfString()
+    {
+        return kind == Kind.PATTERN && pattern.isPrefix() && pattern.prefix().length <= SegmentKeys.MAX_STRING_BYTES;
+    }
+
+    /**
      * The strings of the path that begin with the {@link #prefix} of a pattern, whatever the elements of an array are.
      */
     SegmentCondition rangeOfStrings()
