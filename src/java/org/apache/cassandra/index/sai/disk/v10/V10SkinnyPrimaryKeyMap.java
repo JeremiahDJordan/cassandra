@@ -86,16 +86,17 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
             {
                 MetadataSource metadataSource = MetadataSource.loadMetadata(perSSTableComponents);
                 this.noCoveringDeletions = metadataSource.has(V10OnDiskFormat.NO_COVERING_DELETIONS);
+                V10KeyChecksums checksums = V10KeyChecksums.load(perSSTableComponents, metadataSource);
 
                 NumericValuesMeta tokensMeta = new NumericValuesMeta(metadataSource.get(perSSTableComponents.get(IndexComponentType.ROW_TO_TOKEN)));
-                rowToTokenFileLocal = perSSTableComponents.get(IndexComponentType.ROW_TO_TOKEN).createFileHandle();
+                rowToTokenFileLocal = checksums.open(IndexComponentType.ROW_TO_TOKEN);
                 this.rowToTokenReaderFactory = new BlockPackedReader(rowToTokenFileLocal, tokensMeta);
                 this.count = tokensMeta.valueCount;
 
                 NumericValuesMeta partitionKeyBlockOffsetsMeta = new NumericValuesMeta(metadataSource.get(perSSTableComponents.get(IndexComponentType.PARTITION_KEY_BLOCK_OFFSETS)));
                 KeyLookupMeta partitionKeysMeta = new KeyLookupMeta(metadataSource.get(perSSTableComponents.get(IndexComponentType.PARTITION_KEY_BLOCKS)));
-                partitionKeyBlocksFileLocal = perSSTableComponents.get(IndexComponentType.PARTITION_KEY_BLOCKS).createFileHandle();
-                partitionKeyBlockOffsetsFileLocal = perSSTableComponents.get(IndexComponentType.PARTITION_KEY_BLOCK_OFFSETS).createFileHandle();
+                partitionKeyBlocksFileLocal = checksums.open(IndexComponentType.PARTITION_KEY_BLOCKS);
+                partitionKeyBlockOffsetsFileLocal = checksums.open(IndexComponentType.PARTITION_KEY_BLOCK_OFFSETS);
                 this.partitionKeyReader = new KeyLookup(partitionKeyBlocksFileLocal,
                                                         partitionKeyBlockOffsetsFileLocal,
                                                         partitionKeysMeta,

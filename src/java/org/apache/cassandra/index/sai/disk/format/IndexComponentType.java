@@ -76,7 +76,7 @@ public enum IndexComponentType
     POSTING_POSITIONS("PostingPositions"),
     /**
      * Stores per-4-KiB-page CRC32C checksums for format JA {@code TERMS_DATA}, {@code POSTING_LISTS},
-     * and optional {@code POSTING_POSITIONS}.
+     * and optional {@code POSTING_POSITIONS} and {@code DOC_LENGTHS}.
      * <p>
      * V10
      */
@@ -127,6 +127,12 @@ public enum IndexComponentType
      * V1
      */
     GROUP_META("GroupMeta"),
+    /**
+     * Stores per-4-KiB-page CRC32C checksums of the other per-sstable components, except for {@link #GROUP_META}.
+     * <p>
+     * V10
+     */
+    GROUP_PAGE_CHECKSUMS("GroupPageChecksums"),
     /**
      * If present indicates that the per-sstable index build completed successfully
      *

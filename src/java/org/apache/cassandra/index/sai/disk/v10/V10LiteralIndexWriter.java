@@ -74,11 +74,11 @@ public final class V10LiteralIndexWriter implements Closeable
         {
             try
             {
-                dlWriter = new DocLengthsWriter(components);
+                dlWriter = new DocLengthsWriter(outputs.docLengthsOutput(), outputs.version());
             }
             catch (Throwable t)
             {
-                Throwables.closeNonNullAndAddSuppressed(t, dlWriter, dictionaryWriter);
+                Throwables.closeNonNullAndAddSuppressed(t, dictionaryWriter);
                 throw t;
             }
         }
@@ -350,6 +350,7 @@ public final class V10LiteralIndexWriter implements Closeable
     @Override
     public void close() throws IOException
     {
-        Throwables.maybeFail(Throwables.close(null, dictionaryWriter, docLengthsWriter), IOException.class);
+        // the outputs stay open for the next segment
+        dictionaryWriter.close();
     }
 }
