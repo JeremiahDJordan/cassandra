@@ -176,7 +176,7 @@ public final class MemorySearch
         }
 
         /**
-         * @param wide gets the ranges that keep many rows, whose rows aren't looked for then; {@code null} to look for them as well
+         * @param wide gets the ranges whose rows take long to look for, which are left to the caller; {@code null} to test them here
          * @return {@code null} if all conditions are such ranges
          */
         @Nullable
@@ -187,8 +187,7 @@ public final class MemorySearch
             boolean areFewWanted = areFewWanted();
             if (areFewWanted && fewWanted == 0)
                 return RowSet.empty();
-            // the caller tests those of its own
-            List<ValuesInRange> tested = wide == null && areFewWanted ? new ArrayList<>() : wide;
+            List<ValuesInRange> tested = wide == null ? new ArrayList<>() : wide;
             boolean isWantedListed = false;
             // most are few, and the others leave out more
             List<RowSet> excluded = new ArrayList<>();
@@ -218,9 +217,10 @@ public final class MemorySearch
                     continue;
                 }
                 RowSet rows = null;
-                if (tested != null && condition.kind == SegmentCondition.Kind.RANGE)
+                if (condition.kind == SegmentCondition.Kind.RANGE)
                 {
-                    rows = rowsInRange(condition, this.rows / SHARE_OF_WIDE_RANGE, steps);
+                    // no longer than it takes to go through the values of all rows
+                    rows = rowsInRange(condition, (long) this.rows * SearchSteps.ENTRY_OF_SEVERAL, steps);
                     ValuesByRow values = rows == null ? segment.valuesByRow(condition.prefix) : null;
                     if (values != null)
                     {
@@ -245,6 +245,8 @@ public final class MemorySearch
             boolean isNeeded = sets.isEmpty() ? wide == null : fewest > Math.max(MAX_ROWS_WITHOUT_WANTED, this.rows / ROWS_LOOKED_AT_FOR_ONE);
             if (areFewWanted && !isWantedListed && isNeeded)
                 sets.add(wanted());
+            if (sets.isEmpty() && wide == null && !tested.isEmpty())
+                sets.add(documents(steps));
             if (sets.isEmpty())
                 return null;
             sets.sort(Comparator.comparingInt(RowSet::size));
@@ -256,7 +258,7 @@ public final class MemorySearch
             // without a condition nothing has left out the rows without a document, which are none most of the time
             if (conditions.isEmpty() && count(SegmentKeys.prefix("", SegmentKeys.PATH)) < this.rows)
                 matching.retainAll(documents(steps));
-            if (wide == null && tested != null && !tested.isEmpty())
+            if (wide == null && !tested.isEmpty())
             {
                 matching.retain(row -> {
                     steps.add((long) SearchSteps.ROW_TESTED * tested.size());
@@ -403,7 +405,7 @@ public final class MemorySearch
                     break;
                 case RANGE:
                 case ELEMENT_IN_RANGE:
-                    addRowsInRange(condition, Integer.MAX_VALUE, found, steps);
+                    addRowsInRange(condition, Long.MAX_VALUE, found, steps);
                     break;
                 case PATTERN:
                     if (condition.grams.isEmpty())
@@ -448,29 +450,30 @@ public final class MemorySearch
          * @return {@code null} if there are more than so many
          */
         @Nullable
-        private RowSet rowsInRange(SegmentCondition condition, int limit, StepCounter steps)
+        private RowSet rowsInRange(SegmentCondition condition, long most, StepCounter steps)
         {
             RowSet.Builder found = builder(steps.limit());
-            return addRowsInRange(condition, limit, found, steps) ? ordered(found, steps) : null;
+            return addRowsInRange(condition, most, found, steps) ? ordered(found, steps) : null;
         }
 
         /**
          * @return whether there aren't more than so many
          */
-        private boolean addRowsInRange(SegmentCondition condition, int limit, RowSet.Builder found, StepCounter steps)
+        private boolean addRowsInRange(SegmentCondition condition, long most, RowSet.Builder found, StepCounter steps)
         {
             if (Arrays.compareUnsigned(condition.from, condition.to) >= 0)
                 return true;
-            long left = limit;
+            long left = most;
             steps.add(SearchSteps.LOOKUP_IN_MEMORY);
             Iterator<MemoryRows> values = segment.trie().slice(key(condition.from), true, key(condition.to), false).valueIterator();
             while (values.hasNext())
             {
                 MemoryRows value = values.next();
-                left -= value.count;
-                if (left < 0 && limit < Integer.MAX_VALUE)
+                long stepsOfValue = SearchSteps.VALUE_IN_MEMORY + (long) SearchSteps.ENTRY * value.count;
+                left -= stepsOfValue;
+                if (left < 0)
                     return false;
-                steps.add(SearchSteps.VALUE_IN_MEMORY + SearchSteps.ENTRY * value.count);
+                steps.add(stepsOfValue);
                 value.addTo(found, segment.slices());
             }
             return true;
@@ -699,15 +702,11 @@ public final class MemorySearch
         }
     }
 
-    /** A range that keeps more than one of so many rows is tested by the values of the rows, and its rows aren't looked for. */
-    private static final int SHARE_OF_WIDE_RANGE = 16;
     /** The rows that a search can want are looked for if the conditions leave more than so many, and more than one in so many of all rows. */
     private static final int MAX_ROWS_WITHOUT_WANTED = 1024;
     private static final int ROWS_LOOKED_AT_FOR_ONE = 256;
     /** After so many strings that don't match, a pattern looks for the next one that can. */
     private static final int KEYS_BEFORE_JUMP = 32;
-    /** So many values of rows are read in the time of a test on the walk. */
-    private static final int ROWS_PER_TEST = 32;
 
     private final List<Shard> shards;
     @Nullable
@@ -806,8 +805,13 @@ public final class MemorySearch
                 rowsMatching += ofShard.size();
             if (rowsMatching == 0)
                 return Collections.emptyList();
+            long rows = 0;
+            for (Shard shard : shards)
+                rows += shard.rows;
+            long testsOfCollecting = rowsMatching * SearchSteps.ENTRY_OF_SEVERAL / SearchSteps.ROW_TESTED;
+            boolean isWalkLonger = (double) limit * rows / rowsMatching > testsOfCollecting;
             // collecting makes a list of the values by row, which the page isn't worth if so few tests can be enough
-            budget = way == Way.COLUMN ? 0 : Math.max(Math.min(limit, rowsMatching), rowsMatching / ROWS_PER_TEST);
+            budget = way == Way.COLUMN ? 0 : Math.max(Math.min(limit, rowsMatching), isWalkLonger ? 0 : testsOfCollecting);
         }
         if (budget > 0)
         {
