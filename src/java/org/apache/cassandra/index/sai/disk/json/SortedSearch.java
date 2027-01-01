@@ -229,8 +229,6 @@ public final class SortedSearch
     private static final int[] NO_ROWS = new int[0];
     /** So many rows are collected in memory in the time of one test of the walk, which has to find the row of the next value first. */
     private static final int COLLECTED_PER_TEST = 4;
-    /** Of the number of values between two that the walk looks at. */
-    private static final int STEP_GROWTH = 4;
     private static final int MAX_TIMES_EXPECTED = 8;
     /** Of the price of collecting. A filter and an order can have to do with each other in both ways, which only the walk shows. */
     static final double PART_FOR_WALK = 0.5;
@@ -633,95 +631,99 @@ public final class SortedSearch
         }
         waiting.sort((a, b) -> compare(a.bound, 0, a.bound.length, b));
         int next = 0;
-        PriorityQueue<Searched> queue = new PriorityQueue<>(Math.max(1, waiting.size()), this::compareCurrentValues);
         int batch = 0;
-
-        List<Searched> group = new ArrayList<>();
-        List<WalkedRows> walked = new ArrayList<>();
-        int size = 0;
-        WalkedRows last = null;
+        List<Searched> walking = new ArrayList<>();
         while (hits.size() < limit)
         {
-            int first = next;
-            while (next < waiting.size() && isReached(waiting.get(next), queue.peek(), waiting.get(first)))
+            walking.removeIf(segment -> !segment.isInWalk);
+            Searched first = walking.isEmpty() ? null : Collections.min(walking, this::compareCurrentValues);
+            int from = next;
+            while (next < waiting.size() && isReached(waiting.get(next), first, waiting.get(from)))
                 next++;
-            if (next > first)
+            if (next > from)
             {
-                for (Searched segment : join(waiting.subList(first, next)))
+                for (Searched segment : join(waiting.subList(from, next)))
                 {
-                    if (segment.startWalk())
-                        queue.add(segment);
+                    segment.isInWalk = segment.startWalk();
+                    walking.add(segment);
                 }
                 if (batch == 0)
                     batch = expectedTests;
                 continue;
             }
-            if (queue.isEmpty())
+            if (first == null)
                 break;
             if (tested >= budgetOfWalk)
             {
-                goOnAfter(last);
+                goOnAfterWalk();
                 return false;
             }
 
-            group.clear();
-            group.add(queue.poll());
-            long groupSize = group.get(0).cursor.count();
-            while (!queue.isEmpty() && compareCurrentValues(queue.peek(), group.get(0)) == 0)
-            {
-                group.add(queue.poll());
-                groupSize += group.get(group.size() - 1).cursor.count();
-            }
-
             // of many rows with one value the page may need only the first ones
-            boolean isStart = start != null && group.get(0).isAt(start.value);
             batch = (int) Math.min(batch, budgetOfWalk - tested);
-            if (isStart || fields != null && groupSize > 1 || groupSize > Math.min(Math.min(MAX_BATCH, MAX_TIMES_EXPECTED * (long) batch), budgetOfWalk - tested - size))
+            boolean isStart = start != null && first.isAt(start.value);
+            if (!isStart && takeRows(walking, next < waiting.size() ? waiting.get(next) : null, batch))
             {
-                if (!walked.isEmpty())
-                    last = finishBatch(walked);
-                if (hits.size() >= limit)
-                    return true;
-                size = 0;
-                if (!walkGroup(group, group.get(0).currentValue(), isStart))
-                {
-                    goOnAfter(last);
-                    return false;
-                }
-                last = new WalkedRows(group.get(0), true, false);
-                for (Searched segment : group)
-                    segment.isInWalk = segment.nextValue();
+                finishBatch(walking);
+                batch = 2 * hits.size() < limit && batch < maxTestsAtOnce ? Math.min(maxTestsAtOnce, 2 * batch) : Math.max(Math.min(limit, batch), batch / 2);
+                continue;
             }
-            else
+            List<Searched> group = new ArrayList<>(walking);
+            group.removeIf(segment -> compareCurrentValues(segment, first) != 0);
+            if (!walkGroup(group, first.currentValue(), isStart))
             {
-                if (groupSize == 1)
-                {
-                    WalkedRows rows = group.get(0).takeRows(queue.peek(), next < waiting.size() ? waiting.get(next) : null, batch - size);
-                    walked.add(rows);
-                    size += rows.end - rows.start;
-                }
-                else
-                {
-                    for (int i = 0; i < group.size(); i++)
-                        walked.add(group.get(i).takeRowsOfValue(i > 0));
-                    size += groupSize;
-                }
-                if (size >= batch)
-                {
-                    last = finishBatch(walked);
-                    size = 0;
-                    batch = 2 * hits.size() < limit && batch < maxTestsAtOnce ? Math.min(maxTestsAtOnce, 2 * batch) : Math.max(Math.min(limit, batch), batch / 2);
-                }
+                goOnAfterWalk();
+                return false;
             }
             for (Searched segment : group)
-            {
-                if (segment.isInWalk)
-                    queue.add(segment);
-            }
+                segment.passValue();
         }
-        if (!walked.isEmpty())
-            finishBatch(walked);
         return true;
+    }
+
+    /**
+     * Takes about as many rows as the batch has, which are all that come before one place in the order.
+     *
+     * @param waiting the first segment that the walk hasn't got to, {@code null} if there is none
+     * @return whether there are any. If not, the first value has too many rows
+     */
+    private boolean takeRows(List<Searched> walking, @Nullable Searched waiting, int batch) throws IOException
+    {
+        Searched largest = walking.get(0);
+        long rows = 0;
+        for (Searched segment : walking)
+        {
+            rows += segment.reader.rowCount();
+            if (segment.reader.rowCount() > largest.reader.rowCount())
+                largest = segment;
+        }
+        // all segments can have the same value
+        int most = (int) Math.min(Math.min(MAX_BATCH, MAX_TIMES_EXPECTED * (long) batch), budgetOfWalk - tested) / walking.size();
+        // the largest one has the best idea of where the batch ends
+        byte[] end = waiting == null ? null : before(SegmentKeys.key(prefix, waiting.bound));
+        end = largest.takeRows(end, (int) Math.max(1, (long) batch * largest.reader.rowCount() / rows), most);
+        for (Searched segment : walking)
+        {
+            if (segment != largest)
+                end = segment.takeRows(end, batch, most);
+        }
+        boolean isAnyTaken = false;
+        for (Searched segment : walking)
+        {
+            // each end that isn't the same array comes before the last one
+            if (segment.batchSize > 0 && segment.endOfBatch != end)
+                segment.takeRowsAgain(end, most);
+            isAnyTaken |= segment.batchSize > 0;
+        }
+        return isAnyTaken;
+    }
+
+    /**
+     * @return the place right before the key in the order, as a key that divides those before the place from the others
+     */
+    private byte[] before(byte[] key)
+    {
+        return isDescending ? Arrays.copyOf(key, key.length + 1) : key;
     }
 
     /**
@@ -754,68 +756,61 @@ public final class SortedSearch
     }
 
     /**
-     * @param last the rows that were tested last, {@code null} if there are none. In ascending order the documents without the path were walked before
+     * Lets the other way begin after the last value that was walked over. In ascending order the documents without the path were walked before.
      */
-    private void goOnAfter(@Nullable WalkedRows last) throws IOException
+    private void goOnAfterWalk() throws IOException
     {
+        byte[] last = null;
+        for (Searched segment : searched)
+        {
+            byte[] value = segment.lastWalked();
+            if (value != null && (last == null || SortedKeys.compareValues(value, last, isDescending) > 0))
+                last = value;
+        }
         if (last != null || missingFirst && (start == null || startsAtMissing()))
-            start = Start.after(last == null ? null : last.lastValue(), Long.MAX_VALUE, null, null);
+            start = Start.after(last, Long.MAX_VALUE, null, null);
     }
 
     /**
      * Tests the rows of the batch and adds those that match, in order.
-     *
-     * @param walked not empty, but it is afterwards
-     * @return the last of them
      */
-    private WalkedRows finishBatch(List<WalkedRows> walked) throws IOException
+    private void finishBatch(List<Searched> walking) throws IOException
     {
-        List<TestedRows> batches = new ArrayList<>(searched.size());
-        for (Searched segment : searched)
+        List<TestedRows> batches = new ArrayList<>(walking.size());
+        for (Searched segment : walking)
         {
             if (segment.batchSize > 0)
                 batches.add(segment.batch());
         }
         test(batches);
+        PriorityQueue<Searched> queue = new PriorityQueue<>(batches.size(), this::compareMatches);
         for (TestedRows batch : batches)
+        {
             batch.segment.takeTested(batch.size);
-        for (int from = 0; from < walked.size() && hits.size() < limit; )
-        {
-            int to = from + 1;
-            while (to < walked.size() && walked.get(to).isOfSameValue)
-                to++;
-            if (to > from + 1)
-                addInOrderOfTokens(walked.subList(from, to));
-            else
-            {
-                WalkedRows rows = walked.get(from);
-                while (hits.size() < limit && rows.findMatch())
-                    rows.addMatch();
-            }
-            from = to;
-        }
-        WalkedRows last = walked.get(walked.size() - 1);
-        walked.clear();
-        return last;
-    }
-
-    /**
-     * Adds the matches of one value, which are in the order of tokens and keys within each segment.
-     */
-    private void addInOrderOfTokens(List<WalkedRows> ofSegments) throws IOException
-    {
-        PriorityQueue<WalkedRows> queue = new PriorityQueue<>(ofSegments.size());
-        for (WalkedRows rows : ofSegments)
-        {
-            if (rows.findMatchAndToken())
-                queue.add(rows);
+            if (batch.segment.nextMatch())
+                queue.add(batch.segment);
         }
         while (!queue.isEmpty() && hits.size() < limit)
         {
-            WalkedRows first = queue.poll();
-            first.addMatch();
-            if (first.findMatchAndToken())
+            Searched first = queue.poll();
+            hits.add(first.match());
+            if (hits.size() < limit && first.nextMatch())
                 queue.add(first);
+        }
+    }
+
+    private int compareMatches(Searched left, Searched right)
+    {
+        int order = SortedKeys.compareValues(left.matchValue, right.matchValue, isDescending);
+        if (order != 0)
+            return order;
+        try
+        {
+            return compareFields(left.match(), right.match());
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
         }
     }
 
@@ -1079,7 +1074,7 @@ public final class SortedSearch
 
     private int compareFields(Hit a, Hit b)
     {
-        int c = Arrays.compareUnsigned(a.sortKey, b.sortKey);
+        int c = fields == null ? 0 : Arrays.compareUnsigned(a.sortKey, b.sortKey);
         if (c != 0)
             return c;
         Input left = inputs.get(a.input);
@@ -1330,75 +1325,24 @@ public final class SortedSearch
     }
 
     /**
-     * Rows of the batch from one segment, either of one value, or of values next to each other in a block of keys that have one row each.
+     * Rows of the batch that are next to each other in a block of keys, either of one value, or of values that have one row each.
      */
-    private final class WalkedRows implements Comparable<WalkedRows>
+    private static final class WalkedRows
     {
-        private final Searched segment;
         private final boolean isOneValue;
-        /** Whether it's the value of the ones before it, which are from another segment. */
-        private final boolean isOfSameValue;
         /** Of the first value. */
         private final long block;
         private final int entry;
         private final int start;
-        private int next;
-        private int end;
-        private long token;
-        @Nullable
-        private byte[] value;
+        private final int end;
 
-        private WalkedRows(Searched segment, boolean isOneValue, boolean isOfSameValue)
+        private WalkedRows(boolean isOneValue, long block, int entry, int start, int end)
         {
-            this.segment = segment;
             this.isOneValue = isOneValue;
-            this.isOfSameValue = isOfSameValue;
-            this.block = segment.cursor.block();
-            this.entry = segment.cursor.entry();
-            this.start = segment.batchSize;
-            this.next = start;
-            this.end = start;
-        }
-
-        @Override
-        public int compareTo(WalkedRows other)
-        {
-            int order = Long.compare(token, other.token);
-            return order != 0 ? order : compareKeys(segment.input, segment.batchRows[next], other.segment.input, other.segment.batchRows[other.next]);
-        }
-
-        private boolean findMatch()
-        {
-            while (next < end && !segment.isKept(segment.batchRows[next]))
-                next++;
-            return next < end;
-        }
-
-        private boolean findMatchAndToken() throws IOException
-        {
-            if (!findMatch())
-                return false;
-            token = segment.input.tableRows.token(segment.batchRows[next]);
-            return true;
-        }
-
-        private void addMatch() throws IOException
-        {
-            if (value == null || !isOneValue)
-                value = valueOf(next);
-            int row = segment.batchRows[next++];
-            hits.add(fields == null ? new Hit(segment.position, row, value) : segment.fields().hit(row, value));
-        }
-
-        private byte[] lastValue() throws IOException
-        {
-            return valueOf(end - 1);
-        }
-
-        private byte[] valueOf(int index) throws IOException
-        {
-            int distance = isOneValue ? 0 : index - start;
-            return segment.valueAt(block, isDescending ? entry - distance : entry + distance);
+            this.block = block;
+            this.entry = entry;
+            this.start = start;
+            this.end = end;
         }
     }
 
@@ -1600,6 +1544,25 @@ public final class SortedSearch
         /** In the order of the walk. */
         private int[] batchRows = NO_ROWS;
         private int batchSize;
+        private final List<WalkedRows> walkedRows = new ArrayList<>();
+        /** All rows before this place are in the batch, {@code null} for all that the segment has. */
+        @Nullable
+        private byte[] endOfBatch;
+        /** Where the batch begins. */
+        private long firstBlock;
+        private int firstEntry;
+        /** The value that the walk went over last, -1 if there is none. */
+        private long lastBlock = -1;
+        private int lastEntry;
+        /** The same before the batch. */
+        private long lastBlockBefore;
+        private int lastEntryBefore;
+        /** The match that is merged next, by its place among the rows of the batch. */
+        private int matchOfBatch;
+        private int matchRows;
+        private byte[] matchValue;
+        @Nullable
+        private Hit match;
         /** The same in ascending order, first those that match. */
         private int[] testedRows = NO_ROWS;
         private int matchingRows;
@@ -1868,54 +1831,110 @@ public final class SortedSearch
         }
 
         /**
-         * Adds the rows of the current value to the batch and goes to the next one.
+         * Adds the rows of the next values to the batch, and goes to the value after them.
+         *
+         * @param end {@code null} for the end of the segment
+         * @param wanted about how many rows
+         * @param most rows that one value can have
+         * @return the place before the next value if that is before the end
          */
-        private WalkedRows takeRowsOfValue(boolean isOfSameValue) throws IOException
+        @Nullable
+        private byte[] takeRows(@Nullable byte[] end, int wanted, int most) throws IOException
         {
-            WalkedRows taken = new WalkedRows(this, true, isOfSameValue);
-            reserve(cursor.count());
-            cursor.rows(batchRows, batchSize);
-            batchSize += cursor.count();
-            taken.end = batchSize;
-            isInWalk = nextValue();
-            return taken;
+            firstBlock = cursor.block();
+            firstEntry = cursor.entry();
+            lastBlockBefore = lastBlock;
+            lastEntryBefore = lastEntry;
+            endOfBatch = end;
+            long block = -1;
+            int endOfRows = -1;
+            while (isInWalk && isBefore(end))
+            {
+                int count = cursor.count();
+                // the rows of one value aren't in the order of the other fields
+                if (batchSize >= wanted || count > 1 && (fields != null || count > most))
+                {
+                    endOfBatch = before(Arrays.copyOf(cursor.key(), cursor.length()));
+                    break;
+                }
+                int entry = cursor.entry();
+                int size = count;
+                if (count == 1)
+                {
+                    if (cursor.block() != block || (isDescending ? entry < endOfRows : entry >= endOfRows))
+                    {
+                        block = cursor.block();
+                        endOfRows = cursor.entryOf(endOfWalk(end));
+                    }
+                    int values = Math.min(wanted - batchSize, isDescending ? entry - endOfRows + 1 : endOfRows - entry);
+                    reserve(values);
+                    size = cursor.singleRows(entry, isDescending, values, batchRows, batchSize);
+                    if (size == 0)
+                        throw reader.damagedKeys("The block at " + block + " has a key with one row that isn't beside it");
+                    cursor.goTo(isDescending ? entry - size + 1 : entry + size - 1);
+                }
+                else
+                {
+                    reserve(count);
+                    cursor.rows(batchRows, batchSize);
+                }
+                walkedRows.add(new WalkedRows(count > 1, cursor.block(), entry, batchSize, batchSize + size));
+                batchSize += size;
+                passValue();
+            }
+            return endOfBatch;
         }
 
         /**
-         * Adds the row of the current value to the batch, and those of the next ones in the block as long as each has one row and comes before the value of the other segment.
-         * Then it goes to the value after them. Only a few of the values are looked at.
-         *
-         * @param other the segment with the next value, {@code null} if it's the last segment
-         * @param waiting the first segment that the walk hasn't got to, {@code null} if there is none
+         * Goes back to take fewer rows, as another segment has found an earlier end.
          */
-        private WalkedRows takeRows(@Nullable Searched other, @Nullable Searched waiting, int max) throws IOException
+        private void takeRowsAgain(@Nullable byte[] end, int most) throws IOException
         {
-            WalkedRows taken = new WalkedRows(this, false, false);
-            int direction = isDescending ? -1 : 1;
-            byte type = cursor.key()[prefix.length];
-            int left = cursor.keysLeft(isDescending);
-            int most = Math.min(max, left);
-            reserve(most);
-            int size = cursor.singleRows(taken.entry, isDescending, 1, batchRows, batchSize);
-            if (size == 0)
-                throw reader.damagedKeys("The block at " + taken.block + " has a key with one row that isn't beside it");
-            for (int step = 1; size < most; step *= STEP_GROWTH)
-            {
-                int more = cursor.singleRows(taken.entry + direction * size, isDescending, Math.min(step, most - size), batchRows, batchSize + size);
-                if (more == 0)
-                    break;
-                cursor.goTo(taken.entry + direction * (size + more - 1));
-                // A batch that crosses types could jump over a key of the missing group.
-                if (!isInRange() || missing != null && cursor.key()[prefix.length] != type || other != null && compareCurrentValues(this, other) >= 0
-                    || waiting != null && compare(cursor.key(), prefix.length, cursor.length(), waiting) >= 0)
-                    break;
-                size += more;
-            }
-            batchSize += size;
-            taken.end = batchSize;
-            cursor.goTo(taken.entry + direction * Math.min(size, left - 1));
-            isInWalk = size < left ? atValue() : nextValue();
-            return taken;
+            clearBatch();
+            lastBlock = lastBlockBefore;
+            lastEntry = lastEntryBefore;
+            cursor.goTo(firstBlock, firstEntry);
+            isInWalk = true;
+            takeRows(end, Integer.MAX_VALUE, most);
+        }
+
+        private boolean isBefore(@Nullable byte[] end)
+        {
+            return end == null || Arrays.compareUnsigned(cursor.key(), 0, cursor.length(), end, 0, end.length) < 0 != isDescending;
+        }
+
+        /**
+         * @return the same place, or the end of the range or of the values of this type if that comes before it. Keys of the missing group can be between two types
+         */
+        private byte[] endOfWalk(@Nullable byte[] end)
+        {
+            byte[] last = isDescending ? keys.from : keys.end;
+            if (end != null)
+                last = isDescending ? SortedKeys.greater(last, end) : SortedKeys.lesser(last, end);
+            if (missing == null)
+                return last;
+            byte[] ofType = Arrays.copyOf(prefix, prefix.length + 1);
+            ofType[prefix.length] = (byte) (cursor.key()[prefix.length] + (isDescending ? 0 : 1));
+            return isDescending ? SortedKeys.greater(last, ofType) : SortedKeys.lesser(last, ofType);
+        }
+
+        private void passValue() throws IOException
+        {
+            lastBlock = cursor.block();
+            lastEntry = cursor.entry();
+            isInWalk = nextValue();
+        }
+
+        @Nullable
+        private byte[] lastWalked() throws IOException
+        {
+            return lastBlock < 0 ? null : valueAt(lastBlock, lastEntry);
+        }
+
+        private void clearBatch()
+        {
+            batchSize = 0;
+            walkedRows.clear();
         }
 
         private TestedRows batch() throws IOException
@@ -1931,7 +1950,8 @@ public final class SortedSearch
 
         private void takeTested(int matching)
         {
-            batchSize = 0;
+            matchOfBatch = -1;
+            matchRows = 0;
             matchingRows = matching;
             Arrays.fill(lastBits, 0);
             for (int i = 0; i < matching; i++)
@@ -1941,6 +1961,38 @@ public final class SortedSearch
         private boolean isKept(int row)
         {
             return (lastBits[row % MAX_BATCH / Long.SIZE] & 1L << row) != 0 && Arrays.binarySearch(testedRows, 0, matchingRows, row) >= 0;
+        }
+
+        /**
+         * @return whether there is one more, else the batch is over
+         */
+        private boolean nextMatch() throws IOException
+        {
+            int before = matchOfBatch;
+            do
+                matchOfBatch++;
+            while (matchOfBatch < batchSize && !isKept(batchRows[matchOfBatch]));
+            match = null;
+            if (matchOfBatch == batchSize)
+            {
+                clearBatch();
+                return false;
+            }
+            while (walkedRows.get(matchRows).end <= matchOfBatch)
+                matchRows++;
+            WalkedRows rows = walkedRows.get(matchRows);
+            if (rows.isOneValue && before >= rows.start)
+                return true;
+            int distance = rows.isOneValue ? 0 : matchOfBatch - rows.start;
+            matchValue = valueAt(rows.block, isDescending ? rows.entry - distance : rows.entry + distance);
+            return true;
+        }
+
+        private Hit match() throws IOException
+        {
+            if (match == null)
+                match = fields == null ? new Hit(position, batchRows[matchOfBatch], matchValue) : fields().hit(batchRows[matchOfBatch], matchValue);
+            return match;
         }
 
         /**
