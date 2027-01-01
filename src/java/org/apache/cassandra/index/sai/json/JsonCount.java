@@ -34,6 +34,8 @@ import javax.annotation.Nullable;
 
 import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.index.json.query.ArrayWays;
+import org.apache.cassandra.index.sai.disk.json.PatternMatches;
+import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.lucene.util.BitSet;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -433,6 +435,10 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         }
 
         view.askForEdges(work);
+        List<SegmentReader> readers = new ArrayList<>(view.segments().size());
+        for (Segment segment : view.segments())
+            readers.add(segment.reader);
+        PatternMatches.findInAll(readers, wanted, work);
         for (Segment segment : view.segments())
         {
             int[] runs = segment.rowsIn(group.cfs, work);

@@ -61,6 +61,7 @@ import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.disk.json.KeyLookups;
 import org.apache.cassandra.index.sai.disk.json.MemorySearch;
+import org.apache.cassandra.index.sai.disk.json.PatternMatches;
 import org.apache.cassandra.index.sai.disk.json.RowSearch;
 import org.apache.cassandra.index.sai.disk.json.RowSet;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
@@ -441,8 +442,19 @@ final class JsonIndexSearcher implements Index.Searcher
             view.askForEdges(segments, work);
             if (last != null)
                 view.askForFirstRowAfter(segments, last, work);
-            for (DiskHit hit : together)
-                hit.open();
+            for (int i = 0; i < together.size(); i++)
+            {
+                together.get(i).open();
+                if (i > 0)
+                    continue;
+                List<SegmentReader> later = new ArrayList<>(queue.size());
+                for (Hit hit : queue)
+                {
+                    if (hit instanceof DiskHit && !((DiskHit) hit).isOpen() && ((DiskHit) hit).counted == null)
+                        later.add(((DiskHit) hit).segment.reader);
+                }
+                PatternMatches.findInOthers(((DiskHit) first).segment.reader, later, ((DiskHit) first).conditions, work);
+            }
             view.start();
             segments.clear();
             List<int[]> rows = new ArrayList<>(together.size());
