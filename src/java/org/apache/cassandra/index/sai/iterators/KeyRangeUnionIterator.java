@@ -140,6 +140,12 @@ public class KeyRangeUnionIterator extends KeyRangeIterator
     }
 
     @Override
+    public int mergedIterators()
+    {
+        return ranges.size();
+    }
+
+    @Override
     public boolean supportsContains()
     {
         if (ranges.isEmpty())

@@ -120,6 +120,14 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
     protected abstract void performSkipTo(PrimaryKey nextKey);
 
     /**
+     * Returns the number of iterators whose keys are compared to find the next one.
+     */
+    public int mergedIterators()
+    {
+        return 1;
+    }
+
+    /**
      * Whether this iterator supports point-membership probing via {@link #containsKeys} without materializing
      * its full key stream.
      */
