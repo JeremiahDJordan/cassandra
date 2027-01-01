@@ -361,7 +361,7 @@ public abstract class SegmentBuilder
             if (requireTruncatedSource && source.truncatedPrefixBytes() != literalPrefixBytes)
                 return -1;
             // a value that gave no terms may have had one over a size limit that has been raised since
-            int terms = writeBM25 ? source.docLength(checkpoint) : source.hasAllValues() ? 1 : 0;
+            int terms = writeBM25 ? source.docLength() : source.hasAllValues() ? 1 : 0;
             if (terms == 0)
                 return -1;
 

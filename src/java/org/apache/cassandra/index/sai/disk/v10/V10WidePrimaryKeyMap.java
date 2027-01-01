@@ -103,24 +103,25 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
             {
                 MetadataSource metadataSource = MetadataSource.loadMetadata(perSSTableComponents);
                 this.noCoveringDeletions = metadataSource.has(V10OnDiskFormat.NO_COVERING_DELETIONS);
+                V10KeyChecksums checksums = V10KeyChecksums.load(perSSTableComponents, metadataSource);
 
                 NumericValuesMeta partitionTokensMeta = new NumericValuesMeta(metadataSource.get(perSSTableComponents.get(IndexComponentType.PARTITION_TO_TOKEN)));
-                partitionToTokenFileLocal = perSSTableComponents.get(IndexComponentType.PARTITION_TO_TOKEN).createFileHandle();
+                partitionToTokenFileLocal = checksums.open(IndexComponentType.PARTITION_TO_TOKEN);
                 this.partitionToTokenReaderFactory = new BlockPackedReader(partitionToTokenFileLocal, partitionTokensMeta);
 
                 NumericValuesMeta rowToPartitionMeta = new NumericValuesMeta(metadataSource.get(perSSTableComponents.get(IndexComponentType.ROW_TO_PARTITION)));
-                rowToPartitionFileLocal = perSSTableComponents.get(IndexComponentType.ROW_TO_PARTITION).createFileHandle();
+                rowToPartitionFileLocal = checksums.open(IndexComponentType.ROW_TO_PARTITION);
                 this.rowToPartitionReaderFactory = new MonotonicBlockPackedReader(rowToPartitionFileLocal, rowToPartitionMeta);
                 this.count = rowToPartitionMeta.valueCount;
 
                 NumericValuesMeta partitionStartRowMeta = new NumericValuesMeta(metadataSource.get(perSSTableComponents.get(IndexComponentType.PARTITION_TO_START_ROW)));
-                partitionToStartRowFileLocal = perSSTableComponents.get(IndexComponentType.PARTITION_TO_START_ROW).createFileHandle();
+                partitionToStartRowFileLocal = checksums.open(IndexComponentType.PARTITION_TO_START_ROW);
                 this.partitionToStartRowReaderFactory = new MonotonicBlockPackedReader(partitionToStartRowFileLocal, partitionStartRowMeta);
 
                 NumericValuesMeta partitionKeyBlockOffsetsMeta = new NumericValuesMeta(metadataSource.get(perSSTableComponents.get(IndexComponentType.PARTITION_KEY_BLOCK_OFFSETS)));
                 KeyLookupMeta partitionKeysMeta = new KeyLookupMeta(metadataSource.get(perSSTableComponents.get(IndexComponentType.PARTITION_KEY_BLOCKS)));
-                partitionKeyBlocksFileLocal = perSSTableComponents.get(IndexComponentType.PARTITION_KEY_BLOCKS).createFileHandle();
-                partitionKeyBlockOffsetsFileLocal = perSSTableComponents.get(IndexComponentType.PARTITION_KEY_BLOCK_OFFSETS).createFileHandle();
+                partitionKeyBlocksFileLocal = checksums.open(IndexComponentType.PARTITION_KEY_BLOCKS);
+                partitionKeyBlockOffsetsFileLocal = checksums.open(IndexComponentType.PARTITION_KEY_BLOCK_OFFSETS);
                 ByteComparable.Version bcVersion = perSSTableComponents.byteComparableVersionFor(IndexComponentType.CLUSTERING_KEY_BLOCKS);
                 this.partitionKeyReader = new KeyLookup(partitionKeyBlocksFileLocal,
                                                         partitionKeyBlockOffsetsFileLocal,
@@ -130,8 +131,8 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
 
                 NumericValuesMeta clusteringKeyBlockOffsetsMeta = new NumericValuesMeta(metadataSource.get(perSSTableComponents.get(IndexComponentType.CLUSTERING_KEY_BLOCK_OFFSETS)));
                 KeyLookupMeta clusteringKeysMeta = new KeyLookupMeta(metadataSource.get(perSSTableComponents.get(IndexComponentType.CLUSTERING_KEY_BLOCKS)));
-                clusteringKeyBlocksFileLocal = perSSTableComponents.get(IndexComponentType.CLUSTERING_KEY_BLOCKS).createFileHandle();
-                clusteringKeyBlockOffsetsFileLocal = perSSTableComponents.get(IndexComponentType.CLUSTERING_KEY_BLOCK_OFFSETS).createFileHandle();
+                clusteringKeyBlocksFileLocal = checksums.open(IndexComponentType.CLUSTERING_KEY_BLOCKS);
+                clusteringKeyBlockOffsetsFileLocal = checksums.open(IndexComponentType.CLUSTERING_KEY_BLOCK_OFFSETS);
                 this.clusteringKeyReader = new KeyLookup(clusteringKeyBlocksFileLocal,
                                                          clusteringKeyBlockOffsetsFileLocal,
                                                          clusteringKeysMeta,

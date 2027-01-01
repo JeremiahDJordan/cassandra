@@ -34,6 +34,7 @@ import io.netty.util.concurrent.FastThreadLocal;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.utils.memory.BufferPool;
 
 /**
  * Out-of-line per-4-KiB-page hardware {@link CRC32C} verification and streaming writer.
@@ -71,6 +72,9 @@ public class PageChecksums implements PageCheck
     @Nullable
     protected final Consumer<CorruptSSTableException> onDamage;
     protected RebuffererFactory checksums;
+    /** Has the checksums instead of the file with them if it isn't {@code null}. */
+    @Nullable
+    private final Loaded loaded;
     protected long start;
     protected long first;
     protected long endOfData;
@@ -117,8 +121,29 @@ public class PageChecksums implements PageCheck
         Preconditions.checkArgument(endOfData >= 0L, "Negative endOfData: %s", endOfData);
         this.file = file;
         this.checksumsHandle = checksumsHandle;
+        this.loaded = null;
         this.onDamage = onDamage;
         init(checksums, start, first, endOfData);
+    }
+
+    /**
+     * @param loaded the checksums of all pages of {@code file}, which start with number {@code first} in their file
+     */
+    public PageChecksums(File file,
+                         Loaded loaded,
+                         long first,
+                         long endOfData,
+                         @Nullable Consumer<CorruptSSTableException> onDamage)
+    {
+        Preconditions.checkNotNull(file, "file");
+        Preconditions.checkNotNull(loaded, "loaded");
+        Preconditions.checkArgument(endOfData >= 0L, "Negative endOfData: %s", endOfData);
+        this.file = file;
+        this.checksumsHandle = null;
+        this.loaded = loaded;
+        this.onDamage = onDamage;
+        this.first = first;
+        this.endOfData = endOfData;
     }
 
     /**
@@ -131,6 +156,7 @@ public class PageChecksums implements PageCheck
         Preconditions.checkNotNull(file, "file");
         this.file = file;
         this.checksumsHandle = null;
+        this.loaded = null;
         this.onDamage = onDamage;
     }
 
@@ -230,6 +256,9 @@ public class PageChecksums implements PageCheck
                                              long endPage,
                                              long checksumPageOffset)
     {
+        if (loaded != null)
+            return verifyPages(position, pages, firstPage, endPage, loaded.checksums, Math.toIntExact(checksumPageOffset - loaded.position));
+
         if (checksumPageOffset < start || checksumPageOffset + PAGE_BYTES > checksums.fileLength())
             return false;
 
@@ -334,6 +363,49 @@ public class PageChecksums implements PageCheck
     {
         int value = buf.getInt(offset);
         return buf.order() == ByteOrder.LITTLE_ENDIAN ? value : Integer.reverseBytes(value);
+    }
+
+    /**
+     * The checksums of consecutive pages, read into memory once so that comparing a page doesn't wait for another read.
+     */
+    public static final class Loaded
+    {
+        private static final int MAX_READ_BYTES = 4 << 20;
+
+        private final ByteBuffer checksums;
+        /** Of the first one in the file with the checksums. */
+        private final long position;
+
+        private Loaded(ByteBuffer checksums, long position)
+        {
+            this.checksums = checksums;
+            this.position = position;
+        }
+
+        /**
+         * @param file has the checksums from its start on, and compares its own pages, see {@link #selfCheck}
+         * @param first number of the first checksum
+         */
+        public static Loaded load(FileHandle file, long first, long count) throws IOException
+        {
+            if (count == 0L)
+                return new Loaded(ByteBuffer.allocate(0), 0L);
+
+            long position = positionOf(first);
+            byte[] bytes = new byte[Math.toIntExact(positionOf(first + count - 1L) + Integer.BYTES - position)];
+            int readBytes = Math.max(BufferPool.NORMAL_CHUNK_SIZE, Integer.highestOneBit(Math.min(bytes.length, MAX_READ_BYTES / 2)) << 1);
+            try (RandomAccessReader reader = file.createScanReader(readBytes))
+            {
+                reader.seek(position);
+                reader.readFully(bytes);
+            }
+            return new Loaded(ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN), position);
+        }
+
+        private static long positionOf(long checksum)
+        {
+            return checksum / CHECKSUMS_PER_PAGE * PAGE_BYTES + checksum % CHECKSUMS_PER_PAGE * Integer.BYTES;
+        }
     }
 
     private static final class SelfCheck implements PageCheck

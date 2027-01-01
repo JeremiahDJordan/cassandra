@@ -40,11 +40,19 @@ public class DocLengthsWriter implements Closeable
 
     public DocLengthsWriter(IndexComponents.ForWrite components) throws IOException
     {
-        this.output = components.addOrGet(IndexComponentType.DOC_LENGTHS).openOutput(true);
-        this.smallFloatLengths = components.version().onOrAfter(Version.JA);
+        this(components.addOrGet(IndexComponentType.DOC_LENGTHS).openOutput(true), components.version());
+    }
+
+    /**
+     * @param output at the end of the segments that it has written before
+     */
+    public DocLengthsWriter(IndexOutputWriter output, Version version) throws IOException
+    {
+        this.output = output;
+        this.smallFloatLengths = version.onOrAfter(Version.JA);
 
         // Version EC skipped the header in the doc lengths component metadata.
-        if (Version.EC.equals(components.version()))
+        if (Version.EC.equals(version))
         {
             SAICodecUtils.writeHeader(output);
             startOffset = output.getFilePointer();

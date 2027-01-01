@@ -57,6 +57,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.sstable.UUIDBasedSSTableId;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -146,6 +147,44 @@ public class V10PrimaryKeyMapTest extends AbstractPrimaryKeyTest
             assertEquals(-1, map.floor(probeKey));
             assertEquals(-1, map.ceilingOfToken(probeKey));
         }
+    }
+
+    @Test
+    public void testKeyFileOfWholePages() throws Throwable
+    {
+        V9RowAwarePrimaryKeyFactory factory = new V9RowAwarePrimaryKeyFactory(SKINNY_BLOB_TABLE.comparator);
+        SSTableReader sstable = mockSSTable(SKINNY_BLOB_TABLE);
+        long bytesAround = lengthOfKeyFile(writeKey(factory, 4000)) - 4000;
+        for (int pages = 1; pages <= 2; pages++)
+        {
+            for (int more = -1; more <= 1; more++)
+            {
+                int length = pages * PageAware.PAGE_SIZE + more;
+                IndexDescriptor descriptor = writeKey(factory, (int) (length - bytesAround));
+                assertEquals(length, lengthOfKeyFile(descriptor));
+                try (PrimaryKeyMap.Factory mapFactory = V10OnDiskFormat.instance.newPrimaryKeyMapFactory(descriptor.perSSTableComponents(), factory, sstable);
+                     PrimaryKeyMap map = mapFactory.newPerSSTablePrimaryKeyMap())
+                {
+                    assertEquals(length - bytesAround, map.primaryKeyFromRowId(0).loadDeferred().partitionKey().getKey().remaining());
+                }
+            }
+        }
+    }
+
+    private IndexDescriptor writeKey(V9RowAwarePrimaryKeyFactory factory, int bytes) throws Throwable
+    {
+        IndexDescriptor descriptor = newClusteringIndexDescriptor(SKINNY_BLOB_TABLE);
+        V10SSTableComponentsWriter writer = new V10SSTableComponentsWriter(descriptor.newPerSSTableComponentsForWrite());
+        DecoratedKey key = Murmur3Partitioner.instance.decorateKey(ByteBuffer.allocate(bytes));
+        writer.startPartition(key, -1);
+        writer.nextRow(factory.create(key, Clustering.EMPTY));
+        writer.complete(Stopwatch.createStarted());
+        return descriptor;
+    }
+
+    private static long lengthOfKeyFile(IndexDescriptor descriptor)
+    {
+        return descriptor.perSSTableComponents().get(IndexComponentType.PARTITION_KEY_BLOCKS).file().length();
     }
 
     @Test

@@ -980,20 +980,9 @@ public class FormatJAParityTest extends SAITester
                         .isInstanceOf(UncheckedIOException.class);
                     assertThatThrownBy(() -> V10OnDiskFormat.instance.validateIndexComponent(termsComp, true))
                         .isInstanceOf(UncheckedIOException.class);
-                    try (org.apache.cassandra.index.sai.disk.v1.PerIndexFiles pif = new org.apache.cassandra.index.sai.disk.v1.PerIndexFiles(comps);
-                         org.apache.cassandra.io.util.FileHandle tfh = pif.termsData())
-                    {
-                        org.apache.cassandra.io.util.Rebufferer rebuf = tfh.instantiateRebufferer(null, org.apache.cassandra.io.util.ReadPattern.RANDOM);
-                        try
-                        {
-                            assertThatThrownBy(() -> rebuf.rebuffer(0L))
-                                .isInstanceOf(CorruptSSTableException.class);
-                        }
-                        finally
-                        {
-                            rebuf.closeReader();
-                        }
-                    }
+                    // the checksums of the document lengths are read when the files are opened
+                    assertThatThrownBy(() -> V10OnDiskFormat.instance.openPerIndexFiles(comps, null))
+                        .isInstanceOf(CorruptSSTableException.class);
                     java.nio.file.Files.write(checksumsComp.file().toPath(), origChecksums);
 
                     // 3. Sub-page zero-tail truncation and whole-page truncation on all 3 components
