@@ -54,6 +54,7 @@ import org.apache.cassandra.cql3.RowUpdateBuilder;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.ExpirationDateOverflowHandling;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.ReadCommand.PotentialTxnConflicts;
@@ -96,10 +97,58 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
     public static final long NO_TIMESTAMP = 0;
     public static final int USE_DEFAULT_TTL = -1;
 
-    /** The timestamp live data in a normalised base update is written at; see {@link Fragment#normaliseBaseUpdateTimes} */
+    /**
+     * The timestamp of live data in a normalised base update until it is serialized, when {@link #ENCODED_TIMESTAMP} replaces
+     * it; see {@link Fragment#normaliseBaseUpdateTimes}. It is later than the drop of any column, so that nothing is taken for
+     * data from before the drop if the column was added again.
+     */
+    public static final long NORMALISED_TIMESTAMP = Long.MAX_VALUE;
+    /** The timestamp live data in a normalised base update is serialized with; see {@link Fragment#normaliseBaseUpdateTimes} */
     public static final long ENCODED_TIMESTAMP = 1;
     /** The nowInSec local deletion/expiration times in a normalised base update are relative to; see {@link Fragment#normaliseBaseUpdateTimes} */
     public static final long ENCODED_NOW_IN_SEC = 0;
+
+    /**
+     * Serializes a normalised update with {@link #ENCODED_TIMESTAMP} instead of {@link #NORMALISED_TIMESTAMP}
+     */
+    @VisibleForTesting
+    static final SerializationHeader.AbstractStableHeaderSerializer NORMALISED = new SerializationHeader.AbstractStableHeaderSerializer()
+    {
+        @Override
+        public SerializationHeader construct(TableMetadata metadata, RegularAndStaticColumns columns, EncodingStats stats)
+        {
+            // an empty update has other stats, but is serialized without them
+            EncodingStats encodedStats = new EncodingStats(offset(stats.minTimestamp), stats.minLocalDeletionTime, stats.minTTL);
+            return new SerializationHeader(false, metadata, columns, encodedStats)
+            {
+                @Override
+                public void writeTimestamp(long timestamp, DataOutputPlus out) throws IOException
+                {
+                    super.writeTimestamp(encode(timestamp), out);
+                }
+
+                @Override
+                public long timestampSerializedSize(long timestamp)
+                {
+                    return super.timestampSerializedSize(encode(timestamp));
+                }
+            };
+        }
+
+        private long encode(long timestamp)
+        {
+            // a row with the deletion of one collection has one for each, which can be live
+            if (timestamp == DeletionTime.LIVE.markedForDeleteAt())
+                return timestamp;
+            Invariants.require(timestamp >= NORMALISED_TIMESTAMP - 1);
+            return offset(timestamp);
+        }
+
+        private long offset(long timestamp)
+        {
+            return timestamp - NORMALISED_TIMESTAMP + ENCODED_TIMESTAMP;
+        }
+    };
 
     /**
      * Deserializes a normalised update (see {@link Fragment#normaliseBaseUpdateTimes}) bound to the provided execution time,
@@ -120,7 +169,7 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
         }
 
         @Override
-        protected SerializationHeader construct(TableMetadata metadata, RegularAndStaticColumns columns, EncodingStats stats)
+        public SerializationHeader construct(TableMetadata metadata, RegularAndStaticColumns columns, EncodingStats stats)
         {
             if (stats.minTimestamp > ENCODED_TIMESTAMP)
             {
@@ -129,7 +178,16 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
             }
             long minTimestamp = stats.minTimestamp + timestampOffset;
             long minLocalDeletionTime =  stats.minLocalDeletionTime + nowInSec; // unconditionally add nowInSec, to avoid latent bug where there's real data with TTL == DELETION_TIME_EPOCH
-            return super.construct(metadata, columns, new EncodingStats(minTimestamp, minLocalDeletionTime, stats.minTTL));
+            return new SerializationHeader(false, metadata, columns, new EncodingStats(minTimestamp, minLocalDeletionTime, stats.minTTL))
+            {
+                @Override
+                public long readTimestamp(DataInputPlus in) throws IOException
+                {
+                    // a row with the deletion of one collection has one for each, which can be live
+                    long timestamp = super.readTimestamp(in);
+                    return timestamp == DeletionTime.LIVE.markedForDeleteAt() + timestampOffset ? DeletionTime.LIVE.markedForDeleteAt() : timestamp;
+                }
+            };
         }
     }
 
@@ -324,11 +382,11 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
         private static final long MIN_ENCODED_TTL = -1L - Attributes.MAX_TTL;
 
         /**
-         * Set timestamp=1, nowInSec=0, so we may deserialize directly to executeAt by offset
+         * Set timestamp={@link #NORMALISED_TIMESTAMP}, nowInSec=0, so we may deserialize directly to executeAt by offset
          */
         public static PartitionUpdate normaliseBaseUpdateTimes(PartitionUpdate update)
         {
-            return new PartitionUpdate.Builder(update, 0).updateTimesForAccord(ENCODED_TIMESTAMP, ENCODED_NOW_IN_SEC).build();
+            return new PartitionUpdate.Builder(update, 0).updateTimesForAccord(NORMALISED_TIMESTAMP, ENCODED_NOW_IN_SEC).build();
         }
 
         /**
@@ -349,7 +407,7 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
             for (Row row : update)
                 clusterings.add(row.clustering());
 
-            PartitionUpdate baseUpdate = new PartitionUpdate.Builder(update, 0).withoutColumns(lists).updateTimesForAccord(ENCODED_TIMESTAMP, ENCODED_NOW_IN_SEC).build();
+            PartitionUpdate baseUpdate = new PartitionUpdate.Builder(update, 0).withoutColumns(lists).updateTimesForAccord(NORMALISED_TIMESTAMP, ENCODED_NOW_IN_SEC).build();
             return new Fragment(key, index, baseUpdate, new TxnReferenceOperations(update.metadata(), clusterings, regulars, statics), NO_TIMESTAMP, ttl);
         }
 
@@ -503,19 +561,19 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
         static final FragmentSerializer serializer = new FragmentSerializer();
         static class FragmentSerializer
         {
-            public void serialize(Fragment fragment, TableMetadatas tables, DataOutputPlus out, Version version) throws IOException
+            public void serialize(Fragment fragment, TableMetadatas tables, DataOutputPlus out, Version version, boolean hasNormalisedTimes) throws IOException
             {
                 out.writeUnsignedVInt32(fragment.index);
-                PartitionUpdate.serializer.serializeWithoutKey(fragment.baseUpdate, tables, out, version.messageVersion());
+                PartitionUpdate.serializer.serializeWithoutKey(fragment.baseUpdate, tables, out, version.messageVersion(), hasNormalisedTimes ? NORMALISED : STABLE);
                 TxnReferenceOperations.serializer.serialize(fragment.referenceOps, tables, out, version);
                 out.writeUnsignedVInt(fragment.timestampOrTtl);
             }
 
-            public Fragment deserialize(PartitionKey key, TableMetadatas tables, DataInputPlus in, Version version) throws IOException
+            public Fragment deserialize(PartitionKey key, TableMetadatas tables, DataInputPlus in, Version version, SerializationHeader.AbstractStableHeaderSerializer headerSerializer) throws IOException
             {
                 int idx = in.readUnsignedVInt32();
                 // TODO (required): why FROM_REMOTE?
-                PartitionUpdate baseUpdate = PartitionUpdate.serializer.deserialize(key, tables, in, version.messageVersion(), FROM_REMOTE, STABLE, null);
+                PartitionUpdate baseUpdate = PartitionUpdate.serializer.deserialize(key, tables, in, version.messageVersion(), FROM_REMOTE, headerSerializer, null);
                 TxnReferenceOperations referenceOps = TxnReferenceOperations.serializer.deserialize(tables, in, version);
                 long timestampOrTtl = in.readUnsignedVInt();
                 if (timestampOrTtl < MIN_ENCODED_TTL)
@@ -535,25 +593,25 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
                 return TxnReferenceOperations.deserializeIsEmpty(in) ? baseUpdate : null;
             }
 
-            public long serializedSize(Fragment fragment, TableMetadatas tables, Version version)
+            public long serializedSize(Fragment fragment, TableMetadatas tables, Version version, boolean hasNormalisedTimes)
             {
                 long size = 0;
                 size += TypeSizes.sizeofUnsignedVInt(fragment.index);
-                size += PartitionUpdate.serializer.serializedSizeWithoutKey(fragment.baseUpdate, tables, version.messageVersion());
+                size += PartitionUpdate.serializer.serializedSizeWithoutKey(fragment.baseUpdate, tables, version.messageVersion(), hasNormalisedTimes ? NORMALISED : STABLE);
                 size += TxnReferenceOperations.serializer.serializedSize(fragment.referenceOps, tables, version);
                 size += TypeSizes.sizeofUnsignedVInt(fragment.timestampOrTtl);
                 return size;
             }
 
-            public static ByteBuffer serialize(Fragment fragment, TableMetadatas tables, Version version)
+            public static ByteBuffer serialize(Fragment fragment, TableMetadatas tables, Version version, boolean hasNormalisedTimes)
             {
                 long size = TypeSizes.sizeofUnsignedVInt(version.version);
-                size += Fragment.serializer.serializedSize(fragment, tables, version);
+                size += Fragment.serializer.serializedSize(fragment, tables, version, hasNormalisedTimes);
 
                 try (DataOutputBuffer out = new DataOutputBuffer((int) size))
                 {
                     out.writeUnsignedVInt32(version.version);
-                    Fragment.serializer.serialize(fragment, tables, out, version);
+                    Fragment.serializer.serialize(fragment, tables, out, version, hasNormalisedTimes);
                     return out.buffer(false);
                 }
                 catch (IOException e)
@@ -567,7 +625,7 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
                 try (DataInputBuffer in = new DataInputBuffer(bytes, true))
                 {
                     Version version = Version.fromVersion(in.readUnsignedVInt32());
-                    return Fragment.serializer.deserialize(key, tables, in, version);
+                    return Fragment.serializer.deserialize(key, tables, in, version, STABLE);
                 }
                 catch (IOException e)
                 {
@@ -662,10 +720,10 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
             // These updates are persisted only in TxnUpdate and not in TxnWrite to avoid duplication.
             // If normalised, they are bound to executeAt by offsetting during deserialization; otherwise we must rebase.
             int completeFrom = updates.size();
-            TimeOffsetHeaderDeserializer offset = decodeWithOffset ? new TimeOffsetHeaderDeserializer(timestamp, nowInSec) : null;
+            TimeOffsetHeaderDeserializer offset = txnUpdate.hasNormalisedTimes() ? new TimeOffsetHeaderDeserializer(timestamp, decodeWithOffset ? nowInSec : ENCODED_NOW_IN_SEC) : null;
             txnUpdate.completeWritesForKey(updates, conditionalBlockBitSet, (RoutableKey) key, tables, offset == null ? STABLE : offset);
 
-            if (!preserveTimestamps && (offset == null || offset.hasOtherTimestamps))
+            if (!preserveTimestamps && (!decodeWithOffset || offset.hasOtherTimestamps))
             {
                 // rebase each before merging, so that tombstones (at timestamp - 1) do not shadow our own writes
                 for (int i = completeFrom ; i < updates.size() ; ++i)

@@ -175,7 +175,7 @@ public final class TxnUpdate extends AccordUpdate
             sb.append("{condition=")
               .append(condition.deserialize(tables))
               .append(", fragments=")
-              .append(deserialize(tables, block, fragmentIds))
+              .append(deserialize(tables, block, fragmentIds, STABLE))
               .append('}');
         }
 
@@ -540,7 +540,7 @@ public final class TxnUpdate extends AccordUpdate
                 Fragment fragment = writes.get(i);
                 fragmentIds[i] = blockFragmentCount;
                 // id is set initially to its current position, and later updated once we sort by key;
-                blockFragments[blockFragmentCount] = new BlockFragment(blockFragmentCount, fragment.key, Fragment.FragmentSerializer.serialize(fragment, tables, Version.LATEST));
+                blockFragments[blockFragmentCount] = new BlockFragment(blockFragmentCount, fragment.key, Fragment.FragmentSerializer.serialize(fragment, tables, Version.LATEST, true));
                 blockFragmentCount++;
             }
 
@@ -560,7 +560,7 @@ public final class TxnUpdate extends AccordUpdate
             for (int i = 0 ; i < writes.size() ; ++i)
             {
                 Fragment fragment = writes.get(i);
-                blockFragments[i] = new BlockFragment(i, fragment.key, Fragment.FragmentSerializer.serialize(fragment, tables, Version.LATEST));
+                blockFragments[i] = new BlockFragment(i, fragment.key, Fragment.FragmentSerializer.serialize(fragment, tables, Version.LATEST, true));
                 fragmentIds[i] = i;
             }
 
@@ -759,6 +759,7 @@ public final class TxnUpdate extends AccordUpdate
     private TxnUpdate(TableMetadatas tables, List<Fragment> fragments, TxnCondition condition, int flags)
     {
         fragments.sort(Fragment::compareKeys);
+        this.flags = flags;
         this.tables = tables;
         this.keys = Keys.of(fragments, fragment -> fragment.key);
 
@@ -768,13 +769,12 @@ public final class TxnUpdate extends AccordUpdate
         int[] fragmentIds = new int[fragments.size()];
         for (int i = 0 ; i < fragments.size() ; ++i)
         {
-            blockFragments[i] = new BlockFragment(i, fragments.get(i).key, Fragment.FragmentSerializer.serialize(fragments.get(i), tables, Version.LATEST));
+            blockFragments[i] = new BlockFragment(i, fragments.get(i).key, Fragment.FragmentSerializer.serialize(fragments.get(i), tables, Version.LATEST, hasNormalisedTimes()));
             fragmentIds[i] = i;
         }
 
         SerializedTxnCondition serializedCondition = new SerializedTxnCondition(condition, tables);
         this.blocks = Collections.singletonList(new Block(blockFragments, new ConditionalBlock[] { new ConditionalBlock(0, serializedCondition, fragmentIds) }));
-        this.flags = flags;
     }
 
     public static TxnUpdate create(TableMetadatas tables, Keys keys, List<Block> blocks, @Nullable ConsistencyLevel cassandraCommitCL, AccordTimestamps timestamps)
@@ -1134,7 +1134,7 @@ public final class TxnUpdate extends AccordUpdate
         }
     }
 
-    private static List<Fragment> deserialize(TableMetadatas tables, Block block, int[] includeFragmentIds)
+    private static List<Fragment> deserialize(TableMetadatas tables, Block block, int[] includeFragmentIds, SerializationHeader.AbstractStableHeaderSerializer headerSerializer)
     {
         List<Fragment> result = new ArrayList<>(includeFragmentIds.length);
         int i = 0;
@@ -1148,7 +1148,7 @@ public final class TxnUpdate extends AccordUpdate
             try (DataInputBuffer in = new DataInputBuffer(fragment.bytes, true))
             {
                 Version version = Version.fromVersion(in.readUnsignedVInt32());
-                result.add(Fragment.serializer.deserialize(fragment.key, tables, in, version));
+                result.add(Fragment.serializer.deserialize(fragment.key, tables, in, version, headerSerializer));
             }
             catch (IOException e)
             {
@@ -1183,6 +1183,9 @@ public final class TxnUpdate extends AccordUpdate
         int numConditionalBlocks = numConditionalBlocks();
         SimpleBitSet conditionalBlocksMatched = SimpleBitSet.allocate(numConditionalBlocks);
         List<Fragment> fragments = null;
+        // the completed fragments are serialized again, which needs the execution time to keep the values of a column that was
+        // dropped and added again
+        SerializationHeader.AbstractStableHeaderSerializer headerSerializer = hasNormalisedTimes() ? new TxnWrite.TimeOffsetHeaderDeserializer(executeAt.uniqueHlc(), TxnWrite.ENCODED_NOW_IN_SEC) : STABLE;
         // Each block is an isolated IF/ELSE/END, however confusingly their conditionalBlock ids are global (so that we can encode/save their result)
         for (Block block : blocks)
         {
@@ -1192,7 +1195,7 @@ public final class TxnUpdate extends AccordUpdate
                 if (checkCondition(data, conditionalBlock.condition))
                 {
                     conditionalBlocksMatched.set(conditionalBlock.id);
-                    List<Fragment> addFragments = deserialize(tables, block, conditionalBlock.fragmentIds);
+                    List<Fragment> addFragments = deserialize(tables, block, conditionalBlock.fragmentIds, headerSerializer);
                     if (fragments == null) fragments = addFragments;
                     else fragments.addAll(addFragments);
                     break;
