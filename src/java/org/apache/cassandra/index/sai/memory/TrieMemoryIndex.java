@@ -934,7 +934,7 @@ public class TrieMemoryIndex extends MemoryIndex
             prefix = asByteComparable(encoded);
         }
         SortedSetKeyRangeIterator keys = keysOf(prefix);
-        return keys == null ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(keys, keyRange);
+        return keys == null ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(keys, keyRange, keyFactory);
     }
 
     /**
@@ -953,7 +953,7 @@ public class TrieMemoryIndex extends MemoryIndex
                 return KeyRangeIterator.empty();
             builder.add(keys);
         }
-        return new FilteringKeyRangeIterator(builder.build(), keyRange);
+        return new FilteringKeyRangeIterator(builder.build(), keyRange, keyFactory);
     }
 
     private @Nullable SortedSetKeyRangeIterator keysOf(ByteComparable term)
@@ -1433,7 +1433,7 @@ public class TrieMemoryIndex extends MemoryIndex
             {
                 ByteBuffer trunc = IndexContext.truncateUtf8Prefix(encoded, literalPrefixBytes);
                 SortedSetKeyRangeIterator keys = keysOf(asByteComparable(trunc));
-                return keys == null ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(keys, keyRange);
+                return keys == null ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(keys, keyRange, keyFactory);
             }
         }
         return iterateSubtrie(getSubtrie(expression, true), expression, keyRange);
@@ -1583,7 +1583,7 @@ public class TrieMemoryIndex extends MemoryIndex
 
         KeyRangeIterator result = mergingIteratorBuilder.isEmpty()
                                   ? KeyRangeIterator.empty()
-                                  : new FilteringKeyRangeIterator(mergingIteratorBuilder.build(), keyRange);
+                                  : new FilteringKeyRangeIterator(mergingIteratorBuilder.build(), keyRange, keyFactory);
         if (!hasTruncatedTerms())
             return result;
 
@@ -1591,7 +1591,7 @@ public class TrieMemoryIndex extends MemoryIndex
         SortedSetKeyRangeIterator truncatedIter = truncated == null ? null : SortedSetKeyRangeIterator.create(truncated, mayHaveStaticKeys(), keyFactory);
         if (truncatedIter == null)
             return result;
-        KeyRangeIterator filteredTruncated = new FilteringKeyRangeIterator(truncatedIter, keyRange);
+        KeyRangeIterator filteredTruncated = new FilteringKeyRangeIterator(truncatedIter, keyRange, keyFactory);
         return result.getMaxKeys() == 0 ? filteredTruncated : KeyRangeUnionIterator.build(List.of(result, filteredTruncated));
     }
 
@@ -1612,7 +1612,7 @@ public class TrieMemoryIndex extends MemoryIndex
             }
         }
 
-        return builder.isEmpty() ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(builder.build(), keyRange)
+        return builder.isEmpty() ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(builder.build(), keyRange, keyFactory)
         {
             private PrimaryKey last;
 
@@ -1764,7 +1764,7 @@ public class TrieMemoryIndex extends MemoryIndex
 
         return mergingIteratorBuilder.isEmpty()
                ? KeyRangeIterator.empty()
-               : new FilteringKeyRangeIterator(mergingIteratorBuilder.build(), keyRange);
+               : new FilteringKeyRangeIterator(mergingIteratorBuilder.build(), keyRange, keyFactory);
     }
 
     @Override
