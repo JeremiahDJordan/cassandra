@@ -653,19 +653,19 @@ public class JsonIndexVectorTest extends JsonCQLTester
         {
             createTableWithIndexes(similarity);
             float[] query = randomVector();
-            // the same direction, so only the lengths differ
+            // the same direction, so only the lengths differ, and no two vectors have the same distance
             for (int i = 1; i <= 9; i++)
             {
                 float[] vector = query.clone();
                 for (int j = 0; j < vector.length; j++)
-                    vector[j] *= i / 5f * (i % 2 == 0 && similarity.equals("dot_product") ? -1 : 1);
+                    vector[j] *= i / 5.2f * (i % 2 == 0 && similarity.equals("dot_product") ? -1 : 1);
                 insert("c" + i, 1, i, vector);
             }
             for (int i = 0; i < 2; i++)
             {
                 List<String> ids = search("{\"tenant\": \"t1\"}", query, 9);
                 if (similarity.equals("euclidean"))
-                    assertThat(ids).startsWith("c5").endsWith("c9").containsExactlyInAnyOrderElementsOf(model.keySet());
+                    assertThat(ids).containsExactly("c5", "c6", "c4", "c7", "c3", "c8", "c2", "c9", "c1");
                 else
                     assertThat(ids).containsExactly("c9", "c7", "c5", "c3", "c1", "c2", "c4", "c6", "c8");
                 flush();
