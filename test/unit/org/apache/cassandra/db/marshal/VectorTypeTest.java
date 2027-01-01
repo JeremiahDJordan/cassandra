@@ -22,8 +22,13 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.quicktheories.core.Gen;
 import org.quicktheories.generators.SourceDSL;
 
@@ -32,6 +37,12 @@ import static org.quicktheories.QuickTheory.qt;
 
 public class VectorTypeTest
 {
+    @BeforeClass
+    public static void setupClass()
+    {
+        CassandraRelevantProperties.VECTOR_FLOAT_ONLY.setBoolean(false);
+    }
+
     @Test
     public void composeAsFloat()
     {
@@ -53,6 +64,27 @@ public class VectorTypeTest
             assertThat(c.unbox(type.compose(bb))).isEqualTo(c.values);
             assertThat(type.decomposeAsFloat(c.values)).isEqualTo(bb);
         });
+    }
+
+    @Test
+    public void testComparableBytesOfEmptyElements()
+    {
+        assertComparableBytesRoundTrip(IntegerType.instance, 1, "00");
+        assertComparableBytesRoundTrip(IntegerType.instance, 2, "010100");
+        assertComparableBytesRoundTrip(IntegerType.instance, 3, "00010100");
+        assertComparableBytesRoundTrip(DecimalType.instance, 1, "00");
+        assertComparableBytesRoundTrip(DecimalType.instance, 2, "05000000000100");
+        assertComparableBytesRoundTrip(DecimalType.instance, 3, "0005000000000100");
+        assertComparableBytesRoundTrip(UTF8Type.instance, 1, "00");
+        assertComparableBytesRoundTrip(UTF8Type.instance, 2, "016100");
+    }
+
+    private static void assertComparableBytesRoundTrip(AbstractType<?> elementType, int dimension, String hex)
+    {
+        VectorType<?> type = VectorType.getInstance(elementType, dimension);
+        ByteBuffer vector = ByteBufferUtil.hexToBytes(hex);
+        for (ByteComparable.Version version : new ByteComparable.Version[]{ ByteComparable.Version.OSS41, ByteComparable.Version.OSS50 })
+            assertThat(type.fromComparableBytes(ByteSource.peekable(type.asComparableBytes(vector, version)), version)).isEqualTo(vector);
     }
 
     private static class Case
