@@ -13,7 +13,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.cassandra.index.json.search;
+package org.apache.cassandra.service.reads;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.After;
 import org.junit.Before;
@@ -31,6 +33,7 @@ import org.apache.cassandra.db.filter.LocalReadSizeTooLargeException;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.index.json.search.SlowRows;
 import org.apache.cassandra.metrics.ClearableHistogram;
 import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.service.StorageService;
@@ -75,14 +78,14 @@ public class CountedRowsTest extends CQLTester
         for (int taken : new int[]{ ROWS, 1 })
         {
             liveRows.clear();
-            PageLimit work = new PageLimit(Long.MAX_VALUE, 0);
+            AtomicInteger read = new AtomicInteger();
             int[] next = { 0 };
-            try (CountedRows counted = work.countIn(new CountedRows(parseReadCommand("SELECT * FROM %s"), work)).begin();
-                 RowReads.Rows rows = RowReads.instance.rows(currentTableMetadata().id, () -> next[0] == ROWS ? null : command(next[0]++), work::read, work::isOver))
+            try (CountedRows counted = new CountedRows(parseReadCommand("SELECT * FROM %s"), read::incrementAndGet).begin();
+                 RowReads.Rows rows = RowReads.instance.rows(currentTableMetadata().id, () -> next[0] == ROWS ? null : command(next[0]++), counted::read, () -> false))
             {
                 for (int i = 0; i < taken; i++)
                     assertThat(rows.next(ROWS).hasRows()).isTrue();
-                waitForAssert(() -> assertThat(work.rowsRead()).isEqualTo(taken == ROWS ? ROWS : ahead));
+                waitForAssert(() -> assertThat(read.get()).isEqualTo(taken == ROWS ? ROWS : ahead));
             }
             assertThat(liveRows.getCount()).isOne();
             assertThat(liveRows.getSnapshot().getMax()).isBetween((long) (taken == ROWS ? ROWS : ahead), 2L * ROWS);
@@ -101,7 +104,7 @@ public class CountedRowsTest extends CQLTester
         int failureThreshold = StorageService.instance.getTombstoneFailureThreshold();
         Counter failures = getCurrentColumnFamilyStore().metric.tombstoneFailures;
         long before = failures.getCount();
-        try (CountedRows counted = new CountedRows(parseReadCommand("SELECT * FROM %s"), new PageLimit(Long.MAX_VALUE, 0)))
+        try (CountedRows counted = new CountedRows(parseReadCommand("SELECT * FROM %s"), () -> {}))
         {
             StorageService.instance.setTombstoneWarnThreshold(1);
             StorageService.instance.setTombstoneFailureThreshold(2);
@@ -130,7 +133,7 @@ public class CountedRowsTest extends CQLTester
         DataStorageSpec.LongBytesBound threshold = DatabaseDescriptor.getLocalReadSizeFailThreshold();
         DatabaseDescriptor.setReadThresholdsEnabled(true);
         DatabaseDescriptor.setLocalReadSizeFailThreshold(new DataStorageSpec.LongBytesBound(1));
-        try (CountedRows counted = new CountedRows(command, new PageLimit(Long.MAX_VALUE, 0)))
+        try (CountedRows counted = new CountedRows(command, () -> {}))
         {
             for (int id : new int[]{ 1, 2 })
             {
@@ -153,11 +156,11 @@ public class CountedRowsTest extends CQLTester
     @Test
     public void testReadThatEndsAfterTheRequest()
     {
-        PageLimit work = new PageLimit(Long.MAX_VALUE, 0);
-        CountedRows counted = new CountedRows(parseReadCommand("SELECT * FROM %s"), work);
+        AtomicInteger read = new AtomicInteger();
+        CountedRows counted = new CountedRows(parseReadCommand("SELECT * FROM %s"), read::incrementAndGet);
         assertThat(counted.read(command(1)).hasRows()).isTrue();
         counted.close();
         assertThat(counted.read(command(2)).hasRows()).isTrue();
-        assertThat(work.rowsRead()).isOne();
+        assertThat(read.get()).isOne();
     }
 }

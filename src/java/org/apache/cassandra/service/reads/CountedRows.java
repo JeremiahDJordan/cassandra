@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.apache.cassandra.index.json.search;
+package org.apache.cassandra.service.reads;
 
 import java.util.Collections;
 import java.util.HashSet;
@@ -26,6 +26,7 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.ReadCommand;
@@ -39,6 +40,7 @@ import org.apache.cassandra.db.partitions.SingletonUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
 import org.apache.cassandra.db.rows.AbstractUnfilteredRowIterator;
+import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.Unfiltered;
@@ -51,10 +53,11 @@ import org.apache.cassandra.utils.Closeable;
  * Reads the rows of a request from the table, one by one and from any thread. Together they are one local read, with the steps that {@link ReadCommand#executeLocally} has in the
  * same order. Each row counts when its read ends, whether or not it is there, matches or is used at all, and one that is read twice counts twice.
  */
-final class CountedRows implements Closeable
+public final class CountedRows implements Closeable
 {
     private final ReadCommand command;
-    private final PageLimit work;
+    /** Called for each row that is read. */
+    private final Runnable onRead;
     private final ColumnFamilyStore cfs;
     /** The partitions whose static row has been counted, as the read of each row has it again. */
     private final Set<DecoratedKey> partitionsWithStaticRow = new HashSet<>();
@@ -78,17 +81,17 @@ final class CountedRows implements Closeable
     /**
      * @param command for which the rows are read
      */
-    CountedRows(ReadCommand command, PageLimit work)
+    public CountedRows(ReadCommand command, Runnable onRead)
     {
         this.command = command;
-        this.work = work;
+        this.onRead = onRead;
         this.cfs = Keyspace.openAndGetStore(command.metadata());
     }
 
     /**
      * To be called for a request that is a read of the table even if it reads no row. Others are one from their first row on.
      */
-    synchronized CountedRows begin()
+    public synchronized CountedRows begin()
     {
         if (counted == null)
             counted = command.countAsRead(new Merged(), Purged::new);
@@ -99,7 +102,7 @@ final class CountedRows implements Closeable
      * @param read of one row
      * @return its partition without purgeable tombstones
      */
-    ImmutableBTreePartition read(SinglePartitionReadCommand read)
+    public ImmutableBTreePartition read(SinglePartitionReadCommand read)
     {
         try (ReadExecutionController controller = read.executionController())
         {
@@ -126,7 +129,7 @@ final class CountedRows implements Closeable
         }
         begin();
         isTaken = false;
-        work.countRowsRead(1);
+        onRead.run();
         try (UnfilteredRowIterator rows = counted.next())
         {
             while (rows.hasNext())
@@ -139,6 +142,18 @@ final class CountedRows implements Closeable
             throw e;
         }
         return purged;
+    }
+
+    /**
+     * @return a deletion for a row that is gone, which counts for the query. The filter leaves it out, and the coordinator asks for it by the name of the row if another replica
+     * returns the row. {@code null} if the deletion is gone, too, which can be purged after the index has given the row
+     */
+    @Nullable
+    public static Row rowOf(ImmutableBTreePartition partition, Clustering<?> clustering)
+    {
+        Row row = partition.getRow(clustering);
+        DeletionTime deletion = partition.partitionLevelDeletion();
+        return row == null && !deletion.isLive() ? BTreeRow.emptyDeletedRow(clustering, Row.Deletion.regular(deletion)) : row;
     }
 
     /**
@@ -235,7 +250,7 @@ final class CountedRows implements Closeable
             purge();
             Clustering<?> clustering = metadata().comparator.size() == 0 ? Clustering.EMPTY
                                                                          : ((ClusteringIndexNamesFilter) read.clusteringIndexFilter()).requestedRows().first();
-            Row row = UnorderedRows.rowOf(purged, clustering);
+            Row row = rowOf(purged, clustering);
             return counted(purged, row == null ? Collections.emptyIterator() : Collections.singletonList(row).iterator());
         }
 
