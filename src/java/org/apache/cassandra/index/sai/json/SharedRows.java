@@ -29,6 +29,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -44,6 +45,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.LocalAwareExecutorPlus;
 import org.apache.cassandra.concurrent.SharedExecutorPool;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
@@ -83,6 +85,17 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
     private static final int MAX_FOUND_IN_MEMORY = 1 << 20;
     /** Few, as each reads the keys of many rows. */
     public static final LocalAwareExecutorPlus comparer = SharedExecutorPool.SHARED.newExecutor(Math.max(1, FBUtilities.getAvailableProcessors() / 4), "internal", "JsonIndexComparison");
+
+    private static final long MAX_WAIT_FOR_COMPARISON_NANOS = TimeUnit.SECONDS.toNanos(1);
+
+    /**
+     * Long enough for the SSTables of a flush. The thread that waits is one of all reads of the node, so only the first
+     * searches wait for a longer comparison.
+     */
+    public static long maxWaitForComparisonNanos()
+    {
+        return Math.min(MAX_WAIT_FOR_COMPARISON_NANOS, DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.NANOSECONDS) / 10 * 8);
+    }
 
     /** Rows found in a comparison, in ascending order. */
     public interface MatchSink

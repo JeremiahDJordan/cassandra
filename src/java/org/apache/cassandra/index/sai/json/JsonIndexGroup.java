@@ -135,7 +135,6 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     private final JsonComponents components;
 
     private static final int MAX_SLEEP_FOR_COMPARISON_MILLIS = 20;
-    private static final long MAX_WAIT_FOR_COMPARISON_NANOS = TimeUnit.SECONDS.toNanos(1);
     /** Otherwise lists are only made for a kind that has none, so they miss each later sstable. */
     @VisibleForTesting
     static volatile boolean areListsKeptUp = true;
@@ -1156,12 +1155,11 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     {
         if (!isCompared && hasComparisonFailed())
             throw new RowsNotComparedException("The JSON index " + name + " can't compare its SSTables on this node, which has to be done before a search. The log has the reason");
-        // long enough for the SSTables of a flush, but the thread is one of all reads of the node, so only the first searches wait for a longer one
         Long since = isCompared ? null : comparedSince;
         if (since == null && !isCompared && mode.isOfSearch() && isComparing.get())
             comparedSince = start;
         long waited = nanoTime() - (since != null && since - start < 0 ? since : start);
-        if (!mode.isOfSearch() || waited > Math.min(MAX_WAIT_FOR_COMPARISON_NANOS, DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.NANOSECONDS) / 10 * 8))
+        if (!mode.isOfSearch() || waited > SharedRows.maxWaitForComparisonNanos())
             throw new RowsNotComparedException("The JSON index " + name + " is still comparing its SSTables on this node or flushing a memtable, which has to be done before a search. Try again later");
         sleepUninterruptibly(Math.min(waits, MAX_SLEEP_FOR_COMPARISON_MILLIS), TimeUnit.MILLISECONDS);
     }
