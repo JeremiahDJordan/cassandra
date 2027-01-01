@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.disk.json;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 import javax.annotation.Nullable;
 
 import io.netty.util.concurrent.FastThreadLocal;
@@ -44,6 +45,7 @@ public final class SegmentCursor implements KeySource
     private static final int MAX_READ_BYTES = 1 << 18;
     /** So many keys are read in the time of a look-up in the index of the blocks. */
     private static final int KEYS_BEFORE_SEEK = 32;
+    private static final int ENTRIES_AT_ONCE = 16;
     /** If the arrays of a cursor are longer than this together, they aren't kept for the next one. */
     private static final int MAX_KEPT_BYTES = 1 << 16;
     private static final FastThreadLocal<Buffers> FREE = new FastThreadLocal<>();
@@ -99,6 +101,8 @@ public final class SegmentCursor implements KeySource
     private int entry = -1;
     /** The block that can have the last target of {@link #findNext}, or -1 if nobody needed to know it. */
     private long blockOfTarget;
+    /** Whether {@link #findNext} goes from block to block, as most of them have a target. */
+    private boolean areTargetsDense;
     /** Whether {@link #findNext} has found that no key is greater than the last target. */
     private boolean isAfterLastKey;
     private byte[] key;
@@ -262,7 +266,7 @@ public final class SegmentCursor implements KeySource
      */
     private int findInBlock(int from, int same, byte[] target, int targetLength, int keysBeforeSeek) throws IOException
     {
-        for (int read = from; read < entries || readEntry(); read++)
+        for (int read = from; read < entries || readEntries(ENTRIES_AT_ONCE); read++)
         {
             if (read - from == keysBeforeSeek)
             {
@@ -371,6 +375,26 @@ public final class SegmentCursor implements KeySource
     }
 
     /**
+     * As {@link #findNext(byte[], boolean)} for each of the keys in their order. If there are as many as blocks, no block is looked up besides the first and the last one.
+     */
+    boolean findNext(List<byte[]> keys, int index) throws IOException
+    {
+        byte[] target = keys.get(index);
+        if (index > 0)
+            return findNext(target, false);
+        boolean isFound = findNext(target, true);
+        if (keys.size() <= 2)
+            return isFound;
+        long lastBlock = segment.blockOf(keys.get(keys.size() - 1));
+        if (segment.areDense(blockStart, lastBlock, keys.size()))
+        {
+            areTargetsDense = true;
+            expectRunTo(lastBlock);
+        }
+        return isFound;
+    }
+
+    /**
      * Finds one key after the other, which takes less than {@link #find} if they are near to each other.
      *
      * @param target greater than the target before it
@@ -380,7 +404,9 @@ public final class SegmentCursor implements KeySource
     boolean findNext(byte[] target, boolean isFirst) throws IOException
     {
         // the cursor is at the first key from the last target on, unless there was none
-        if (!isFirst)
+        if (isFirst)
+            areTargetsDense = false;
+        else
         {
             if (isAfterLastKey)
                 return false;
@@ -388,11 +414,26 @@ public final class SegmentCursor implements KeySource
             if (same < 0 || same == target.length || same < length && (key[same] & 0xFF) > (target[same] & 0xFF))
                 return same < 0;
             blockOfTarget = -1;
-            if (seekInBlock(entry + 1, same, target, target.length, KEYS_BEFORE_SEEK))
+            if (seekInBlock(entry + 1, same, target, target.length, areTargetsDense ? Integer.MAX_VALUE : KEYS_BEFORE_SEEK))
                 return Arrays.equals(key, 0, length, target, 0, target.length);
+            if (areTargetsDense)
+                return findInNextBlocks(target);
         }
         isAfterLastKey = !seek(isFirst || blockOfTarget < 0 ? segment.blockOf(target, target.length) : blockOfTarget, target, target.length);
         return !isAfterLastKey && Arrays.equals(key, 0, length, target, 0, target.length);
+    }
+
+    private boolean findInNextBlocks(byte[] target) throws IOException
+    {
+        while (blockEnd != segment.endOfKeys())
+        {
+            openBlock(blockEnd);
+            if (seekInBlock(0, 0, target, target.length, Integer.MAX_VALUE))
+                return Arrays.equals(key, 0, length, target, 0, target.length);
+        }
+        moveToLast();
+        isAfterLastKey = true;
+        return false;
     }
 
     /**
@@ -902,6 +943,14 @@ public final class SegmentCursor implements KeySource
      */
     private boolean readEntry() throws IOException
     {
+        return readEntries(1);
+    }
+
+    /**
+     * @return whether there were any left
+     */
+    private boolean readEntries(int most) throws IOException
+    {
         if (entriesEnd == blockLength)
             return false;
         if (entries == 0 && chunk != null && !hasKeys)
@@ -909,32 +958,43 @@ public final class SegmentCursor implements KeySource
             chunk.readKeys(blockLength, block);
             hasKeys = true;
         }
+        // a search goes over hundreds of them, so the fields aren't written for each
+        byte[] bytes = block;
         int index = entries;
-        if (index == sharedOf.length)
-            grow();
-        position = entriesEnd;
-        int shared = readVInt();
-        int rest = readVInt();
-        if (shared < 0 || rest < 0 || rest > blockLength - position || index > 0 && shared > lengthOf[index - 1])
-            throw segment.damagedKeys("A key in the block at " + blockStart + " has a wrong length");
-        sharedOf[index] = shared;
-        restOf[index] = position;
-        if (index == 0)
+        int place = entriesEnd;
+        int length = index == 0 ? 0 : lengthOf[index - 1];
+        int rank = index == 0 ? blockFirstRank - 1 : rankOf[index - 1];
+        for (int end = index + most; index < end && place < blockLength; index++)
         {
-            lengthOf[0] = rest;
-            rankOf[0] = blockFirstRank;
-            readKind(0, rest, 0);
+            if (index == sharedOf.length)
+                grow();
+            int shared = bytes[place++];
+            int rest = shared < 0 ? -1 : bytes[place++];
+            if (shared < 0 || rest < 0)
+            {
+                position = place - (shared < 0 ? 1 : 2);
+                shared = readVInt();
+                rest = readVInt();
+                place = position;
+            }
+            if (shared < 0 || rest < 0 || rest > blockLength - place || index > 0 && shared > length)
+                throw segment.damagedKeys("A key in the block at " + blockStart + " has a wrong length");
+            length = index == 0 ? rest : shared + rest;
+            if (index == 0 || shared < endOfPath + 2)
+            {
+                position = place;
+                readKind(index == 0 ? 0 : shared, rest, index);
+            }
+            rank = index == 0 || kind == SegmentKeys.VALUE ? rank + 1 : 0;
+            sharedOf[index] = shared;
+            restOf[index] = place;
+            lengthOf[index] = length;
+            rankOf[index] = rank;
+            place += rest;
         }
-        else
-        {
-            lengthOf[index] = shared + rest;
-            if (shared < endOfPath + 2)
-                readKind(shared, rest, index);
-            rankOf[index] = kind == SegmentKeys.VALUE ? rankOf[index - 1] + 1 : 0;
-        }
-        position += rest;
-        entries++;
-        entriesEnd = position;
+        entries = index;
+        entriesEnd = place;
+        position = place;
         return true;
     }
 

@@ -73,7 +73,7 @@ public final class RowTests implements Closeable
             try (SegmentCursor cursor = segment.cursor())
             {
                 for (int i = 0; i < keys.size(); i++)
-                    if (cursor.findNext(keys.get(i), i == 0))
+                    if (cursor.findNext(keys, i))
                         count += cursor.count();
             }
             return Math.min(count, segment.documents());

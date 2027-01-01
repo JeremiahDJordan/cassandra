@@ -194,7 +194,7 @@ final class SegmentMatches implements Closeable
                 for (int i = 0; i < condition.keys.size(); i++)
                 {
                     byte[] key = condition.keys.get(i);
-                    if (!cursor.findNext(key, i == 0))
+                    if (!cursor.findNext(condition.keys, i))
                         continue;
                     if (firstKey == null)
                         firstKey = key;
