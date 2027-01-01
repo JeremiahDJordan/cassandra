@@ -22,12 +22,16 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.Lists;
@@ -52,6 +56,8 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.notifications.INotificationConsumer;
+import org.apache.cassandra.notifications.SSTableAddingNotification;
 import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tools.ToolRunner;
@@ -165,6 +171,54 @@ public class ImportTest extends CQLTester
         List<String> failedDirectories = importer.importNewSSTables(options);
         assertEquals(expectedRows, execute("select * from %s").size());
         return failedDirectories;
+    }
+
+    /**
+     * The compaction strategies can reload for new disk boundaries while an import adds its sstables, for which the
+     * import takes the locks that the reload holds.
+     */
+    @Test
+    public void importDuringDiskBoundariesReloadTest() throws Throwable
+    {
+        importDuringDiskBoundariesRefresh("SizeTieredCompactionStrategy", ColumnFamilyStore::getSSTableCountPerLevel);
+    }
+
+    /**
+     * The disk boundaries can be refreshed while an import adds its sstables, whatever the compaction strategy.
+     */
+    @Test
+    public void importDuringDiskBoundariesRefreshTest() throws Throwable
+    {
+        importDuringDiskBoundariesRefresh("UnifiedCompactionStrategy", ColumnFamilyStore::getDiskBoundaries);
+    }
+
+    private void importDuringDiskBoundariesRefresh(String compactionStrategy, Consumer<ColumnFamilyStore> refresh) throws Throwable
+    {
+        File backupDir = prepareBasicImporting();
+        execute("ALTER TABLE %s WITH compaction = {'class': '" + compactionStrategy + "'}");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        FutureTask<Void> task = new FutureTask<>(() -> refresh.accept(cfs), null);
+        Thread thread = new Thread(task);
+        INotificationConsumer consumer = (notification, sender) -> {
+            if (!(notification instanceof SSTableAddingNotification))
+                return;
+
+            cfs.invalidateLocalRangesAndDiskBoundaries();
+            thread.start();
+            FBUtilities.waitOnFuture(task, Duration.ofMinutes(1));
+        };
+        cfs.getTracker().subscribe(consumer);
+        try
+        {
+            assertTrue(cfs.importNewSSTables(Collections.singleton(backupDir.toString()), false, false, false, false, false, false, false).isEmpty());
+        }
+        finally
+        {
+            cfs.getTracker().unsubscribe(consumer);
+            thread.join(TimeUnit.MINUTES.toMillis(1));
+        }
+        assertTrue(task.isDone());
+        assertEquals(10, execute("select * from %s").size());
     }
 
     @Test
@@ -461,6 +515,39 @@ public class ImportTest extends CQLTester
     public void testImportCorruptWithoutValidationWithCopying() throws Throwable
     {
         testCorruptHelper(false, true);
+    }
+
+    @Test
+    public void testImportAgainAfterMissingIndexFile() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(d) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (id, d) VALUES (?, ?)", i, i);
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        File dataDir = cfs.getLiveSSTables().iterator().next().descriptor.directory;
+        Path backupDir = createDirectories(Files.createTempDirectory("importtest").toString(), dataDir.parent().name(), dataDir.name());
+        Path indexFile = null;
+        for (File file : dataDir.tryList())
+        {
+            if (!file.isFile())
+                continue;
+            Path copy = Files.copy(file.toPath(), backupDir.resolve(file.name()));
+            if (file.name().contains("SAI") && file.name().endsWith("Meta.db") && !file.name().contains("Group"))
+                indexFile = copy;
+        }
+        cfs.truncateBlocking();
+
+        SSTableImporter.Options options = SSTableImporter.Options.options(backupDir.toString()).copyData(true).verifySSTables(true).build();
+        Path elsewhere = Files.createTempDirectory("importtest").resolve("index");
+        Files.move(indexFile, elsewhere);
+        assertEquals(Collections.singletonList(backupDir.toString()), new SSTableImporter(cfs).importNewSSTables(options));
+
+        Files.move(elsewhere, indexFile);
+        assertTrue(new SSTableImporter(cfs).importNewSSTables(options).isEmpty());
+        assertRows(execute("SELECT id FROM %s WHERE d = 5"), row(5));
     }
 
     @Test

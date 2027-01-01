@@ -28,7 +28,7 @@ import org.apache.cassandra.utils.AbstractGuavaIterator;
 
 /**
  * Range iterators contain primary keys, in sorted order, with no duplicates.  They also
- * know their minimum and maximum keys, and an upper bound on the number of keys they contain.
+ * know their minimum and maximum keys, and an estimate of the number of keys they contain.
  */
 public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey> implements Closeable
 {
@@ -71,7 +71,7 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
     }
 
     /**
-     * @return an upper bound on the number of keys that can be returned by this iterator.
+     * @return an estimate of the number of keys of this iterator, which is positive if it can return keys.
      */
     public final long getMaxKeys()
     {
@@ -310,21 +310,35 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
                b.hasNext() && min.compareTo(b.getMaximum()) <= 0 && b.peek().compareTo(max) <= 0;
     }
 
-    @SuppressWarnings("unchecked")
-    private static <T extends Comparable> T nullSafeMin(T a, T b)
+    private static PrimaryKey nullSafeMin(PrimaryKey a, PrimaryKey b)
     {
         if (a == null) return b;
         if (b == null) return a;
 
-        return a.compareTo(b) > 0 ? b : a;
+        int cmp = a.compareTo(b);
+        return cmp == 0 ? lessSpecific(a, b) : cmp > 0 ? b : a;
     }
 
-    @SuppressWarnings("unchecked")
-    private static <T extends Comparable> T nullSafeMax(T a, T b)
+    private static PrimaryKey nullSafeMax(PrimaryKey a, PrimaryKey b)
     {
         if (a == null) return b;
         if (b == null) return a;
 
-        return a.compareTo(b) > 0 ? a : b;
+        int cmp = a.compareTo(b);
+        return cmp == 0 ? lessSpecific(a, b) : cmp > 0 ? a : b;
+    }
+
+    /**
+     * A key without a clustering or partition key equals all keys of its partition or token, so as a bound it includes
+     * keys that an equal, more specific key doesn't.
+     */
+    private static PrimaryKey lessSpecific(PrimaryKey a, PrimaryKey b)
+    {
+        return specificity(a) <= specificity(b) ? a : b;
+    }
+
+    protected static int specificity(PrimaryKey key)
+    {
+        return key.isTokenOnly() ? 0 : key.hasClustering() ? 2 : 1;
     }
 }

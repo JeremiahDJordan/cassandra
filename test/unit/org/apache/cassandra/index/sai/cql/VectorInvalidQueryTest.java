@@ -23,6 +23,8 @@ import java.util.Collections;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import com.datastax.driver.core.exceptions.InvalidQueryException;
+
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
@@ -32,6 +34,10 @@ import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.disk.vector.VectorValidation;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryState;
@@ -65,6 +71,24 @@ public class VectorInvalidQueryTest extends SAITester
         assertThatThrownBy(() -> createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'cosine'}"))
                 .isInstanceOf(InvalidRequestException.class)
                 .hasMessage("Cosine similarity is not supported for single-dimension vectors");
+    }
+
+    @Test
+    public void cannotIndexVectorElementsOfCollections()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, l list<vector<float, 2>>, s set<vector<float, 2>>, " +
+                    "k map<vector<float, 2>, int>, v map<int, vector<float, 2>>)");
+        assertVectorElementsIndexRefused("CREATE CUSTOM INDEX ON %s(l) USING 'StorageAttachedIndex'", "values", "l");
+        assertVectorElementsIndexRefused("CREATE CUSTOM INDEX ON %s(VALUES(s)) USING 'StorageAttachedIndex'", "values", "s");
+        assertVectorElementsIndexRefused("CREATE CUSTOM INDEX ON %s(KEYS(k)) USING 'StorageAttachedIndex'", "keys", "k");
+        assertVectorElementsIndexRefused("CREATE CUSTOM INDEX ON %s(VALUES(v)) USING 'StorageAttachedIndex'", "values", "v");
+    }
+
+    private void assertVectorElementsIndexRefused(String query, String target, String column)
+    {
+        assertThatThrownBy(() -> createIndex(query))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessage(String.format("Cannot create %s() index on column %s, whose %s are vectors", target, column, target));
     }
 
     @Test
@@ -217,7 +241,7 @@ public class VectorInvalidQueryTest extends SAITester
     }
 
     @Test
-    public void disallowClusteringColumnPredicateWithoutSupportingIndex()
+    public void allowClusteringColumnPredicateWithoutSupportingIndex()
     {
         createTable("CREATE TABLE %s (pk int, num int, v vector<float, 2>, PRIMARY KEY(pk, num))");
         createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
@@ -225,19 +249,56 @@ public class VectorInvalidQueryTest extends SAITester
         execute("INSERT INTO %s (pk, num, v) VALUES (3, 4, [1,4])");
         flush();
 
-        // If we didn't have the query planner fail this query, we would get incorrect results for both queries
-        // because the clustering columns are not yet available to restrict the ANN result set.
-        assertThatThrownBy(() -> execute("SELECT num FROM %s WHERE pk=3 AND num > 3 ORDER BY v ANN OF [1,1] LIMIT 1"))
-        .isInstanceOf(InvalidRequestException.class)
-        .hasMessage(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE);
+        // The clustering column restrictions are applied by the clustering index filter (CASSANDRA-19544), so the ANN
+        // search skips the closer row num=1, which isn't selected.
+        assertRows(execute("SELECT num FROM %s WHERE pk=3 AND num > 3 ORDER BY v ANN OF [1,1] LIMIT 1"), row(4));
+        assertRows(execute("SELECT num FROM %s WHERE pk=3 AND num = 4 ORDER BY v ANN OF [1,1] LIMIT 1"), row(4));
+        assertRows(execute("SELECT num FROM %s WHERE pk=3 AND num IN (4) ORDER BY v ANN OF [1,1] LIMIT 1"), row(4));
 
-        assertThatThrownBy(() -> execute("SELECT num FROM %s WHERE pk=3 AND num = 4 ORDER BY v ANN OF [1,1] LIMIT 1"))
-        .isInstanceOf(InvalidRequestException.class)
-        .hasMessage(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE);
+        // Without a restricted partition key, the clustering column restrictions need filtering
+        assertThatThrownBy(() -> execute("SELECT num FROM %s WHERE num = 4 ORDER BY v ANN OF [1,1] LIMIT 1"))
+        .isInstanceOf(InvalidRequestException.class);
 
         // Cover the alternative code path
         createIndex("CREATE CUSTOM INDEX ON %s(num) USING 'StorageAttachedIndex'");
         assertRows(execute("SELECT num FROM %s WHERE pk=3 AND num > 3 ORDER BY v ANN OF [1,1] LIMIT 1"), row(4));
+        assertRows(execute("SELECT num FROM %s WHERE pk=3 AND num = 4 ORDER BY v ANN OF [1,1] LIMIT 1"), row(4));
+    }
+
+    @Test
+    public void canOrderWithWhereOnPrimaryColumns()
+    {
+        createTable("CREATE TABLE %s (a int, b int, c int, d int, v vector<float, 2>, PRIMARY KEY ((a,b),c,d))");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+
+        execute("INSERT INTO %s (a, b, c, d, v) VALUES (1, 2, 1, 2, [6.0,1.0])");
+
+        ResultSet result = execute("SELECT * FROM %s WHERE a = 1 AND b = 2 ORDER BY v ANN OF [2.0,1.0] LIMIT 1", ConsistencyLevel.ONE);
+        assertEquals(1, result.size());
+        result = execute("SELECT * FROM %s WHERE a = 1 AND b = 2 AND c = 1 ORDER BY v ANN OF [2.0,1.0] LIMIT 1", ConsistencyLevel.ONE);
+        assertEquals(1, result.size());
+        result = execute("SELECT * FROM %s WHERE a = 1 AND b = 2 AND c = 1 AND d = 2 ORDER BY v ANN OF [2.0,1.0] LIMIT 1", ConsistencyLevel.ONE);
+        assertEquals(1, result.size());
+
+        assertThatThrownBy(() -> executeNet("SELECT * FROM %s WHERE a = 1 AND b = 2 AND d = 2 ORDER BY v ANN OF [2.0,1.0] LIMIT 1"))
+            .isInstanceOf(InvalidQueryException.class).hasMessage(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE);
+
+        createIndex("CREATE CUSTOM INDEX c_idx ON %s(c) USING 'StorageAttachedIndex'");
+
+        assertThatThrownBy(() -> executeNet("SELECT * FROM %s WHERE a = 1 AND b = 2 AND d = 2 ORDER BY v ANN OF [2.0,1.0] LIMIT 1"))
+            .isInstanceOf(InvalidQueryException.class).hasMessage(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE);
+
+        dropIndex("DROP INDEX %s.c_idx");
+        createIndex("CREATE CUSTOM INDEX ON %s(d) USING 'StorageAttachedIndex'");
+
+        result = execute("SELECT * FROM %s WHERE a = 1 AND b = 2 AND c = 1 ORDER BY v ANN OF [2.0,1.0] LIMIT 1", ConsistencyLevel.ONE);
+        assertEquals(1, result.size());
+        result = execute("SELECT * FROM %s WHERE a = 1 AND b = 2 AND c = 1 AND d = 2 ORDER BY v ANN OF [2.0,1.0] LIMIT 1", ConsistencyLevel.ONE);
+        assertEquals(1, result.size());
+        result = execute("SELECT * FROM %s WHERE a = 1 AND b = 2 AND d = 2 ORDER BY v ANN OF [2.0,1.0] LIMIT 1", ConsistencyLevel.ONE);
+        assertEquals(1, result.size());
+        result = execute("SELECT * FROM %s WHERE a = 1 AND b = 2 AND c > 0 ORDER BY v ANN OF [2.0,1.0] LIMIT 1", ConsistencyLevel.ONE);
+        assertEquals(1, result.size());
     }
 
     @Test
@@ -332,5 +393,44 @@ public class VectorInvalidQueryTest extends SAITester
         options.updateConsistency(consistencyLevel);
 
         return ((ResultMessage.Rows)statement.execute(queryState, options, System.nanoTime())).result;
+    }
+
+    @Test
+    public void testIndexBuildWithSlowAdditionAfterSkippedVector() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, value vector<float, 2>, PRIMARY KEY (pk, ck))");
+        execute("INSERT INTO %s (pk, ck, value) VALUES (0, 0, [0.0, 0.0])");
+        execute("INSERT INTO %s (pk, ck, value) VALUES (0, 1, [1.0, 1.0])");
+        flush();
+
+        // not reached by the zero vector, which makes the method throw
+        Injections.inject(Injections.newPause("slow_vector_addition", 500)
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(VectorValidation.class).onMethod("validateIndexable").atExit())
+                                    .build());
+        try
+        {
+            createIndex("CREATE CUSTOM INDEX ON %s(value) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'cosine'}");
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+        assertRows(execute("SELECT ck FROM %s ORDER BY value ANN OF [1.0, 1.0] LIMIT 10"), row(1));
+    }
+
+    @Test
+    public void testIndexBuildWithSegmentsWithoutVectors()
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, value vector<float, 2>, PRIMARY KEY (pk, ck))");
+        execute("INSERT INTO %s (pk, ck, value) VALUES (0, 0, [1.0, 1.0])");
+        execute("INSERT INTO %s (pk, ck, value) VALUES (0, 1, [0.0, 0.0])");
+        execute("INSERT INTO %s (pk, ck, value) VALUES (0, 2, [1.0, 2.0])");
+        execute("INSERT INTO %s (pk, ck, value) VALUES (0, 3, [0.0, 0.0])");
+        flush();
+
+        // one row per segment
+        SegmentBuilder.updateLastValidSegmentRowId(0);
+        createIndex("CREATE CUSTOM INDEX ON %s(value) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'cosine'}");
+        assertRows(execute("SELECT ck FROM %s ORDER BY value ANN OF [1.0, 1.0] LIMIT 10"), row(0), row(2));
     }
 }

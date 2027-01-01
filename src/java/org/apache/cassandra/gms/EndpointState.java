@@ -27,6 +27,7 @@ import javax.annotation.Nullable;
 import com.google.common.annotations.VisibleForTesting;
 
 import com.google.common.base.Function;
+import com.google.common.net.HostAndPort;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -378,10 +379,11 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
     {
         if (version < MessagingService.VERSION_40 && !MessagingService.current_version_override)
         {
-            Set<Map.Entry<ApplicationState, VersionedValue>> filteredStates = new HashSet<>();
+            // STATUS, INTERNAL_IP and RPC_ADDRESS can be there next to the states with ports that are sent as them
+            Map<ApplicationState, VersionedValue> filteredStates = new EnumMap<>(ApplicationState.class);
             for (Map.Entry<ApplicationState, VersionedValue> state : states)
-                filteredStates.addAll(filterOutgoingState(state, version).entrySet());
-            return filteredStates;
+                filterOutgoingState(state, version).forEach((key, value) -> filteredStates.merge(key, value, (a, b) -> a.version > b.version ? a : b));
+            return filteredStates.entrySet();
         }
         if (version == MessagingService.VERSION_40)
         {
@@ -458,18 +460,12 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
                 // a value without an address part
                 values = splitAddressAndPort(vv);
                 if (values.length > 1)
-                    return Map.of(ApplicationState.values()[15], VersionedValue.unsafeMakeVersionedValue(values[1], vv.version));
+                    return Map.of(ApplicationState.RPC_ADDRESS, VersionedValue.unsafeMakeVersionedValue(values[0], vv.version),
+                                  ApplicationState.values()[15], VersionedValue.unsafeMakeVersionedValue(values[1], vv.version));
                 else
                     return Map.of(ApplicationState.values()[15], VersionedValue.unsafeMakeVersionedValue(vv.value, vv.version));
             case STATUS_WITH_PORT:
-                // DSE sends only out status without port
-                // If such a state has been saved into the gossip state we cannot read the port out of it
-                // instead we map it to STATUS
-                values = splitStatusAndPort(vv);
-                if (values.length > 1)
-                    return Map.of(ApplicationState.values()[0], VersionedValue.unsafeMakeVersionedValue(values[0], vv.version));
-                else
-                    return Map.of(ApplicationState.values()[0], VersionedValue.unsafeMakeVersionedValue(vv.value, vv.version));
+                return Map.of(ApplicationState.STATUS, VersionedValue.unsafeMakeVersionedValue(statusWithoutPort(vv), vv.version));
             case DISK_USAGE:
                 return Map.of(ApplicationState.values()[21], state.getValue());
             case SSTABLE_VERSIONS:
@@ -490,9 +486,13 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
         }
     }
 
-    private static String[] splitStatusAndPort(VersionedValue vv)
+    // only the address of a replaced node has a port
+    private static String statusWithoutPort(VersionedValue vv)
     {
-        return vv.value.split("[:,]");
+        String[] pieces = vv.value.split(VersionedValue.DELIMITER_STR, -1);
+        if (pieces.length < 2 || !pieces[0].equals(VersionedValue.STATUS_BOOTSTRAPPING_REPLACE))
+            return vv.value;
+        return pieces[0] + VersionedValue.DELIMITER + HostAndPort.fromString(pieces[1]).getHost();
     }
 
     private static String[] splitAddressAndPort(VersionedValue vv)

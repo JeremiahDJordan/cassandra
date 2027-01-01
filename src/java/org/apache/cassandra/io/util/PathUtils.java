@@ -278,6 +278,22 @@ public final class PathUtils
         }
     }
 
+    public static void deleteIfExists(Path file)
+    {
+        try
+        {
+            Files.delete(file);
+            onDeletion.accept(file);
+        }
+        catch (IOException e)
+        {
+            if (e instanceof FileNotFoundException | e instanceof NoSuchFileException)
+                return;
+
+            throw propagateUnchecked(e, file, true);
+        }
+    }
+
     public static boolean tryDelete(Path file)
     {
         try

@@ -17,6 +17,8 @@
  */
 package org.apache.cassandra.cql3.validation.entities;
 
+import java.math.BigInteger;
+
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.CQLTester;
 
@@ -65,5 +67,32 @@ public class TypeTest extends CQLTester
         execute("INSERT INTO %s (a, b) VALUES (0, now())");
         UntypedResultSet results = execute("SELECT * FROM %s WHERE a=0 AND b < now()");
         assertEquals(1, results.size());
+    }
+
+    @Test
+    public void testSignExtendedVarintKeys() throws Throwable
+    {
+        for (String order : new String[] { "ASC", "DESC" })
+        {
+            createTable("CREATE TABLE %s (p int, k varint, c varint, PRIMARY KEY ((p, k), c)) " +
+                        "WITH CLUSTERING ORDER BY (c " + order + ") AND memtable = { 'class' : 'TrieMemtable' }");
+
+            String key = "blobAsVarint(0x000000000000000001)";
+            execute("INSERT INTO %s (p, k, c) VALUES (0, " + key + ", blobAsVarint(0xffffffffffffffff7f))");
+            execute("INSERT INTO %s (p, k, c) VALUES (0, " + key + ", blobAsVarint(0x000000000000000080))");
+
+            beforeAndAfterFlush(() ->
+            {
+                String select = "SELECT k, c FROM %s WHERE p = 0 AND k = " + key;
+                Object[] negative = row(BigInteger.ONE, BigInteger.valueOf(-129));
+                Object[] positive = row(BigInteger.ONE, BigInteger.valueOf(128));
+                if (order.equals("ASC"))
+                    assertRows(execute(select), negative, positive);
+                else
+                    assertRows(execute(select), positive, negative);
+                assertRows(execute(select + " AND c = -129"), negative);
+                assertRows(execute(select + " AND c = blobAsVarint(0x000000000000000080)"), positive);
+            });
+        }
     }
 }

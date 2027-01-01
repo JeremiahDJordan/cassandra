@@ -49,12 +49,14 @@ import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyListUtil;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.SSTableIdFactory;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.Throwables;
 
@@ -235,13 +237,22 @@ public class SSTableIndex implements Comparable<SSTableIndex>
     }
 
     // Returns an iterator for NEQ, NOT_CONTAINS_KEY, NOT_CONTAINS_VALUE, which
-    // 1. Either includes everything if the column type values can be truncated and
-    // thus the keys cannot be matched precisely,
+    // 1. Either includes everything if the column type values can be truncated, or are inet addresses (an IPv4
+    // address and its IPv4-mapped IPv6 address have the same index term), and thus the keys cannot be matched precisely,
     // 2. or includes everything minus the keys matching the expression
     // if the column type values cannot be truncated, i.e., matching the keys is always precise.
     // (not matching precisely will lead to false negatives)
+    // 3. or includes everything if the expression is of a value without terms, which matches no indexed value
+    // (see Expression#isWithoutTerms).
+    // 4. or includes everything if the expression's value is an empty value that the index doesn't store, which
+    // matches no indexed value (see Expression#hasUnindexedEmptyValue).
+    // The negations on a collection index (NOT CONTAINS, NOT CONTAINS KEY and m[k] != v) include everything, because
+    // the index can match keys whose collection no longer holds the value (see IndexContext#canSubtractMatches).
     //
     // keys k such that row(k) not contains v = (all keys) \ (keys k such that row(k) contains v)
+    //
+    // For an index on a static column, all keys are the keys of the static rows of all partitions, which match the
+    // whole partitions, including those with only a static row and those without one.
     //
     // Note that rows in other indexes are not matched, so this can return false positives,
     // but they are not a problem as post-filtering would get rid of them.
@@ -254,7 +265,11 @@ public class SSTableIndex implements Comparable<SSTableIndex>
     {
         KeyRangeIterator allKeys = allSSTableKeys(keyRange);
         if (TypeUtil.supportsRounding(expression.validator)
-            || !this.getVersion().onDiskFormat().indexFeatureSet().isRowAware())
+            || TypeUtil.isInetAddress(expression.validator)
+            || !this.getVersion().onDiskFormat().indexFeatureSet().isRowAware()
+            || !IndexContext.canSubtractMatches(expression)
+            || expression.isWithoutTerms()
+            || expression.hasUnindexedEmptyValue())
         {
             return allKeys;
         }
@@ -352,8 +367,23 @@ public class SSTableIndex implements Comparable<SSTableIndex>
              * components are not in use.
              */
             if (indexWasDropped.get())
-                SSTableWatcher.instance.onIndexDropped(sstable.metadata(), perIndexComponents.forWrite());
+            {
+                // A storage-attached index created since with the same name has deleted these files already (see
+                // StorageAttachedIndex#onAddedToExistingTable), and its own have the same names.
+                synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
+                {
+                    if (!hasStorageAttachedIndexNamed(sstable.metadata(), indexContext.getIndexName()))
+                        SSTableWatcher.instance.onIndexDropped(sstable.metadata(), perIndexComponents.forWrite());
+                }
+            }
         }
+    }
+
+    private static boolean hasStorageAttachedIndexNamed(TableMetadata metadata, String name)
+    {
+        return metadata.indexes.get(name)
+                               .map(index -> StorageAttachedIndex.isStorageAttachedIndexClass(index.getIndexClassName()))
+                               .orElse(false);
     }
 
     /**
@@ -384,6 +414,12 @@ public class SSTableIndex implements Comparable<SSTableIndex>
         context.addSstablesHit(1);
         assert !isReleased();
 
+        // An index on a static column only has the static rows, so we look up the partitions of the keys, as
+        // VectorMemtableIndex#orderResultsBy does. This must happen before splitting the keys by segment: the bounds
+        // of the segments are static row keys too.
+        if (indexContext.getDefinition().isStatic())
+            keys = PrimaryKeyListUtil.toStaticRowKeys(keys);
+
         return searchableIndex.orderResultsBy(context, keys, orderer, limit, totalRows);
     }
 
@@ -398,7 +434,7 @@ public class SSTableIndex implements Comparable<SSTableIndex>
 
     protected final KeyRangeIterator allSSTableKeys(AbstractBounds<PartitionPosition> keyRange) throws IOException
     {
-        return PrimaryKeyMapIterator.create(sstableContext, keyRange);
+        return PrimaryKeyMapIterator.create(sstableContext, keyRange, indexContext.getDefinition().isStatic());
     }
 
     @Override

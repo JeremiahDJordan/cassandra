@@ -41,6 +41,6 @@ public class FSReadError extends FSError
     @Override
     public String toString()
     {
-        return "FSReadError in " + file;
+        return "FSReadError in " + path;
     }
 }

@@ -22,7 +22,6 @@ import java.io.IOException;
 
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DataRange;
-import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.EmptyIterators;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.Slice;
@@ -41,7 +40,8 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.TableMetadata;
 
 /**
- * Iterates over primary keys in a memtable
+ * Iterates over the primary keys of the rows of a memtable or, for an index on a static column, over the keys of the
+ * static rows of its partitions.
  */
 public class MemtableKeyRangeIterator extends KeyRangeIterator
 {
@@ -49,21 +49,48 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
     private final PrimaryKey.Factory pkFactory;
     private final AbstractBounds<PartitionPosition> keyRange;
     private final ColumnFilter columns;
+    private final boolean staticKeys;
     private UnfilteredPartitionIterator partitionIterator;
+    // the partition we are positioned on; with staticKeys, one whose key we haven't returned yet
     private UnfilteredRowIterator rowIterator;
+    private PrimaryKey lastKey;
 
     public MemtableKeyRangeIterator(Memtable memtable,
                                     PrimaryKey.Factory pkFactory,
                                     AbstractBounds<PartitionPosition> keyRange)
     {
-        super(minKey(memtable, pkFactory),
-              maxKey(memtable, pkFactory),
-              memtable.getOperations());
+        this(memtable, pkFactory, keyRange, false);
+    }
+
+    /**
+     * @param staticKeys whether to return the static row key of each partition instead of the keys of its rows, for an
+     *                   index on a static column (a partition with only a static row has no row key)
+     */
+    public MemtableKeyRangeIterator(Memtable memtable,
+                                    PrimaryKey.Factory pkFactory,
+                                    AbstractBounds<PartitionPosition> keyRange,
+                                    boolean staticKeys)
+    {
+        this(memtable, pkFactory, keyRange, staticKeys, memtable.isClean());
+    }
+
+    // Keys can be written to the memtable while it is read, so the bounds are those of the queried range and not the
+    // first and last key of the memtable. The first write adds its partition before it raises the operation count.
+    private MemtableKeyRangeIterator(Memtable memtable,
+                                     PrimaryKey.Factory pkFactory,
+                                     AbstractBounds<PartitionPosition> keyRange,
+                                     boolean staticKeys,
+                                     boolean isEmpty)
+    {
+        super(isEmpty ? null : minKey(pkFactory, keyRange),
+              isEmpty ? null : maxKey(pkFactory, keyRange),
+              isEmpty ? 0 : Math.max(1, memtable.getOperations()));
 
         TableMetadata metadata = memtable.metadata();
         this.memtable = memtable;
         this.pkFactory = pkFactory;
         this.keyRange = keyRange;
+        this.staticKeys = staticKeys;
         this.columns = ColumnFilter.selectionBuilder()
                                            .addAll(metadata.partitionKeyColumns())
                                            .addAll(metadata.clusteringColumns())
@@ -75,21 +102,25 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
         this.rowIterator = null;
     }
 
-    private static PrimaryKey minKey(Memtable memtable, PrimaryKey.Factory factory)
+    private static PrimaryKey minKey(PrimaryKey.Factory factory, AbstractBounds<PartitionPosition> keyRange)
     {
-        DecoratedKey pk = memtable.minPartitionKey();
-        return pk != null ? factory.createPartitionKeyOnly(pk) : null;
+        return factory.createTokenOnly(keyRange.left.getToken());
     }
 
-    private static PrimaryKey maxKey(Memtable memtable, PrimaryKey.Factory factory)
+    private static PrimaryKey maxKey(PrimaryKey.Factory factory, AbstractBounds<PartitionPosition> keyRange)
     {
-        DecoratedKey pk = memtable.maxPartitionKey();
-        return pk != null ? factory.createPartitionKeyOnly(pk) : null;
+        return factory.createTokenOnly(keyRange.right.isMinimum()
+                                       ? keyRange.right.getPartitioner().getMaximumToken()
+                                       : keyRange.right.getToken());
     }
 
     @Override
     protected void performSkipTo(PrimaryKey nextKey)
     {
+        // Never go back: a key without clustering (e.g. a static key) compares equal to every key of its partition.
+        if (lastKey != null && lastKey.compareTo(nextKey) >= 0)
+            return;
+
         PartitionPosition start = nextKey.isTokenOnly()
                                   ? nextKey.token().minKeyBound()
                                   : nextKey.partitionKey();
@@ -112,7 +143,7 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
         if (partitionIterator.hasNext())
         {
             this.rowIterator = partitionIterator.next();
-            if (nextKey.hasClustering() && rowIterator.partitionKey().equals(nextKey.partitionKey()))
+            if (!staticKeys && nextKey.hasClustering() && rowIterator.partitionKey().equals(nextKey.partitionKey()))
             {
                 Slice slice = Slice.make(nextKey.clustering(), Clustering.EMPTY);
                 Slices slices = Slices.with(memtable.metadata().comparator, slice);
@@ -131,6 +162,9 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
     @Override
     protected PrimaryKey computeNext()
     {
+        if (staticKeys)
+            return computeNextStaticKey();
+
         while (hasNextRow(rowIterator) || partitionIterator.hasNext())
         {
             if (!hasNextRow(rowIterator))
@@ -144,10 +178,26 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
             if (unfiltered.isRow())
             {
                 Row row = (Row) unfiltered;
-                return pkFactory.create(rowIterator.partitionKey(), row.clustering());
+                lastKey = pkFactory.create(rowIterator.partitionKey(), row.clustering());
+                return lastKey;
             }
         }
         return endOfData();
+    }
+
+    private PrimaryKey computeNextStaticKey()
+    {
+        // the partition a skip positioned us on, or the next one
+        if (rowIterator == null)
+        {
+            if (!partitionIterator.hasNext())
+                return endOfData();
+            rowIterator = partitionIterator.next();
+        }
+        lastKey = pkFactory.create(rowIterator.partitionKey(), Clustering.STATIC_CLUSTERING);
+        FileUtils.closeQuietly(rowIterator);
+        rowIterator = null;
+        return lastKey;
     }
 
     private static boolean hasNextRow(UnfilteredRowIterator rowIterator)

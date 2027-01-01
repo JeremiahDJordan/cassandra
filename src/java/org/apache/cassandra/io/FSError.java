@@ -24,24 +24,27 @@ import org.apache.cassandra.io.util.File;
 
 public abstract class FSError extends IOError
 {
-    public final File file;
+    public final transient File file;
+    final String path;
 
     public FSError(Throwable cause, File file)
     {
         super(cause);
         this.file = file;
+        this.path = file == null ? null : file.toString();
     }
 
     public FSError(Throwable cause, Path path)
     {
         super(cause);
         this.file = new File(path);
+        this.path = this.file.toString();
     }
 
     @Override
     public String getMessage()
     {
-        return super.getMessage() + " on file " + String.valueOf(file);
+        return super.getMessage() + " on file " + path;
     }
 
     /**

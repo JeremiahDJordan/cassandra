@@ -21,15 +21,21 @@ package org.apache.cassandra.index.sai.utils;
 import java.math.BigInteger;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
+import java.util.Collections;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
+import javax.annotation.Nullable;
+
 import com.googlecode.concurrenttrees.radix.ConcurrentRadixTree;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BooleanType;
@@ -40,6 +46,7 @@ import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.IntegerType;
 import org.apache.cassandra.db.marshal.ReversedType;
+import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.rows.Cell;
@@ -50,7 +57,9 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.serializers.MarshalException;
+import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -165,6 +174,13 @@ public class TypeUtil
                     }
             }
         }
+        if (isFrozenCollection(type) && (indexType == IndexTarget.Type.KEYS || indexType == IndexTarget.Type.VALUES))
+        {
+            CollectionType<?> collection = (CollectionType<?>) baseType(type);
+            return collection.kind == CollectionType.Kind.SET || indexType == IndexTarget.Type.KEYS
+                   ? collection.nameComparator()
+                   : collection.valueComparator();
+        }
         return type;
     }
 
@@ -238,11 +254,11 @@ public class TypeUtil
     public static void toComparableBytes(ByteBuffer value, AbstractType<?> type, byte[] bytes)
     {
         if (isInetAddress(type))
-            ByteBufferUtil.arrayCopy(value, value.hasArray() ? value.arrayOffset() + value.position() : value.position(), bytes, 0, 16);
+            ByteBufferUtil.arrayCopy(value, value.position(), bytes, 0, 16);
         else if (isBigInteger(type))
-            ByteBufferUtil.arrayCopy(value, value.hasArray() ? value.arrayOffset() + value.position() : value.position(), bytes, 0, 20);
+            ByteBufferUtil.arrayCopy(value, value.position(), bytes, 0, 20);
         else if (type instanceof DecimalType)
-            ByteBufferUtil.arrayCopy(value, value.hasArray() ? value.arrayOffset() + value.position() : value.position(), bytes, 0, DECIMAL_APPROXIMATION_BYTES);
+            ByteBufferUtil.arrayCopy(value, value.position(), bytes, 0, DECIMAL_APPROXIMATION_BYTES);
         else
             ByteSourceInverse.readBytesMustFit(type.asComparableBytes(value, BYTE_COMPARABLE_VERSION), bytes);
     }
@@ -304,16 +320,13 @@ public class TypeUtil
     /**
      * This is used for value comparison in post-filtering - {@link Expression#isSatisfiedBy(ByteBuffer)}.
      *
-     * This allows types to decide whether they should be compared based on their encoded value or their
-     * raw value. At present only {@link InetAddressType} values are compared by their encoded values to
-     * allow for ipv4 -> ipv6 equivalency in searches.
+     * Values are compared as the column type compares them, so an IPv4 address and its IPv4-mapped IPv6 address,
+     * which have the same index term, are different values (see {@link Expression#searchedRanges()}).
      */
     public static int comparePostFilter(Expression.Value requestedValue, Expression.Value columnValue, AbstractType<?> type)
     {
-        if (isInetAddress(type))
-            return compareInet(requestedValue.encoded, columnValue.encoded);
         // Override comparisons for frozen collections
-        else if (isFrozen(type))
+        if (isFrozen(type))
             return FastByteOperations.compareUnsigned(requestedValue.raw, columnValue.raw);
 
         return type.compare(requestedValue.raw, columnValue.raw);
@@ -337,14 +350,35 @@ public class TypeUtil
         return stream.iterator();
     }
 
-    public static Comparator<ByteBuffer> comparator(AbstractType<?> type, Version version)
+    /**
+     * Returns the elements of a serialized frozen collection: the keys of a map for {@link IndexTarget.Type#KEYS}, and
+     * otherwise its values, or the elements of a list or a set.
+     */
+    public static Iterator<ByteBuffer> frozenCollectionIterator(AbstractType<?> type, ByteBuffer value, IndexTarget.Type indexType)
     {
-        // Override the comparator for BigInteger, frozen collections (not including composite types) and
-        // composite types before DB version to maintain a consistent order between the in-memory index and the on-disk index.
-        if (useFastByteOperations(type, version))
-            return FastByteOperations::compareUnsigned;
+        if (!value.hasRemaining())
+            return Collections.emptyIterator();
 
-        return type;
+        boolean hasKeys = ((CollectionType<?>) baseType(type)).kind == CollectionType.Kind.MAP;
+        boolean getKeys = hasKeys && indexType == IndexTarget.Type.KEYS;
+        int size = CollectionSerializer.readCollectionSize(value, ByteBufferAccessor.instance, ProtocolVersion.V3);
+        int offset = CollectionSerializer.sizeOfCollectionSize(size, ProtocolVersion.V3);
+        List<ByteBuffer> elements = new ArrayList<>(size);
+        for (int i = 0; i < size; i++)
+        {
+            if (hasKeys)
+            {
+                ByteBuffer key = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset, ProtocolVersion.V3);
+                if (getKeys)
+                    elements.add(key);
+                offset += CollectionSerializer.sizeOfValue(key, ByteBufferAccessor.instance, ProtocolVersion.V3);
+            }
+            ByteBuffer element = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset, ProtocolVersion.V3);
+            if (!getKeys)
+                elements.add(element);
+            offset += CollectionSerializer.sizeOfValue(element, ByteBufferAccessor.instance, ProtocolVersion.V3);
+        }
+        return elements.iterator();
     }
 
     private static boolean useFastByteOperations(AbstractType<?> type, Version version)
@@ -396,11 +430,12 @@ public class TypeUtil
 
     /**
      * Compares 2 InetAddress terms by ensuring that both addresses are represented as
-     * ipv6 addresses.
+     * ipv6 addresses. An empty value (which {@link InetAddressType} accepts) sorts before every address, as it does
+     * for {@link InetAddressType}.
      */
     private static int compareInet(ByteBuffer b1, ByteBuffer b2)
     {
-        assert isIPv6(b1) && isIPv6(b2);
+        assert (isIPv6(b1) || !b1.hasRemaining()) && (isIPv6(b2) || !b2.hasRemaining());
 
         return FastByteOperations.compareUnsigned(b1, b2);
     }
@@ -421,7 +456,7 @@ public class TypeUtil
     {
         if (value.remaining() == 4)
         {
-            int position = value.hasArray() ? value.arrayOffset() + value.position() : value.position();
+            int position = value.position();
             ByteBuffer mapped = ByteBuffer.allocate(16);
             System.arraycopy(IPV4_PREFIX, 0, mapped.array(), 0, IPV4_PREFIX.length);
             ByteBufferUtil.arrayCopy(value, position, mapped, IPV4_PREFIX.length, value.remaining());
@@ -455,7 +490,7 @@ public class TypeUtil
     public static ByteBuffer encodeBigInteger(ByteBuffer value)
     {
         int size = value.remaining();
-        int position = value.hasArray() ? value.arrayOffset() + value.position() : value.position();
+        int position = value.position();
         byte[] bytes = new byte[20];
         if (size < 16)
         {
@@ -583,7 +618,7 @@ public class TypeUtil
     /**
      * Returns <code>true</code> if given {@link AbstractType} is {@link InetAddressType}
      */
-    private static boolean isInetAddress(AbstractType<?> type)
+    public static boolean isInetAddress(AbstractType<?> type)
     {
         type = baseType(type);
         return type instanceof InetAddressType;
@@ -618,10 +653,21 @@ public class TypeUtil
 
     /**
      * @return {@code true} if the empty values of the given type should be excluded from indexing, {@code false} otherwise.
+     * The answer is the same for a reversed type (a {@code DESC} clustering column) as for its base type.
      */
     public static boolean skipsEmptyValue(AbstractType<?> type)
     {
-        return !type.allowsEmpty() || !isLiteral(type);
+        return !baseType(type).allowsEmpty() || !isLiteral(type);
+    }
+
+    /**
+     * @return {@code true} if the given value of the given type belongs in the index: a non-null value, which is not
+     * empty unless the type indexes empty values (see {@link #skipsEmptyValue(AbstractType)}). Inserts and updates must
+     * agree on this, so that an update adds and removes exactly the values an insert would index.
+     */
+    public static boolean indexesValue(@Nullable ByteBuffer value, AbstractType<?> type)
+    {
+        return value != null && (value.hasRemaining() || !skipsEmptyValue(type));
     }
 
     /**
@@ -649,5 +695,60 @@ public class TypeUtil
     public static ByteComparable.Version byteComparableVersionForTermsData(Version version)
     {
         return version.byteComparableVersionFor(IndexComponentType.TERMS_DATA, SSTableFormat.Type.current().info.getLatestVersion());
+    }
+
+    /**
+     * Whether the clustering has an empty value, such as {@code blobAsInt(0x)}, in a field of a tuple or UDT (also
+     * nested in another one or in a frozen collection) of a type that encodes an empty value as null. The field then
+     * has the byte-comparable form of a null field, which sorts before it, so the byte-comparable order of primary
+     * keys, which SAI requires to be the order of the rows, can differ from it, and the row decodes with a null field.
+     */
+    public static boolean hasEmptyFieldEncodedAsNull(ClusteringComparator comparator, Clustering<?> clustering)
+    {
+        for (int i = 0; i < clustering.size(); i++)
+        {
+            ByteBuffer value = clustering.bufferAt(i);
+            if (value != null && hasEmptyFieldEncodedAsNull(comparator.subtype(i), value))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean hasEmptyFieldEncodedAsNull(AbstractType<?> type, ByteBuffer value)
+    {
+        type = type.unwrap();
+        if (!value.hasRemaining())
+            return false;
+
+        if (type instanceof TupleType)
+        {
+            TupleType tupleType = (TupleType) type;
+            ByteBuffer[] fields = tupleType.split(ByteBufferAccessor.instance, value);
+            for (int i = 0; i < fields.length; i++)
+            {
+                ByteBuffer field = fields[i];
+                if (field == null)
+                    continue;
+                AbstractType<?> fieldType = tupleType.type(i).unwrap();
+                if (field.hasRemaining() ? hasEmptyFieldEncodedAsNull(fieldType, field)
+                                         : fieldType.asComparableBytes(ByteBufferAccessor.instance, field, BYTE_COMPARABLE_VERSION) == null)
+                    return true;
+            }
+        }
+        else if (type instanceof CollectionType)
+        {
+            // the elements of a frozen list or set, or the keys and values of a frozen map
+            List<AbstractType<?>> elementTypes = type.subTypes();
+            int count = CollectionSerializer.readCollectionSize(value, ByteBufferAccessor.instance, ProtocolVersion.V3) * elementTypes.size();
+            int offset = CollectionSerializer.sizeOfCollectionSize(0, ProtocolVersion.V3);
+            for (int i = 0; i < count; i++)
+            {
+                ByteBuffer element = CollectionSerializer.readValue(value, ByteBufferAccessor.instance, offset, ProtocolVersion.V3);
+                offset += CollectionSerializer.sizeOfValue(element, ByteBufferAccessor.instance, ProtocolVersion.V3);
+                if (element != null && hasEmptyFieldEncodedAsNull(elementTypes.get(i % elementTypes.size()), element))
+                    return true;
+            }
+        }
+        return false;
     }
 }

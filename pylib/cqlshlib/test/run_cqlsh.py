@@ -21,6 +21,7 @@ from __future__ import unicode_literals
 import os
 import sys
 import re
+import codecs
 import contextlib
 import subprocess
 import signal
@@ -155,7 +156,10 @@ class ProcRunner:
             env = {}
         self.env = env
         self.readbuf = ''
-        self._partial_bytes = b''
+        # os.read()/pipe reads can split a multi-byte UTF-8 sequence across two
+        # reads. Decode incrementally so a partial trailing sequence is buffered
+        # until the rest of its bytes arrive.
+        self._decoder = codecs.getincrementaldecoder("utf-8")()
 
         self.start_proc()
 
@@ -175,7 +179,6 @@ class ProcRunner:
             self.childpty = masterfd
             self.send = self.send_tty
             self.read = self.read_tty
-            self._partial_bytes = b''
         else:
             stdin = stdout = subprocess.PIPE
             stderr = subprocess.STDOUT
@@ -190,7 +193,6 @@ class ProcRunner:
                 self.read = self.read_pipe
 
     def close(self):
-        self._partial_bytes = b''
         cqlshlog.info("Closing %r subprocess." % (self.exe_path,))
         if self.realtty:
             os.close(self.childpty)
@@ -208,32 +210,26 @@ class ProcRunner:
         self.proc.stdin.write(data)
 
     def read_tty(self, blksize, timeout=None):
-        buf = os.read(self.childpty, blksize)
-        if isinstance(buf, bytes):
-            # Combine with any partial bytes from previous read
-            buf = self._partial_bytes + buf
-            try:
-                result = buf.decode("utf-8")
-                self._partial_bytes = b''
-                return result
-            except UnicodeDecodeError:
-                # Try to decode as much as possible
-                for i in range(len(buf), 0, -1):
-                    try:
-                        result = buf[:i].decode("utf-8")
-                        self._partial_bytes = buf[i:]
-                        return result
-                    except UnicodeDecodeError:
-                        continue
-                self._partial_bytes = buf
-                return ''
-        return buf
+        while True:
+            buf = os.read(self.childpty, blksize)
+            if not isinstance(buf, bytes):
+                return buf
+            decoded = self._decoder.decode(buf)
+            # A non-empty read that decodes to '' means we only got the start of
+            # a multi-byte UTF-8 sequence; keep reading until it completes rather
+            # than returning '', which callers (read_until) treat as EOF.
+            # An empty read (b'') is genuine EOF and must propagate as ''.
+            if decoded != '' or buf == b'':
+                return decoded
 
     def read_pipe(self, blksize, timeout=None):
-        buf = self.proc.stdout.read(blksize)
-        if isinstance(buf, bytes):
-            buf = buf.decode("utf-8")
-        return buf
+        while True:
+            buf = self.proc.stdout.read(blksize)
+            if not isinstance(buf, bytes):
+                return buf
+            decoded = self._decoder.decode(buf)
+            if decoded != '' or buf == b'':
+                return decoded
 
     def read_winpty(self, blksize, timeout=None):
         buf = self.winpty.read(blksize, timeout)
@@ -249,22 +245,16 @@ class ProcRunner:
         cqlshlog.debug("Searching for %r" % (until.pattern,))
         got = self.readbuf
         self.readbuf = ''
-        empty_reads = 0
         with timing_out(timeout):
             while True:
                 val = self.read(blksize, ptty_timeout)
+                # before the replacements, which can leave nothing of a read
+                if val == '':
+                    raise EOFError("'until' pattern %r not found" % (until.pattern,))
                 for replace_target in replace:
                     if (replace_target != ''):
                         val = val.replace(replace_target, '')
                 cqlshlog.debug("read %r from subproc" % (val,))
-                if val == '':
-                    empty_reads += 1
-                    if empty_reads > 1:
-                        raise EOFError("'until' pattern %r not found" % (until.pattern,))
-                    # Read again to allow decoding of UTF-8 characters that span multiple reads
-                    continue
-
-                empty_reads = 0
                 got += val
                 m = until.search(got)
                 if m is not None:
@@ -315,8 +305,6 @@ class CqlshRunner(ProcRunner):
         env.setdefault('TERM', 'xterm')
         env.setdefault('CQLSH_NO_BUNDLED', os.environ.get('CQLSH_NO_BUNDLED', ''))
         env.setdefault('PYTHONPATH', os.environ.get('PYTHONPATH', ''))
-        # Initialize the partial bytes buffer
-        self._partial_bytes = b''
         coverage = False
         if ('CQLSH_COVERAGE' in env.keys()):
             coverage = True

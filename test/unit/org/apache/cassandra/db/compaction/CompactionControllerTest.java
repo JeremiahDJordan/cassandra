@@ -94,6 +94,10 @@ public class CompactionControllerTest extends SchemaLoader
                                                  .addPartitionKeyColumn("pk", AsciiType.instance)
                                                  .addClusteringColumn("ck", AsciiType.instance)
                                                  .addRegularColumn("val", AsciiType.instance));
+
+        // An automatic compaction that loads a class while a test installs its Byteman rules can leave the class without them.
+        for (ColumnFamilyStore cfs : Keyspace.open(KEYSPACE).getColumnFamilyStores())
+            cfs.disableAutoCompaction();
     }
 
     @Test
@@ -160,6 +164,32 @@ public class CompactionControllerTest extends SchemaLoader
             applyMutation(cfs.metadata(), key, timestamp1);
 
             assertPurgeBoundary(controller.getPurgeEvaluator(key), timestamp3);
+        }
+    }
+
+    @Test
+    public void testMaxPurgeableTimestampOfMaxTimestamp()
+    {
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        ColumnFamilyStore cfs = keyspace.getColumnFamilyStore(CF1);
+        cfs.truncateBlocking();
+
+        DecoratedKey key = Util.dk("k1");
+
+        applyDeleteMutation(cfs.metadata(), key, Long.MAX_VALUE);
+        cfs.forceBlockingFlush(UNIT_TESTS);
+        Set<SSTableReader> compacting = Sets.newHashSet(cfs.getLiveSSTables());
+
+        applyMutation(cfs.metadata(), key, Long.MAX_VALUE);
+        try (CompactionController controller = new CompactionController(cfs, compacting, 0))
+        {
+            assertPurgeBoundary(controller.getPurgeEvaluator(key), Long.MAX_VALUE); //memtable only
+        }
+
+        cfs.forceBlockingFlush(UNIT_TESTS);
+        try (CompactionController controller = new CompactionController(cfs, compacting, 0))
+        {
+            assertPurgeBoundary(controller.getPurgeEvaluator(key), Long.MAX_VALUE); //sstable only
         }
     }
 
@@ -490,7 +520,7 @@ public class CompactionControllerTest extends SchemaLoader
         t.start();
         t2.start();
 
-        compaction1RefreshLatch.await();
+        assertTrue("compaction1 did not reach the \"Check overlaps\" rule", compaction1RefreshLatch.await(2, TimeUnit.MINUTES));
         //at this point, the overlap iterator for compaction1 should be refreshed
 
         //verify that the overlap iterator for compaction1 is refreshed twice, (once during the constructor, and again after compaction2 finishes)

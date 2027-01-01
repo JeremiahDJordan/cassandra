@@ -39,6 +39,7 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.guardrails.Guardrails;
 import org.apache.cassandra.guardrails.Threshold;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sasi.SASIIndex;
 import org.apache.cassandra.schema.*;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
@@ -204,8 +205,20 @@ public final class CreateIndexStatement extends AlterSchemaStatement
             throw ire("Index %s is a duplicate of existing index %s", index.name, equalIndex.name);
         }
 
+        // SAI can't search the vectors that are the elements of a collection, and SAI ANN indexes are only created on
+        // vectors of floats. Both are checked before the table is validated, which would reject a single-dimension
+        // vector with cosine similarity first.
+        if (guardRails == IndexGuardrails.SAI)
+        {
+            for (IndexTarget target : indexTargets)
+                StorageAttachedIndex.validateVectorTarget(table.getColumn(target.column), target.type);
+        }
+
         TableMetadata newTable = table.withSwapped(table.indexes.with(index));
         newTable.validate(table);
+
+        if (StorageAttachedIndex.isStorageAttachedIndexClass(className))
+            StorageAttachedIndex.validateNoBuildOfDroppedIndex(table, index.name);
 
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.withSwapped(newTable)));
     }

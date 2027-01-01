@@ -96,7 +96,7 @@ Vector similarity searches can be fine-tuned at query time using the `WITH ANN_O
 
 | Option      | Default                                                                                                                       | Valid Range                         | Description                                                                                                                                                                                                                                                                         |
 |-------------|-------------------------------------------------------------------------------------------------------------------------------|-------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| rerank_k    | value computed based on `LIMIT`, configured [source_model](#vector-source-models), and number of vector graphs being searched | ≤ 0 or > LIMIT (up to guardrail) | The number of candidates to collect before reranking. Values ≤ 0 disable reranking. Higher values increase recall at the cost of latency. Subject to guardrail `sai_ann_rerank_k_max_value`. |
+| rerank_k    | value computed based on `LIMIT`, configured [source_model](#vector-source-models), and number of vector graphs being searched | ≤ 0 or ≥ LIMIT (up to guardrail) | The number of candidates to collect before reranking. Values ≤ 0 disable reranking. A search that needs more candidates than a positive rerank_k, such as an ANN scan whose results are then filtered, raises rerank_k to that many instead. Higher values increase recall at the cost of latency. The guardrail `sai_ann_rerank_k_max_value` applies to the supplied value. |
 | use_pruning | true                                                                                                                          | true/false                          | When enabled, allows the search to skip parts of the graph that are unlikely to contain good matches. Can improve latency by possibly reducing recall.                                                                                                                              |
 
 ### Example Usage
@@ -197,8 +197,8 @@ Graph pruning trades recall for latency to improve search performance by skippin
 
 To prevent resource exhaustion, the following guardrails are in place:
 
-- Maximum rerank_k value: Controlled by `sai_ann_rerank_k_max_value` guardrail
-- Validation: rerank_k must be greater than the query LIMIT
+- Maximum supplied rerank_k value: Controlled by `sai_ann_rerank_k_max_value` guardrail
+- Validation: a positive rerank_k must be at least the query LIMIT
 
 # SAI Vector ANN Query Execution
 

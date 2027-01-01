@@ -17,12 +17,17 @@
  */
 package org.apache.cassandra.cql3.validation.operations;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.serializers.CollectionSerializer;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import org.junit.Test;
 
@@ -790,6 +795,27 @@ public class SelectSingleColumnRelationTest extends CQLTester
     }
 
     @Test
+    public void testInRestrictionsComparedAsEqualityWithAllowFiltering() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, i inet, d decimal)");
+        execute("INSERT INTO %s (k, i, d) VALUES (1, '127.0.0.1', 1.0)");
+        // the 16-byte IPv4-mapped form of 127.0.0.1, which the column type tells apart from the 4-byte one
+        execute("INSERT INTO %s (k, i, d) VALUES (2, blobAsInet(0x00000000000000000000ffff7f000001), 1.00)");
+        execute("INSERT INTO %s (k, i, d) VALUES (3, '10.0.0.1', 2)");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT k FROM %s WHERE i = '127.0.0.1' ALLOW FILTERING"), row(1));
+            assertRows(execute("SELECT k FROM %s WHERE i IN ('127.0.0.1') ALLOW FILTERING"), row(1));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE i IN ('127.0.0.1', '10.0.0.1') ALLOW FILTERING"), row(1), row(3));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE i NOT IN ('127.0.0.1') ALLOW FILTERING"), row(2), row(3));
+
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE d = 1 ALLOW FILTERING"), row(1), row(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE d IN (1) ALLOW FILTERING"), row(1), row(2));
+            assertRows(execute("SELECT k FROM %s WHERE d NOT IN (1) ALLOW FILTERING"), row(3));
+        });
+    }
+
+    @Test
     public void testClusteringSlicesWithNotIn()
     {
         createTable("CREATE TABLE %s (a text, b int, c int, d int, primary key(a, b, c))");
@@ -1312,4 +1338,38 @@ public class SelectSingleColumnRelationTest extends CQLTester
         );
     }
 
+    @Test
+    public void testFilteredInRestrictionWithNullElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (p1 int, p2 int, c1 int, c2 int, s int static, u int, v int, PRIMARY KEY ((p1, p2), c1, c2))");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (p1, p2, c1, c2, s, u, v) VALUES (1, 1, 1, 1, 1, 1, 1)");
+
+        // list(1, null) would bind a zero-length element
+        ByteBuffer oneAndNull = CollectionSerializer.pack(Arrays.asList(ByteBufferUtil.bytes(1), null), 2, ProtocolVersion.CURRENT);
+        beforeAndAfterFlush(() -> {
+            // a filtered IN, on a partition key component, a clustering column, a static column, a regular column
+            // and an indexed column, ignores a null element, which matches nothing
+            for (String column : new String[]{ "p1", "c2", "s", "u", "v" })
+            {
+                String select = "SELECT * FROM %s WHERE " + column;
+                assertRows(execute(select + " IN (1, null) ALLOW FILTERING"), row(1, 1, 1, 1, 1, 1, 1));
+                assertRows(execute(select + " IN (null, 1) ALLOW FILTERING"), row(1, 1, 1, 1, 1, 1, 1));
+                assertRows(execute(select + " IN (?, ?) ALLOW FILTERING", 1, null), row(1, 1, 1, 1, 1, 1, 1));
+                assertRows(execute(select + " IN ? ALLOW FILTERING", oneAndNull), row(1, 1, 1, 1, 1, 1, 1));
+                assertRows(execute(select + " IN (null, null) ALLOW FILTERING"));
+                assertRows(execute(select + " IN (1, 2) ALLOW FILTERING"), row(1, 1, 1, 1, 1, 1, 1));
+            }
+
+            // the index serves IN without ALLOW FILTERING
+            assertRows(execute("SELECT * FROM %s WHERE v IN (1, null)"), row(1, 1, 1, 1, 1, 1, 1));
+            assertRows(execute("SELECT * FROM %s WHERE v IN (?, ?)", null, 1), row(1, 1, 1, 1, 1, 1, 1));
+
+            // where IN selects the clustering, a null element is rejected
+            assertInvalidThrowMessage("Invalid null value in condition for column c1", InvalidRequestException.class,
+                                      "SELECT * FROM %s WHERE c1 IN (1, null) ALLOW FILTERING");
+            assertInvalidThrowMessage("Invalid null value in condition for column c1", InvalidRequestException.class,
+                                      "SELECT * FROM %s WHERE p1 = 1 AND p2 = 1 AND c1 IN (1, null)");
+        });
+    }
 }

@@ -158,4 +158,112 @@ public class AnalyzerTest extends SAITester
                   .isInstanceOf(InvalidRequestException.class)
                   .hasMessageContaining("Cannot use an analyzer on " + column + " because it's a frozen collection.");
     }
+
+    @Test
+    public void testNotContainsKeyWithoutMap() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v map<text, text>, x int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(KEYS(v)) USING 'StorageAttachedIndex' WITH OPTIONS = { 'case_sensitive': 'false' }");
+        execute("INSERT INTO %s (k, v) VALUES (1, {'Johann': 'x'})");
+        execute("INSERT INTO %s (k, v) VALUES (2, {'Richard': 'x'})");
+        execute("INSERT INTO %s (k, x) VALUES (3, 0)");
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT k FROM %s WHERE v CONTAINS KEY 'johann'"), row(1));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v NOT CONTAINS KEY 'johann'"), row(2), row(3));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v NOT CONTAINS KEY 'johann' ALLOW FILTERING"), row(2), row(3));
+        });
+    }
+
+    /**
+     * A tokenizing analyzer makes no term of '': no element holds it.
+     */
+    @Test
+    public void testContainsValueWithoutTerms() throws Throwable
+    {
+        for (String[] column : new String[][]{ { "list<text>", "v", "CONTAINS", "['Johann Strauss']" },
+                                               { "set<text>", "v", "CONTAINS", "{'Johann Strauss'}" },
+                                               { "map<int, text>", "VALUES(v)", "CONTAINS", "{1: 'Johann Strauss'}" },
+                                               { "map<text, int>", "KEYS(v)", "CONTAINS KEY", "{'Johann Strauss': 1}" } })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v " + column[0] + ", x int)");
+            createIndex("CREATE CUSTOM INDEX ON %s(" + column[1] + ") USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+            execute("INSERT INTO %s (k, v) VALUES (1, " + column[3] + ')');
+            execute("INSERT INTO %s (k, x) VALUES (2, 0)");
+            beforeAndAfterFlush(() -> {
+                assertEmpty(execute("SELECT k FROM %s WHERE v " + column[2] + " ''"));
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v NOT " + column[2] + " ''"), row(1), row(2));
+            });
+        }
+    }
+
+    /**
+     * An element of which the analyzer makes no term, such as an empty string, holds no value, so it doesn't make a
+     * row fail {@code NOT CONTAINS}.
+     */
+    @Test
+    public void testNotContainsWithElementWithoutTerms() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v list<text>, m map<int, text>, x int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(values(m)) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        execute("INSERT INTO %s (k, v, m) VALUES (1, ['bach'], {1: 'bach'})");
+        execute("INSERT INTO %s (k, v, m) VALUES (2, ['', 'bach'], {1: '', 2: 'bach'})");
+        execute("INSERT INTO %s (k, v, m) VALUES (3, [''], {1: ''})");
+        execute("INSERT INTO %s (k, v, m) VALUES (4, ['!!', 'mozart'], {1: '!!', 2: 'mozart'})");
+        execute("INSERT INTO %s (k, x) VALUES (5, 0)");
+
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v NOT CONTAINS 'mozart'"), row(1), row(2), row(3), row(5));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE m NOT CONTAINS 'mozart'"), row(1), row(2), row(3), row(5));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v NOT CONTAINS 'bach'"), row(3), row(4), row(5));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v CONTAINS 'bach'"), row(1), row(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v CONTAINS 'mozart'"), row(4));
+        });
+    }
+
+    /**
+     * A match of a value that the query analyzer makes no terms of matches no row, and its negation every row, also
+     * with an index analyzer that makes the empty term of an empty value.
+     */
+    @Test
+    public void testMatchOfValueWithoutTerms() throws Throwable
+    {
+        for (String analyzer : new String[]{ "'case_sensitive': 'false'", "'index_analyzer': 'keyword'" })
+        {
+            String options = "{" + analyzer + ", 'query_analyzer': 'standard'}";
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v text, w text, i int, u int, l list<text>, m map<text, int>)");
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = " + options);
+            createIndex("CREATE CUSTOM INDEX ON %s(l) USING 'StorageAttachedIndex' WITH OPTIONS = " + options);
+            createIndex("CREATE CUSTOM INDEX ON %s(KEYS(m)) USING 'StorageAttachedIndex' WITH OPTIONS = " + options);
+            createIndex("CREATE CUSTOM INDEX ON %s(w) USING 'StorageAttachedIndex' WITH OPTIONS = {" + analyzer + '}');
+            createIndex("CREATE CUSTOM INDEX ON %s(i) USING 'StorageAttachedIndex'");
+            execute("INSERT INTO %s (k, v, w, i, u, l, m) VALUES (1, '', '', 1, 1, [''], {'': 1})");
+            execute("INSERT INTO %s (k, v, i, u, l, m) VALUES (2, 'x', 2, 2, ['x'], {'x': 2})");
+            execute("INSERT INTO %s (k, i, m) VALUES (3, 1, {'y': 3})");
+
+            beforeAndAfterFlush(() -> {
+                assertMatches("v = '!!!'");
+                assertMatches("v : '!!!'");
+                assertMatches("v = ''");
+                assertMatches("v = '!!!' AND i = 1");
+                assertMatches("v = '!!!' OR i = 2", row(2));
+                assertMatches("v : '!!!' OR v = 'x'", row(2));
+                assertMatches("l CONTAINS '!!!'");
+                assertMatches("l CONTAINS '!!!' OR i = 2", row(2));
+                assertMatches("i = 1 AND (v = '!!!' OR v : '!!!' OR l CONTAINS '!!!' OR m CONTAINS KEY '!!!' OR u = 2) ALLOW FILTERING");
+                assertMatches("m CONTAINS KEY '!!!'");
+                assertMatches("l NOT CONTAINS '!!!'", row(1), row(2), row(3));
+                assertMatches("l NOT CONTAINS '!!!' AND i = 1", row(1), row(3));
+                assertMatches("m NOT CONTAINS KEY '!!!'", row(1), row(2), row(3));
+                assertMatches("w = ''", row(1));
+            });
+        }
+    }
+
+    private void assertMatches(String where, Object[]... rows)
+    {
+        String query = "SELECT k FROM %s WHERE " + where;
+        assertRowsIgnoringOrder(executeInternal(query), rows);
+        assertRowsIgnoringOrder(execute(query), rows);
+    }
 }

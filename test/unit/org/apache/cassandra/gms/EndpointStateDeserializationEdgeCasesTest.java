@@ -193,8 +193,7 @@ public class EndpointStateDeserializationEdgeCasesTest
      * Scenario: Normal case where NATIVE_ADDRESS_AND_PORT contains both IP and port.
      * 
      * Expected behavior:
-     * - Should extract only the port for NATIVE_TRANSPORT_PORT
-     * - This verifies the fix doesn't break the normal case
+     * - Should extract the address for RPC_ADDRESS and the port for NATIVE_TRANSPORT_PORT
      */
     @Test
     public void testNativeAddressAndPortWithPortDelimiter()
@@ -210,9 +209,12 @@ public class EndpointStateDeserializationEdgeCasesTest
         for (Map.Entry<ApplicationState, VersionedValue> e : filtered)
             filteredMap.put(e.getKey(), e.getValue());
 
-        assertEquals("Should have one entry", 
-                     1, 
+        assertEquals("Should have two entries", 
+                     2, 
                      filteredMap.size());
+        assertEquals("RPC_ADDRESS should contain only the address",
+                     "127.0.0.1",
+                     filteredMap.get(ApplicationState.RPC_ADDRESS).value);
         assertEquals("NATIVE_TRANSPORT_PORT should contain only the port", 
                      "9042", 
                      filteredMap.get(DSE__NATIVE_TRANSPORT_PORT).value);
@@ -254,35 +256,28 @@ public class EndpointStateDeserializationEdgeCasesTest
     }
 
     /**
-     * Test Case 6: STATUS_WITH_PORT with proper delimiters
-     * 
-     * Scenario: Normal case where STATUS_WITH_PORT contains status with additional data
-     * separated by colon or comma (e.g., "NORMAL,address:port").
-     * 
+     * Test Case 6: STATUS_WITH_PORT with delimiters
+     *
      * Expected behavior:
-     * - Should extract only the first part (status) for STATUS
-     * - This verifies the fix doesn't break the normal case
+     * - STATUS has all parts of the value
+     * - The address of a replaced node is sent without its port
      */
     @Test
     public void testStatusWithPortWithDelimiters()
     {
-        VersionedValue valueWithDelimiters = 
-            VersionedValue.unsafeMakeVersionedValue("NORMAL,127.0.0.1:7000", 1);
-        Map.Entry<ApplicationState, VersionedValue> entry = 
-            Map.entry(ApplicationState.STATUS_WITH_PORT, valueWithDelimiters);
+        assertStatus("LEFT,-660323125693613959,1790256234000", "LEFT,-660323125693613959,1790256234000");
+        assertStatus("BOOT_REPLACE,127.0.0.1", "BOOT_REPLACE,127.0.0.1:7000");
+        assertStatus("BOOT_REPLACE,2001:db8:0:0:0:0:0:7", "BOOT_REPLACE,[2001:db8:0:0:0:0:0:7]:7000");
+    }
 
-        Set<Map.Entry<ApplicationState, VersionedValue>> filtered = 
-            EndpointStateSerializer.filterOutgoingStates(Set.of(entry), MessagingService.VERSION_30);
+    private static void assertStatus(String expected, String statusWithPort)
+    {
+        VersionedValue value = VersionedValue.unsafeMakeVersionedValue(statusWithPort, 1);
+        Set<Map.Entry<ApplicationState, VersionedValue>> filtered =
+            EndpointStateSerializer.filterOutgoingStates(Set.of(Map.entry(ApplicationState.STATUS_WITH_PORT, value)), MessagingService.VERSION_30);
 
-        Map<ApplicationState, VersionedValue> filteredMap = new EnumMap<>(ApplicationState.class);
-        for (Map.Entry<ApplicationState, VersionedValue> e : filtered)
-            filteredMap.put(e.getKey(), e.getValue());
-
-        assertEquals("Should have one entry", 
-                     1, 
-                     filteredMap.size());
-        assertEquals("STATUS should contain only the first part", 
-                     "NORMAL", 
-                     filteredMap.get(DSE__STATUS).value);
+        assertEquals(1, filtered.size());
+        assertEquals(DSE__STATUS, filtered.iterator().next().getKey());
+        assertEquals(expected, filtered.iterator().next().getValue().value);
     }
 }

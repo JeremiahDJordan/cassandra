@@ -33,6 +33,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
+import org.apache.cassandra.index.sai.plan.QueryController;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
@@ -184,5 +185,32 @@ public class VectorMetricsTest extends VectorTester
         assertEquals(0, vectorMetrics.ordinalsMapMemoryBytes.sum());
         assertEquals(0, vectorMetrics.onDiskGraphsCount.sum());
         assertEquals(0, vectorMetrics.onDiskGraphVectorsCount.sum());
+    }
+
+    @Test
+    public void testBruteForceWithoutReranking() throws Throwable
+    {
+        // search the vector index with the rows of the other one
+        QueryController.QUERY_OPT_LEVEL = 0;
+        setMaxBruteForceRows(Integer.MAX_VALUE);
+
+        createTable("CREATE TABLE %s (pk int, val int, vec vector<float, 3>, PRIMARY KEY(pk))");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        String index = createVectorIndex("%s", "vec", null, enableFused);
+        var saiIndex = (StorageAttachedIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
+        var vectorMetrics = (ColumnQueryMetrics.VectorIndexMetrics) saiIndex.getIndexContext().getColumnQueryMetrics();
+
+        for (int i = 0; i < 1000; i++)
+            execute("INSERT INTO %s (pk, val, vec) VALUES (?, ?, ?)", i, i, vector(1 + i, 2 + i, 3 + i));
+
+        beforeAndAfterFlush(() -> {
+            for (int rerankK : new int[]{ 0, -1 })
+            {
+                long searches = vectorMetrics.annGraphSearches.getCount();
+                assertThat(execute("SELECT pk FROM %s WHERE val < 600 ORDER BY vec ANN OF [2.5, 3.5, 4.5] LIMIT 500 " +
+                                   "WITH ann_options = {'rerank_k': " + rerankK + '}')).hasSize(500);
+                assertEquals(searches, vectorMetrics.annGraphSearches.getCount());
+            }
+        });
     }
 }

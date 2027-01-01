@@ -238,7 +238,13 @@ public class CassandraDiskAnn
         {
             var view = (ImmutableGraphIndex.ScoringView) searcher.getView();
             SearchScoreProvider ssp;
-            if (features.contains(FeatureId.FUSED_PQ))
+            if (threshold > 0)
+            {
+                // The search compares the scores with the threshold before it reranks, and those of compressed vectors can be
+                // on the other side of it.
+                ssp = new DefaultSearchScoreProvider(view.rerankerFor(queryVector, similarityFunction));
+            }
+            else if (features.contains(FeatureId.FUSED_PQ))
             {
                 var asf = view.approximateScoreFunctionFor(queryVector, similarityFunction);
                 var rr = isRerankless ? null : view.rerankerFor(queryVector, similarityFunction);

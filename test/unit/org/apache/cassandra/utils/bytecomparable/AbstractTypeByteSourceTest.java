@@ -273,6 +273,18 @@ public class AbstractTypeByteSourceTest
                   new BigDecimal(BigInteger.TEN.negate(), Integer.MIN_VALUE),
                   new BigDecimal(BigInteger.TEN, Integer.MAX_VALUE),
                   new BigDecimal(BigInteger.TEN.negate(), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.ONE, Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.ONE.negate(), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.valueOf(123), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.valueOf(-123), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.valueOf(12), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.valueOf(-12), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.valueOf(1234), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.valueOf(-1234), Integer.MAX_VALUE),
+                  new BigDecimal(BigInteger.ONE, Integer.MAX_VALUE - 1),
+                  new BigDecimal(BigInteger.ONE.negate(), Integer.MAX_VALUE - 1),
+                  new BigDecimal(BigInteger.ONE, Integer.MIN_VALUE),
+                  new BigDecimal(BigInteger.ONE.negate(), Integer.MIN_VALUE),
                   new BigDecimal(BigInteger.TEN.pow(1000), Integer.MIN_VALUE),
                   new BigDecimal(BigInteger.TEN.pow(1000).negate(), Integer.MIN_VALUE),
                   new BigDecimal(BigInteger.TEN.pow(1000), Integer.MAX_VALUE),
@@ -505,6 +517,27 @@ public class AbstractTypeByteSourceTest
 
         ints = new Random().ints(1000).boxed();
         testValuesForType(Int32Type.instance, ints);
+    }
+
+    @Test
+    public void testSignExtendedIntegers()
+    {
+        long boundary = 1L << 48;
+        long[] values = { -boundary - 1, -boundary, -129, -2, -1, 0, 1, 128, boundary - 1, boundary };
+        IntegerType type = IntegerType.instance;
+        ByteComparable previous = null;
+        for (long value : values)
+        {
+            ByteBuffer minimal = type.decompose(BigInteger.valueOf(value));
+            ByteBuffer padded = ByteBuffer.allocate(9).put((byte) (value < 0 ? -1 : 0)).putLong(value).flip();
+            ByteComparable encoded = v -> type.asComparableBytes(padded, v);
+            Assert.assertArrayEquals(ByteSourceInverse.readBytes(type.asComparableBytes(minimal, version)),
+                                     encoded.asByteComparableArray(version));
+            Assert.assertEquals(minimal, type.fromComparableBytes(encoded.asPeekableBytes(version), version));
+            if (previous != null)
+                Assert.assertTrue(ByteComparable.compare(previous, encoded, version) < 0);
+            previous = encoded;
+        }
     }
 
     @Test
