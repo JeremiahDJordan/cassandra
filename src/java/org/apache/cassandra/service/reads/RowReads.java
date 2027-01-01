@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.apache.cassandra.index.json.search;
+package org.apache.cassandra.service.reads;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -41,6 +41,7 @@ import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.index.json.search.JsonSearchMetrics;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.util.ThreadWaits;
 import org.apache.cassandra.net.ParamType;
@@ -59,9 +60,12 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
  * The search goes on reading as well, and waits only for a row that another thread is reading already. So it ends however few
  * threads there are, and whatever the other searches wait for.
  */
-class RowReads
+public class RowReads
 {
-    static final RowReads instance = new RowReads(newExecutor());
+    public static final RowReads instance = new RowReads(newExecutor());
+
+    /** Of the rows that were read for a search and not taken yet. */
+    private static final long MAX_BYTES_AHEAD = DatabaseDescriptor.getInternodeMaxMessageSizeInBytes() / 128;
 
     /** A table stays a slow one for so many reads, more than the rows of a usual page. */
     private static final int SLOW_READS = 32;
@@ -76,7 +80,7 @@ class RowReads
     /**
      * The reads of one search, in the order of its rows.
      */
-    interface Source
+    public interface Source
     {
         /**
          * Called by the thread of the search only, which spends the steps of the read here.
@@ -87,7 +91,7 @@ class RowReads
         SinglePartitionReadCommand next() throws IOException;
     }
 
-    static int staticRowBytes(ImmutableBTreePartition partition)
+    public static int staticRowBytes(ImmutableBTreePartition partition)
     {
         Row row = partition.staticRow();
         return row.isEmpty() ? 0 : row.dataSize();
@@ -185,7 +189,7 @@ class RowReads
     /** {@code null} when each search reads its rows alone. */
     @Nullable
     @VisibleForTesting
-    final ExecutorPlus executor;
+    public final ExecutorPlus executor;
     private final HandOver handOver = new HandOver();
     private final Cache<TableId, Table> tables = Caffeine.newBuilder()
                                                          .maximumSize(10_000)
@@ -216,9 +220,9 @@ class RowReads
      * @param reader used by several threads
      * @param isOver whether nobody waits for the search any more. Asked by several threads
      */
-    Rows rows(TableId table, Source source, Function<SinglePartitionReadCommand, ImmutableBTreePartition> reader, BooleanSupplier isOver)
+    public Rows rows(TableId table, Source source, Function<SinglePartitionReadCommand, ImmutableBTreePartition> reader, BooleanSupplier isOver)
     {
-        return rows(table, source, reader, ReplicaSearch.MAX_BATCH_BYTES, isOver);
+        return rows(table, source, reader, MAX_BYTES_AHEAD, isOver);
     }
 
     /**
@@ -358,7 +362,7 @@ class RowReads
     /**
      * The rows of one search. Used by its thread, which closes it.
      */
-    final class Rows implements Closeable
+    public final class Rows implements Closeable
     {
         private final Table table;
         private final Source source;
@@ -371,7 +375,7 @@ class RowReads
         private boolean isSourceOver;
         private SinglePartitionReadCommand current;
 
-        SinglePartitionReadCommand command()
+        public SinglePartitionReadCommand command()
         {
             return current;
         }
@@ -401,7 +405,7 @@ class RowReads
          * @return the partition of the next read, or {@code null} after the last one
          */
         @Nullable
-        ImmutableBTreePartition next(int wanted) throws IOException
+        public ImmutableBTreePartition next(int wanted) throws IOException
         {
             checkIsWanted();
             if (table.isSlow())

@@ -44,6 +44,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.reads.CountedRows;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.concurrent.Future;
@@ -199,7 +200,7 @@ public final class StatisticsRequest
     {
         List<AbstractBounds<PartitionPosition>> ranges = named == null ? Collections.singletonList(command.dataRange().keyRange()) : named;
         // it reads the rows that the filter names
-        try (CountedRows counted = work.countIn(new CountedRows(ReplicaSearch.localRead(command, ranges), work));
+        try (CountedRows counted = work.countIn(new CountedRows(ReplicaSearch.localRead(command, ranges), () -> work.countRowsRead(1)));
              RowKey.Source keys = NamedKeys.filteredKeys(index, command, expression, ranges, replicated, work))
         {
             return NarrowSearch.countRows(keys);
