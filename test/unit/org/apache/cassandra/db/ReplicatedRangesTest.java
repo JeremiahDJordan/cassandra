@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.db;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -101,6 +102,36 @@ public class ReplicatedRangesTest
         all.add(new Range<>(Murmur3Partitioner.MINIMUM.minKeyBound(), Murmur3Partitioner.MINIMUM.minKeyBound()));
         assertIntersects(all, true, new long[][]{ { 5, 5 }, { Long.MIN_VALUE + 1, Long.MIN_VALUE + 1 }, { Long.MAX_VALUE, Long.MAX_VALUE }, { -100, 100 } });
         assertIntersects(new ReplicatedRanges(), false, new long[][]{ { 5, 5 }, { -100, 100 } });
+    }
+
+    @Test
+    public void testDamagedRanges()
+    {
+        assertDamaged(10, 20, 30);
+        assertDamaged(20, 10);
+        assertDamaged(10, 10);
+        assertDamaged(10, 30, 20, 40);
+        assertDamaged(10, 20, Long.MIN_VALUE, 40);
+        assertDamaged();
+
+        assertDamaged(ByteBuffer.allocate(10).put((byte) 2).put((byte) 8).putLong(10));
+        assertDamaged(ByteBuffer.allocate(19).put((byte) 2).put((byte) 8).putLong(10).putLong(20));
+        assertDamaged(ByteBuffer.allocate(34).put((byte) 2).put((byte) 16).putLong(10).putLong(0).putLong(20).putLong(0));
+        assertDamaged(ByteBuffer.allocate(0));
+    }
+
+    private static void assertDamaged(long... bounds)
+    {
+        ByteBuffer bytes = ByteBuffer.allocate(2 + 8 * bounds.length);
+        bytes.put((byte) bounds.length).put((byte) 8);
+        for (long bound : bounds)
+            bytes.putLong(bound);
+        assertDamaged(bytes);
+    }
+
+    private static void assertDamaged(ByteBuffer bytes)
+    {
+        assertThatThrownBy(() -> ReplicatedRanges.deserialize(bytes.array(), Murmur3Partitioner.instance)).isInstanceOf(IllegalArgumentException.class);
     }
 
     private static PartitionPosition bound(long token)
