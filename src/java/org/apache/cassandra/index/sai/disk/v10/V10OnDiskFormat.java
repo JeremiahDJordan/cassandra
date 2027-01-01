@@ -88,6 +88,7 @@ public class V10OnDiskFormat extends V9OnDiskFormat
     @VisibleForTesting
     protected static final Set<IndexComponentType> SKINNY_PER_SSTABLE_COMPONENTS = EnumSet.of(IndexComponentType.GROUP_COMPLETION_MARKER,
                                                                                               IndexComponentType.GROUP_META,
+                                                                                              IndexComponentType.GROUP_PAGE_CHECKSUMS,
                                                                                               IndexComponentType.ROW_TO_TOKEN,
                                                                                               IndexComponentType.PARTITION_KEY_BLOCKS,
                                                                                               IndexComponentType.PARTITION_KEY_BLOCK_OFFSETS);
@@ -95,6 +96,7 @@ public class V10OnDiskFormat extends V9OnDiskFormat
     @VisibleForTesting
     protected static final Set<IndexComponentType> WIDE_PER_SSTABLE_COMPONENTS = EnumSet.of(IndexComponentType.GROUP_COMPLETION_MARKER,
                                                                                             IndexComponentType.GROUP_META,
+                                                                                            IndexComponentType.GROUP_PAGE_CHECKSUMS,
                                                                                             IndexComponentType.PARTITION_TO_TOKEN,
                                                                                             IndexComponentType.ROW_TO_PARTITION,
                                                                                             IndexComponentType.PARTITION_TO_START_ROW,
@@ -256,13 +258,15 @@ public class V10OnDiskFormat extends V9OnDiskFormat
     @Override
     public int openFilesPerSSTable(boolean hasClustering)
     {
-        return hasClustering ? WIDE_PER_SSTABLE_COMPONENTS.size() - 2 : SKINNY_PER_SSTABLE_COMPONENTS.size() - 2;
+        // all except GROUP_COMPLETION_MARKER, and GROUP_META and GROUP_PAGE_CHECKSUMS, which are read once
+        return hasClustering ? WIDE_PER_SSTABLE_COMPONENTS.size() - 3 : SKINNY_PER_SSTABLE_COMPONENTS.size() - 3;
     }
 
     @Override
     public ByteOrder byteOrderFor(IndexComponentType indexComponentType, IndexContext context)
     {
-        if (indexComponentType == IndexComponentType.PARTITION_TO_TOKEN || indexComponentType == IndexComponentType.PARTITION_TO_START_ROW)
+        if (indexComponentType == IndexComponentType.PARTITION_TO_TOKEN || indexComponentType == IndexComponentType.PARTITION_TO_START_ROW
+            || indexComponentType == IndexComponentType.GROUP_PAGE_CHECKSUMS)
             return ByteOrder.LITTLE_ENDIAN;
         if (context == null || !context.isVector())
         {
@@ -293,8 +297,7 @@ public class V10OnDiskFormat extends V9OnDiskFormat
             V10IndexOutputs.FileLengths lengths = loadAndValidateLengths(perIndexComponents, source);
             long termsPages = lengths.termsLength >>> PageChecksums.PAGE_SHIFT;
             long postingsPages = lengths.postingsLength >>> PageChecksums.PAGE_SHIFT;
-            long positionsPages = lengths.positionsLength >>> PageChecksums.PAGE_SHIFT;
-            long expectedChecksumsLen = PageChecksums.Writer.bytes(termsPages + postingsPages + positionsPages);
+            long expectedChecksumsLen = lengths.checksumsLength();
 
             IndexComponent.ForRead checksumsComp = requireComponent(perIndexComponents, IndexComponentType.PAGE_CHECKSUMS);
             IndexComponent.ForRead termsComp = requireComponent(perIndexComponents, IndexComponentType.TERMS_DATA);
@@ -330,7 +333,11 @@ public class V10OnDiskFormat extends V9OnDiskFormat
             if (supportsBM25(context))
             {
                 IndexComponent.ForRead docLengthsComp = requireComponent(perIndexComponents, IndexComponentType.DOC_LENGTHS);
-                files.put(IndexComponentType.DOC_LENGTHS, docLengthsComp.createFileHandle());
+                // in memory, as they are few and a search would wait for them after the first page of lengths
+                long firstPage = lengths.firstDocLengthsPage();
+                PageChecksums.Loaded loaded = PageChecksums.Loaded.load(checksumsHandle, firstPage, PageChecksums.pageCount(lengths.docLengthsLength));
+                PageCheck docLengthsCheck = new PageChecksums(docLengthsComp.file(), loaded, firstPage, lengths.docLengthsLength, null);
+                files.put(IndexComponentType.DOC_LENGTHS, createFileHandle(docLengthsComp, docLengthsCheck, lengths.docLengthsLength));
             }
             return files;
         }
@@ -349,6 +356,13 @@ public class V10OnDiskFormat extends V9OnDiskFormat
         if (component.isCompletionMarker())
             return;
 
+        IndexComponentType type = component.componentType();
+        if (type == IndexComponentType.GROUP_PAGE_CHECKSUMS || (checksum && V10KeyChecksums.isKeyFile(type) && component.parent().context() == null))
+        {
+            validateKeyPages(component, checksum);
+            return;
+        }
+
         IndexContext context = component.parent().context();
         if (context == null || context.isVector())
         {
@@ -356,11 +370,11 @@ public class V10OnDiskFormat extends V9OnDiskFormat
             return;
         }
 
-        IndexComponentType type = component.componentType();
         if (type != IndexComponentType.PAGE_CHECKSUMS
             && type != IndexComponentType.TERMS_DATA
             && type != IndexComponentType.POSTING_LISTS
-            && type != IndexComponentType.POSTING_POSITIONS)
+            && type != IndexComponentType.POSTING_POSITIONS
+            && type != IndexComponentType.DOC_LENGTHS)
         {
             super.validateIndexComponent(component, checksum);
             return;
@@ -374,8 +388,7 @@ public class V10OnDiskFormat extends V9OnDiskFormat
             V10IndexOutputs.FileLengths lengths = loadAndValidateLengths(parent, source);
             long termsPages = lengths.termsLength >>> PageChecksums.PAGE_SHIFT;
             long postingsPages = lengths.postingsLength >>> PageChecksums.PAGE_SHIFT;
-            long positionsPages = lengths.positionsLength >>> PageChecksums.PAGE_SHIFT;
-            long expectedChecksumsLen = PageChecksums.Writer.bytes(termsPages + postingsPages + positionsPages);
+            long expectedChecksumsLen = lengths.checksumsLength();
 
             IndexComponent.ForRead checksumsComp = requireComponent(parent, IndexComponentType.PAGE_CHECKSUMS);
             PageCheck selfCheck = PageChecksums.selfCheck(checksumsComp.file(), 0L, expectedChecksumsLen, null);
@@ -404,6 +417,11 @@ public class V10OnDiskFormat extends V9OnDiskFormat
                     firstPage = termsPages;
                     expectedLen = lengths.postingsLength;
                 }
+                else if (type == IndexComponentType.DOC_LENGTHS)
+                {
+                    firstPage = lengths.firstDocLengthsPage();
+                    expectedLen = lengths.docLengthsLength;
+                }
                 else
                 {
                     firstPage = termsPages + postingsPages;
@@ -426,18 +444,64 @@ public class V10OnDiskFormat extends V9OnDiskFormat
         }
         catch (Exception e)
         {
-            logger.warn(parent.logMessage("{} failed for index component {} on SSTable {}"),
-                        (checksum ? "Checksum validation" : "Validation"),
-                        component,
-                        parent.descriptor(),
-                        e);
-            if (e instanceof UncheckedIOException)
-                throw (UncheckedIOException) e;
-            if (e instanceof IOException)
-                throw new UncheckedIOException((IOException) e);
-            if (e.getCause() instanceof IOException)
-                throw new UncheckedIOException((IOException) e.getCause());
-            throw Throwables.unchecked(e);
+            throw validationFailure(component, checksum, e);
+        }
+    }
+
+    private static void validateKeyPages(IndexComponent.ForRead component, boolean checksum)
+    {
+        IndexComponents.ForRead parent = component.parent();
+        try
+        {
+            requireComponent(parent, IndexComponentType.GROUP_META);
+            MetadataSource source = MetadataSource.loadMetadata(parent);
+            boolean isKeyFile = component.componentType() != IndexComponentType.GROUP_PAGE_CHECKSUMS;
+            try (FileHandle handle = isKeyFile ? V10KeyChecksums.load(parent, source).open(component.componentType())
+                                               : V10KeyChecksums.openChecksums(parent, source))
+            {
+                if (isKeyFile)
+                    validateHeader(handle, parent.version());
+                if (checksum)
+                    scanAllPages(handle);
+            }
+        }
+        catch (Exception e)
+        {
+            throw validationFailure(component, checksum, e);
+        }
+    }
+
+    private static RuntimeException validationFailure(IndexComponent.ForRead component, boolean checksum, Exception e)
+    {
+        logger.warn(component.parent().logMessage("{} failed for index component {} on SSTable {}"),
+                    (checksum ? "Checksum validation" : "Validation"),
+                    component,
+                    component.parent().descriptor(),
+                    e);
+        if (e instanceof UncheckedIOException)
+            return (UncheckedIOException) e;
+        if (e instanceof IOException)
+            return new UncheckedIOException((IOException) e);
+        if (e.getCause() instanceof IOException)
+            return new UncheckedIOException((IOException) e.getCause());
+        return Throwables.unchecked(e);
+    }
+
+    /**
+     * Opens a file that has to have the given length.
+     */
+    static FileHandle createFileHandle(IndexComponent.ForRead component, PageCheck pageCheck, long expectedLen) throws CorruptIndexException
+    {
+        FileHandle handle = component.createFileHandle(pageCheck);
+        try
+        {
+            verifyFileLength(component, handle.dataLength(), expectedLen);
+            return handle;
+        }
+        catch (Throwable t)
+        {
+            handle.close();
+            throw t;
         }
     }
 
@@ -472,7 +536,7 @@ public class V10OnDiskFormat extends V9OnDiskFormat
         return components.descriptor().fileFor(new Component(SSTableFormat.Components.Types.CUSTOM, name)).path();
     }
 
-    private static IndexComponent.ForRead requireComponent(IndexComponents.ForRead components, IndexComponentType type) throws CorruptIndexException
+    static IndexComponent.ForRead requireComponent(IndexComponents.ForRead components, IndexComponentType type) throws CorruptIndexException
     {
         IndexComponent.ForRead component = components.has(type) ? components.get(type) : null;
         if (component == null)
@@ -503,7 +567,7 @@ public class V10OnDiskFormat extends V9OnDiskFormat
 
     private static void verifyFileLength(IndexComponent.ForRead component, long actualLen, long expectedLen) throws CorruptIndexException
     {
-        if ((actualLen & PageChecksums.PAGE_MASK) != 0L || actualLen != expectedLen)
+        if (actualLen != expectedLen)
         {
             throw new CorruptIndexException("Invalid length for JA component " + component.componentType()
                                             + ": actual=" + actualLen + ", expected=" + expectedLen,
