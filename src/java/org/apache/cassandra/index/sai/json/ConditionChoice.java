@@ -45,8 +45,6 @@ import org.apache.cassandra.index.sai.disk.json.SegmentReader;
  */
 final class ConditionChoice
 {
-    /** With all pages in memory the documents decide only if that takes so many times less, as the part of the rows that match is a guess. */
-    private static final int MIN_GAIN = 2;
     /** To read a row that doesn't match costs as much as to look up the strings of so many rows. */
     private static final int STRINGS_FOR_A_READ = SearchSteps.ROW_READ / SearchSteps.LOOKUP;
     /** So many rows more can be read before the strings are looked up. */
@@ -55,23 +53,22 @@ final class ConditionChoice
     private static final int MAX_ROWS_WITHOUT_STRINGS = 100;
 
     /**
-     * What it takes to read a row that may not match, and how many of the pages with it may have to be read from the disk.
+     * How many of the pages with a row that may not match may have to be read from the disk. To read and judge it takes the same steps in any order.
      */
     enum Read
     {
         /** The rows are neighbours in the table. The index gives them in this order too, so it goes through its lists only as far as the page needs. */
-        IN_NO_ORDER(SearchSteps.ROW_READ, 1),
+        IN_NO_ORDER(1),
         /** Other searches read the first rows of an order too. */
-        IN_ORDER(SearchSteps.ROW_READ, 1),
+        IN_ORDER(1),
         /** A row that has its place by its words can be anywhere in the table, so nothing of the index of its SSTable and of its data may be in memory. */
-        RANKED(4 * SearchSteps.ROW_READ, 3);
+        RANKED(3);
 
-        final int steps;
+        final int steps = SearchSteps.ROW_READ;
         private final int pages;
 
-        Read(int steps, int pages)
+        Read(int pages)
         {
-            this.steps = steps;
             this.pages = pages;
         }
     }
@@ -117,7 +114,7 @@ final class ConditionChoice
     private void leaveToDocuments(JsonIndexView view, long wanted, Read read, SearchLimit work) throws IOException
     {
         long matching = Math.min(wanted, MAX_ROWS_WITHOUT_STRINGS);
-        long mostSteps = matching * read.steps;
+        long mostSteps = matching * SearchSteps.ROW_READ;
         long refused = 0;
         List<SegmentCondition> others = new ArrayList<>(all.size());
         boolean isAnyLeft = false;
@@ -130,7 +127,7 @@ final class ConditionChoice
             if (steps > mostSteps)
             {
                 other = other.withoutRangesInArrays();
-                refused += steps / read.steps;
+                refused += steps / SearchSteps.ROW_READ;
             }
             others.add(other);
             isAnyLeft |= other != condition;
@@ -204,13 +201,13 @@ final class ConditionChoice
                 pages += (double) condition.lookups() * segments;
             }
         }
-        readsLeft = (long) (steps / read.steps);
+        readsLeft = (long) (steps / SearchSteps.ROW_READ);
         // the largest one has nothing of it, so nothing is known about the others
         if (share == 0 || shareOfOthers == 0)
             return;
         double reads = Math.min(shareOfOthers * rows, wanted / share);
-        boolean isCheaperInMemory = reads * MIN_GAIN <= readsLeft;
-        boolean isCheaperFromDisk = reads * (read.steps + read.pages * SearchSteps.PAGE_READ) <= steps + pages * SearchSteps.PAGE_READ;
+        boolean isCheaperInMemory = reads <= readsLeft;
+        boolean isCheaperFromDisk = reads * (SearchSteps.ROW_READ + read.pages * SearchSteps.PAGE_READ) <= steps + pages * SearchSteps.PAGE_READ;
         if (others.size() < all.size() && isCheaperInMemory && isCheaperFromDisk)
             lookedUp = others;
     }
