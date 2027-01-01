@@ -187,11 +187,15 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             return "the query has other restrictions, ordering or limits";
         if (table.comparator.size() != 0 || table.hasStaticColumns() || table.rowPurger() != RowPurger.PURGE_EMPTY_ROWS)
             return "the table has clustering columns, static columns or strict liveness";
-        if (table.params.defaultTimeToLive != 0)
-            return "the table has a default TTL";
-        if (table.hasMaskedColumns() || !group.index.documents().areMerged() && table.getDroppedColumn(group.index.column().name.bytes) != null)
-            return "the table has a mask or the indexed column was dropped";
+        if (!group.index.documents().areMerged() && table.getDroppedColumn(group.index.column().name.bytes) != null)
+            return "the indexed column was dropped";
         return null;
+    }
+
+    @Nullable
+    private String reasonToRead(JsonIndexView view)
+    {
+        return view.canHaveExpired(command.nowInSec()) ? "some data can have expired" : view.reasonToRead();
     }
 
     private static OptionalLong readInstead(JsonIndexGroup group, String reason)
@@ -270,7 +274,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                 }
                 sstables = view.segments().size();
                 work.countSSTables(sstables);
-                String reason = view.reasonToRead();
+                String reason = reasonToRead(view);
                 if (reason != null)
                 {
                     readInstead(group, reason);
@@ -310,7 +314,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                     readInstead(group, areMerged ? "too many rows would have to be read, or a condition was left to them" : "a condition was left to the documents");
                     return;
                 }
-                if (!isQueryable() || view.reasonToRead() != null)
+                if (!isQueryable() || reasonToRead(view) != null)
                 {
                     readInstead(group, "the index or the memtable changed during the count");
                     return;
