@@ -55,6 +55,7 @@ import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
+import org.apache.cassandra.index.sai.disk.json.RowSearch;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
@@ -136,6 +137,7 @@ public class RowIndexTest extends JsonIndexTester
     {
         DividedRows.minMatches = 4096;
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
+        RowSearch.rowsOfWindow = 1 << 20;
         Injections.Hold.releaseAll();
         Injections.deleteAll();
     }
@@ -1393,13 +1395,16 @@ public class RowIndexTest extends JsonIndexTester
         // a row can have both
         filters.put("{\"t\": {\"$in\": [2, 11]}}", row -> hasAny(row, 2, 11));
         filters.put("{\"t\": {\"$nin\": [2, 11]}}", row -> !hasAny(row, 2, 11));
+        filters.put("{\"t\": {\"$exists\": true}}", row -> row.has("t"));
+        filters.put("{\"t\": {\"$elemMatch\": {\"$gte\": 2, \"$lte\": 12}}}", row -> hasAny(row, 2, 3, 10, 11, 12));
         filters.put("{\"a\": 3, \"b\": {\"$lt\": 50}}", row -> isBetween(row, "a", 3, 3) && isBetween(row, "b", 0, 49));
         filters.put("{\"$or\": [{\"a\": 3}, {\"b\": {\"$lt\": 50}}]}", row -> isBetween(row, "a", 3, 3) || isBetween(row, "b", 0, 49));
 
         for (int id = 0; id < 3000; id++)
             execute("INSERT INTO %s (id, a, b, s, t) VALUES (?, ?, ?, ?, ?)", id, id % 10, id % 3 == 0 ? null : id % 100, "n" + id % 200, Set.of(id % 4, 10 + id % 5));
         beforeAndAfterFlush(() -> assertCounts(filters));
-
+        // the rows over a limit are in many windows
+        RowSearch.rowsOfWindow = 7;
         for (int id = 6000; id < 6100; id++)
             execute("INSERT INTO %s (id, a) VALUES (?, 3)", id);
         execute("UPDATE %s SET a = null WHERE id = 7001");
@@ -1632,6 +1637,7 @@ public class RowIndexTest extends JsonIndexTester
     @Test
     public void testCountInRanges() throws Throwable
     {
+        RowSearch.rowsOfWindow = 7;
         createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, m map<text, int>)");
         disableCompaction();
         // the index can't have such a long key, so that these rows aren't in it whole

@@ -310,6 +310,19 @@ public final class TextSegment implements TextSource, RowText, Closeable
                 throw failure(e);
             }
         }
+
+        @Override
+        public int mark(long[] marks, int first, int end, int row) throws IOException
+        {
+            try
+            {
+                return rows.mark(marks, first, end, row);
+            }
+            catch (IOException | RuntimeException e)
+            {
+                throw failure(e);
+            }
+        }
     }
 
     @Override

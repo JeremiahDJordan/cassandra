@@ -20,6 +20,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.HashSet;
@@ -427,6 +428,10 @@ public class TextSegmentTest
             int[] matching = IntStream.range(0, rows.length).filter(row -> query.matches(rows[row])).toArray();
             assertThat(rows(segment.rows(query, UNLIMITED), random)).as(description).isSubsetOf(boxed(matching));
             assertThat(allRows(segment.rows(query, UNLIMITED))).as(description).isEqualTo(boxed(matching));
+            assertThat(markedRows(segment.rows(query, UNLIMITED), random)).as(description).isEqualTo(boxed(matching));
+            TextMatches matches = segment.matches(query, UNLIMITED);
+            if (matches.isCountExact())
+                assertThat(matches.expectedRows(rows.length)).as(description).isEqualTo(matching.length);
             int target = random.nextInt(rows.length);
             assertThat(segment.rows(query, UNLIMITED).advance(target)).as(description).isEqualTo(IntStream.of(matching).filter(row -> row >= target).findFirst().orElse(RowIterator.END));
             assertThat(segment.expectedRows(query, UNLIMITED)).as(description).isBetween((long) matching.length, (long) rows.length);
@@ -1906,6 +1911,7 @@ public class TextSegmentTest
         {
             assertThat(allRows(segment.rows(query("wor", false, true), UNLIMITED))).isEqualTo(boxed(expected));
             assertThat(allRows(segment.rows(query("x wor", true, true), UNLIMITED))).isEqualTo(boxed(expected));
+            assertThat(markedRows(segment.rows(query("wor", false, true), UNLIMITED), new Random(1))).isEqualTo(boxed(expected));
             String some = IntStream.range(0, 10).mapToObj(i -> "word" + i).collect(Collectors.joining(" "));
             assertThat(allRows(segment.rows(query(some, false, false), UNLIMITED)))
                       .isEqualTo(boxed(IntStream.range(0, expected.length).filter(i -> i % 25 < 10).map(i -> expected[i]).toArray()));
@@ -1959,6 +1965,7 @@ public class TextSegmentTest
                     Random jumps = new Random(seed);
                     List<Integer> passed = rows(expectedRows(expected.stream().mapToInt(row -> row).toArray()), jumps);
                     assertThat(rows(rowsOf(index, query), new Random(seed))).as(description).isEqualTo(passed);
+                    assertThat(markedRows(rowsOf(index, query), random)).as(description).isEqualTo(expected);
                 }
 
                 // what is known of the words after the estimate is used for the rows, more than once
@@ -2666,6 +2673,31 @@ public class TextSegmentTest
         List<Integer> all = new ArrayList<>();
         for (int row = rows.next(); row != RowIterator.END; row = rows.next())
             all.add(row);
+        return all;
+    }
+
+    /**
+     * Marks them for windows of any length, and takes some one by one between these.
+     */
+    private static List<Integer> markedRows(RowIterator rows, Random random) throws IOException
+    {
+        List<Integer> all = new ArrayList<>();
+        int row = rows.next();
+        while (row != RowIterator.END)
+        {
+            int first = row - random.nextInt(Math.min(row + 1, 70));
+            int end = row + 1 + random.nextInt(1 << random.nextInt(18));
+            long[] marks = new long[end - first + Long.SIZE - 1 >> 6];
+            int next = rows.mark(marks, first, end, row);
+            BitSet.valueOf(marks).stream().forEach(mark -> all.add(first + mark));
+            row = next;
+            while (row != RowIterator.END && random.nextBoolean())
+            {
+                all.add(row);
+                // no other row is before the next one that was asked for
+                row = random.nextBoolean() ? rows.next() : rows.advance(row + 1);
+            }
+        }
         return all;
     }
 

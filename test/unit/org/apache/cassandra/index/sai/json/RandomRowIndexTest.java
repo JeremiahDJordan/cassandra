@@ -56,6 +56,7 @@ import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
 import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.json.search.RowsNotComparedException;
+import org.apache.cassandra.index.sai.disk.json.RowSearch;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.FBUtilities;
@@ -147,6 +148,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
         DividedRows.rowsAtOnce = 1024;
         SharedRows.rowsOfAPart = 1 << 18;
+        RowSearch.rowsOfWindow = 1 << 20;
         setBatches(false);
     }
 
@@ -187,6 +189,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         DividedRows.minMatches = random.nextBoolean() ? 1 + random.nextInt(random.nextBoolean() ? 4 : 60) : 4096;
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[random.nextInt(3)];
         SharedRows.rowsOfAPart = random.nextBoolean() ? 2 : 1 << 18;
+        RowSearch.rowsOfWindow = random.nextBoolean() ? 1 + random.nextInt(5) : 1 << 20;
         setBatches(random.nextBoolean());
         create();
         int keys = 1 + random.nextInt(20);

@@ -347,6 +347,37 @@ final class RowsOfWords implements V10SectionB.RowCollector
             {
                 Arrays.fill(window, 0, words, 0);
             }
+            markUnread(window, start, start, end);
+        }
+
+        /**
+         * Nothing else has to be read for these rows before the end if they were marked up to there.
+         */
+        @Override
+        public int mark(long[] marks, int first, int endOfMarks, int current) throws IOException
+        {
+            int last = Math.min(endOfMarks, rowCount);
+            if (current >= last)
+                return current;
+            if (nextRare != null)
+                rareRow = nextRare.mark(marks, first, last, rareRow < current ? nextRare.advance(current) : rareRow);
+            for (TextReader.Rows list : open)
+                list.mark(marks, first, last, list.row() < current ? list.advance(current) : list.row());
+            if (current < end)
+                RowSet.addBits(window, current - start, marks, current - first, Math.min(last, end) - current);
+            if (last > end)
+            {
+                markUnread(marks, first, Math.max(current, end), last);
+                start = last;
+                end = last;
+            }
+            return advance(last);
+        }
+
+        private void markUnread(long[] marks, int first, int from, int end) throws IOException
+        {
+            if (firstUnread >= end)
+                return;
             if (cursor == null)
                 cursor = reader.newRowsCursor();
             reader.step(next.length);
@@ -361,7 +392,7 @@ final class RowsOfWords implements V10SectionB.RowCollector
                 // to find the place in the list again
                 reader.step(SearchSteps.BLOCK);
                 TextReader.Rows list = reader.countedRows(reader.validated(entry(open.length + i)), cursor, false);
-                next[i] = list.mark(window, start, end, list.advance(Math.max(next[i], start)));
+                next[i] = list.mark(marks, first, end, list.advance(Math.max(next[i], from)));
                 firstUnread = Math.min(firstUnread, next[i]);
             }
         }

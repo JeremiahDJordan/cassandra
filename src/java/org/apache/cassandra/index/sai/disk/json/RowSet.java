@@ -325,7 +325,7 @@ public final class RowSet
     /**
      * Adds some of the bits to others, from one place on to another.
      */
-    static void addBits(long[] bits, int from, long[] target, int to, int count)
+    public static void addBits(long[] bits, int from, long[] target, int to, int count)
     {
         while (count > 0)
         {
