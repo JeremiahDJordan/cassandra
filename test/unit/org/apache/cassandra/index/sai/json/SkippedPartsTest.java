@@ -441,42 +441,32 @@ public class SkippedPartsTest extends JsonIndexTester
     @Test
     public void testSearchOfOneKeyBeforeOthers() throws Throwable
     {
-        int minMatches = DividedRows.minMatches;
-        // all divided rows can match then, so the search looks at the others of the shard
-        DividedRows.minMatches = 0;
-        try
-        {
-            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
-            disableCompaction();
-            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
-            ColumnFamilyStore table = getCurrentColumnFamilyStore();
-            JsonIndexGroup group = (JsonIndexGroup) table.indexManager.listIndexGroups().iterator().next();
-            ShardBoundaries boundaries = table.localRangeSplits(AbstractShardedMemtable.getDefaultShardCount());
-            int other = 2;
-            while (boundaries.getShardForKey(table.decorateKey(Int32Type.instance.decompose(other))) != boundaries.getShardForKey(table.decorateKey(Int32Type.instance.decompose(1))))
-                other++;
-            execute("UPDATE %s USING TIMESTAMP 100 SET a = 1 WHERE id = 1");
-            execute("UPDATE %s USING TIMESTAMP 100 SET a = 2 WHERE id = ?", other);
-            flush();
-            execute("DELETE a FROM %s USING TIMESTAMP 200 WHERE id = ?", other);
-            flush();
-            execute("UPDATE %s USING TIMESTAMP 300 SET b = 1 WHERE id = 1");
-            flush();
-            PartsWithoutPlace.Sort missing = PartsWithoutPlace.Sort.missing("a");
-            group.withoutPlace.get(missing).want();
-            group.findSkippedParts();
-            Util.spinAssertEquals(true, () -> group.withoutPlace.get(missing).lists() != null, 30);
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        JsonIndexGroup group = (JsonIndexGroup) table.indexManager.listIndexGroups().iterator().next();
+        ShardBoundaries boundaries = table.localRangeSplits(AbstractShardedMemtable.getDefaultShardCount());
+        int other = 2;
+        while (boundaries.getShardForKey(table.decorateKey(Int32Type.instance.decompose(other))) != boundaries.getShardForKey(table.decorateKey(Int32Type.instance.decompose(1))))
+            other++;
+        execute("UPDATE %s USING TIMESTAMP 100 SET a = 1 WHERE id = 1");
+        execute("UPDATE %s USING TIMESTAMP 100 SET a = 2 WHERE id = ?", other);
+        flush();
+        execute("DELETE a FROM %s USING TIMESTAMP 200 WHERE id = ?", other);
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 300 SET b = 1 WHERE id = 1");
+        flush();
+        PartsWithoutPlace.Sort missing = PartsWithoutPlace.Sort.missing("a");
+        group.withoutPlace.get(missing).want();
+        group.findSkippedParts();
+        Util.spinAssertEquals(true, () -> group.withoutPlace.get(missing).lists() != null, 30);
 
-            execute("UPDATE %s USING TIMESTAMP 400 SET b = 1 WHERE id = 1");
-            execute("UPDATE %s USING TIMESTAMP 400 SET b = 1 WHERE id = ?", other);
-            String search = "{\"filter\": {\"a\": {\"$exists\": false}, \"b\": 1}}";
-            assertRows(execute("SELECT id FROM %s WHERE id = 1 AND expr(" + index + ", ?)", search));
-            assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?)", search), row(other));
-        }
-        finally
-        {
-            DividedRows.minMatches = minMatches;
-        }
+        execute("UPDATE %s USING TIMESTAMP 400 SET b = 1 WHERE id = 1");
+        execute("UPDATE %s USING TIMESTAMP 400 SET b = 1 WHERE id = ?", other);
+        String search = "{\"filter\": {\"a\": {\"$exists\": false}, \"b\": 1}}";
+        assertRows(execute("SELECT id FROM %s WHERE id = 1 AND expr(" + index + ", ?)", search));
+        assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?)", search), row(other));
     }
 
     @Test

@@ -73,7 +73,6 @@ public class RowsWrittenDuringSearchTest extends JsonIndexTester
     {
         writes.set(null);
         Injections.deleteAll();
-        DividedRows.minMatches = 4096;
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
         RandomRowIndexTest.setBatches(false);
     }
@@ -135,7 +134,6 @@ public class RowsWrittenDuringSearchTest extends JsonIndexTester
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 't'}");
         // the look-ups of the conditions begin late in some of the searches
-        DividedRows.minMatches = random.nextBoolean() ? 1 + random.nextInt(60) : 4096;
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[random.nextInt(3)];
         RandomRowIndexTest.setBatches(random.nextBoolean());
         int rows = 10 + random.nextInt(200);

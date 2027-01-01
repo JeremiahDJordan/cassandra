@@ -140,7 +140,6 @@ public class RandomPartsTest extends JsonIndexTester
     @After
     public void restore()
     {
-        DividedRows.minMatches = 4096;
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
         DividedRows.minLookUps = 1000;
         SharedRows.rowsOfAPart = 1 << 18;
@@ -211,7 +210,6 @@ public class RandomPartsTest extends JsonIndexTester
             columnsUsed = new TreeSet<>(all.subList(0, maxColumns / 2 + random.nextInt(1 + maxColumns / 2)));
         }
         // with a few at once it can be told from them that there are too many
-        DividedRows.minMatches = random.nextBoolean() ? 1 + random.nextInt(random.nextBoolean() ? 4 : 60) : 4096;
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[random.nextInt(3)];
         // otherwise so few rows never ask for lists
         DividedRows.minLookUps = random.nextBoolean() ? 0 : 1000;
