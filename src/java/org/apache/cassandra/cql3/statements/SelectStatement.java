@@ -1468,7 +1468,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             return executeFacets(state, query, pager, options, pageSize, nowInSec, userLimit, requestTime, facetCounts);
 
         if (aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING && selectors.isCountStar()
-            && userOffset == NO_OFFSET && userLimit == NO_LIMIT && perPartitionLimit == null && !parameters.isDistinct
+            && userOffset == NO_OFFSET && perPartitionLimit == null && !parameters.isDistinct
             && options.getPagingState() == null && (!pageSize.isDefined() || pageSize.getUnit() == PageSize.PageUnit.ROWS)
             && !restrictions.hasPartitionKeyRestrictions() && !restrictions.hasClusteringColumnsRestrictions()
             && query instanceof PartitionRangeReadCommand && query.indexQueryPlan() instanceof Index.CountingQueryPlan)

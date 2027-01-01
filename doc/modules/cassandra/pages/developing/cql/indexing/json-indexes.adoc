@@ -691,7 +691,7 @@ SELECT id FROM books WHERE GEO_WITHIN(doc.place, 'POLYGON((4 51, 6 51, 6 53, 4 5
 With a ranked text order, they count all matching documents regardless of `LIMIT` and without `max_expansions`, so fuzzy or prefix counts can exceed the ranked rows.
 `count(*)` with `knn` or `$vector` is refused.
 
-With only document conditions, `SELECT count(*)` can count from index lists at `ONE`, `LOCAL_ONE`, and `NODE_LOCAL`.
+With only document conditions and a ranked text order, `SELECT count(*)` can count from index lists at `ONE`, `LOCAL_ONE`, and `NODE_LOCAL`.
 List counting covers equality, ranges, analyzed words (including fuzzy and word patterns), and indexed phrases under 256 positions.
 The system property `cassandra.index.json.count_from_lists` controls list counting, `CountedFromLists` and `CountedByReading` record both paths, and tracing explains fallbacks.
 

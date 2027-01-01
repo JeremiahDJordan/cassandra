@@ -517,10 +517,10 @@ public class FormatJACountTest extends SAITester
         execute("INSERT INTO %s (pk, ck, n) VALUES (2, 0, 1)");
         flush();
         assertPushed("n = 1", 3);
+        assertPushed("n = 1 LIMIT 1", 3);
         assertFallback("n = 1 AND x = 1 ALLOW FILTERING", 1);
         assertFallback("n = 1 AND s = 'a'", 1);
         assertFallback("token(pk) = token(1) AND n = 1", 2);
-        assertFallback("n = 1 LIMIT 1", 3);
         long before = metrics().totalCountPushdowns.getCount();
         assertRows(execute("SELECT count(s) FROM %s WHERE n = 1"), row(2L));
         assertRows(execute("SELECT count(*), sum(x) FROM %s WHERE n = 1"), row(3L, 3));

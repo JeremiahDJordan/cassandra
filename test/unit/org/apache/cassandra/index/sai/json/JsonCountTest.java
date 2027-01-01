@@ -426,6 +426,44 @@ public class JsonCountTest extends JsonSAITester
         }
     }
 
+    /**
+     * ORDER BY with BM25 needs a LIMIT, which is one of the rows that the count itself has.
+     */
+    @Test
+    public void testCountsWithALimit()
+    {
+        create("standard");
+        write("a", 10, "{\"title\": \"red shoe\", \"n\": 1}");
+        write("b", 10, "{\"title\": \"red hat\", \"n\": 2}");
+        write("c", 10, "{\"title\": \"green hat\", \"n\": 3}");
+        for (int pass = 0; pass < 2; pass++)
+        {
+            for (int limit : new int[]{ 1, 100 })
+            {
+                assertCountedFromLists("ORDER BY doc.title BM25 OF 'red' LIMIT " + limit, 2);
+                assertCountedFromLists("ORDER BY doc.title BM25 OF 'red hat' LIMIT " + limit + " WITH bm25_options = {'operator': 'OR'}", 3);
+                assertCountedFromLists("WHERE doc.n > 1 ORDER BY doc.title BM25 OF 'hat' LIMIT " + limit, 2);
+                assertCountedFromLists("WHERE doc.n > 1 LIMIT " + limit, 2);
+                for (int pageSize : new int[]{ 1, 2, 100 })
+                {
+                    assertThat(executeNetWithPaging("SELECT count(*) FROM %s WHERE doc.n > 1 LIMIT " + limit, pageSize).one().getLong(0)).isEqualTo(2);
+                    assertThat(executeNetWithPaging("SELECT count(*) FROM %s ORDER BY doc.title BM25 OF 'red' LIMIT " + limit, pageSize).one().getLong(0)).isEqualTo(2);
+                    assertThat(executeNetWithPaging("SELECT id, count(*) FROM %s WHERE doc.n > 1 GROUP BY id LIMIT " + limit, pageSize).all()).hasSize(Math.min(limit, 2));
+                }
+            }
+            flush();
+        }
+    }
+
+    private void assertCountedFromLists(String clauses, long expected)
+    {
+        long lists = metric("CountedFromLists");
+        long fetched = metric("TotalRowsFetched");
+        assertRows(execute("SELECT count(*) FROM %s " + clauses), row(expected));
+        assertThat(metric("CountedFromLists") - lists).as(clauses).isOne();
+        assertThat(metric("TotalRowsFetched") - fetched).as(clauses).isZero();
+    }
+
     @Test
     public void testEmptyCountDoesNotWaitForComparison() throws Throwable
     {
@@ -744,7 +782,7 @@ public class JsonCountTest extends JsonSAITester
         }
         assertThat(metric("CountedFromLists")).isEqualTo(2);
         for (String query : List.of("SELECT count(doc)" + from, "SELECT count(id)" + from,
-                                    "SELECT count(*)" + from + " GROUP BY id", "SELECT count(*)" + from + " LIMIT 1"))
+                                    "SELECT count(*)" + from + " GROUP BY id"))
             assertRows(executeInternal(query), row(1L));
         assertRows(executeInternal("SELECT JSON count(*) AS n" + from), row("{\"n\": 1}"));
         assertInvalidMessage("SELECT DISTINCT", "SELECT DISTINCT count(*)" + from);
