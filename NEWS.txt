@@ -62,6 +62,19 @@ Upgrading
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
       return the same value as the address column. This avoids the risk of client connections overwhelming
       DNS. (CASSANDRA-21539)
+    - A conditional batch that deletes a partition or a range of rows and also writes in it now deletes what it writes
+      there, as the same batch without conditions does, because all statements of a batch have the same timestamp, at
+      which a deletion wins, in whatever order they are listed. Before, such a batch kept what it wrote. On a table
+      without clustering columns, the deletion of a row is the deletion of its partition, so this batch now leaves no
+      row: BEGIN BATCH DELETE FROM t WHERE k = 1; INSERT INTO t (k, v) VALUES (1, 1) IF NOT EXISTS; APPLY BATCH. On a
+      table with clustering columns, the deletion of a partition also covers what the batch writes to its static
+      columns. Conditional batches that delete a single row and write it, or that overwrite collections, act as
+      before. To replace a row, partition or range, run two conditional requests, first the deletion and then the
+      inserts, such as DELETE ... IF EXISTS and INSERT ... IF NOT EXISTS. A partition or range is deleted with a
+      condition in a batch that also has a conditional statement, such as DELETE ... IF EXISTS of one of its rows. The
+      two requests are not applied as one, so other requests can come between them. A deletion without a condition is
+      not enough, because its timestamp can be later than that of the conditional insert after it, which it then
+      deletes. (CASSANDRA-XXXXX)
 
 4.1.11
 ======
