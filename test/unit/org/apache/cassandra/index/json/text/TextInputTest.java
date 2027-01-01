@@ -348,6 +348,9 @@ public class TextInputTest
                     }
                 }
                 long ofFile = counted[0] - SearchLimit.BYTES_OF_AN_OPEN_LIST - SearchLimit.BYTES_OF_A_WORD_READER;
+                // in one of eight rows or more
+                if (word.equals("every"))
+                    ofFile -= HeldTerms.BYTES_OF_BITS;
                 if (way == Way.CACHED)
                     assertThat(held).as(word).isPositive().isLessThanOrEqualTo(ofFile).isGreaterThan(ofFile / 2);
                 else if (way == Way.MAPPED)

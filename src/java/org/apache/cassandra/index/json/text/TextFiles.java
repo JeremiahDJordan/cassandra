@@ -41,6 +41,8 @@ public interface TextFiles
     String LENGTHS = "text.lengths";
     /** With the most frequent words for the first characters of words. */
     String STARTS = "text.starts";
+    /** With a bit for each row for very frequent words. */
+    String BITS = "text.bits";
 
     /**
      * Lets the system read parts of a file before they are used.
@@ -87,7 +89,7 @@ public interface TextFiles
      */
     static List<String> names(TextPaths paths)
     {
-        return paths.havePositions() ? List.of(ROWS, WORDS, TREE, LENGTHS, STARTS, POSITIONS, META) : List.of(ROWS, WORDS, TREE, LENGTHS, STARTS, META);
+        return paths.havePositions() ? List.of(ROWS, WORDS, TREE, LENGTHS, STARTS, BITS, POSITIONS, META) : List.of(ROWS, WORDS, TREE, LENGTHS, STARTS, BITS, META);
     }
 
     IndexOutput create(String name) throws IOException;

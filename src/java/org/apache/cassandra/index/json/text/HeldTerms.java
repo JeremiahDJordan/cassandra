@@ -27,6 +27,8 @@ final class HeldTerms
 {
     /** About what a term takes before its list is opened. */
     private static final int BYTES_OF_TERM = 300;
+    /** A page of the bits of a frequent word. */
+    static final int BYTES_OF_BITS = 1 << 12;
 
     final SearchLimit work;
     private final TextIndex segment;
@@ -92,6 +94,14 @@ final class HeldTerms
     }
 
     /**
+     * As {@link #addList}, for a word of which only the rows are read.
+     */
+    void addRows(V10SectionB.Entry entry)
+    {
+        add(bytesOfRows(entry, true));
+    }
+
+    /**
      * Besides the list itself.
      */
     void addPositions(V10SectionB.Entry entry)
@@ -116,6 +126,19 @@ final class HeldTerms
         if (pagePart > 0 && entry.isExternal())
             listBytes += V10PostingList.dirWindowBytes(entry, pagePart);
         return listBytes;
+    }
+
+    /**
+     * As {@link #bytesOfList}, for a word of which only the rows are read.
+     */
+    long bytesOfRows(V10SectionB.Entry entry, boolean hasOwnCursors)
+    {
+        return hasBits(entry) ? SearchLimit.BYTES_OF_AN_OPEN_LIST + segment.bytesOfReader() + BYTES_OF_BITS : bytesOfList(entry, hasOwnCursors);
+    }
+
+    boolean hasBits(V10SectionB.Entry entry)
+    {
+        return segment instanceof TextSegment && ((TextSegment) segment).hasBits(entry);
     }
 
     void addWordReader(int readers)

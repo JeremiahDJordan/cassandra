@@ -57,6 +57,7 @@ public final class TextSegment implements TextSource, RowText, Closeable
     private final TextWordsReader words;
     private final TextLengths lengths;
     private final StartCounts starts;
+    private final RowBits bits;
     private final TextFiles.Ahead startsAhead;
     private final TextAhead ahead;
     @Nullable
@@ -97,6 +98,7 @@ public final class TextSegment implements TextSource, RowText, Closeable
         treeRoot = meta.readZLong();
         numBlocks = meta.readVInt();
         byte[][] keysOfStarts = StartCounts.readFirstKeys(meta);
+        RowBits.FrequentWord[] frequentWords = RowBits.readWords(meta);
 
         List<String> names = TextFiles.names(paths);
         int dataFiles = names.size() - 1;
@@ -127,6 +129,7 @@ public final class TextSegment implements TextSource, RowText, Closeable
         TextWordsReader openedWords = null;
         TextLengths openedLengths = null;
         StartCounts openedStarts = null;
+        RowBits openedBits = null;
         TextFiles.Ahead openedStartsAhead = null;
         TextAhead openedAhead = null;
         boolean isOpen = false;
@@ -146,6 +149,7 @@ public final class TextSegment implements TextSource, RowText, Closeable
 
             openedStarts = new StartCounts(files.open(TextFiles.STARTS), keysOfStarts);
             openedStartsAhead = files.openAhead(TextFiles.STARTS);
+            openedBits = new RowBits(files, frequentWords, rows);
 
             openedAhead = TextAhead.open(files, openedLengths, paths);
             isOpen = true;
@@ -153,11 +157,12 @@ public final class TextSegment implements TextSource, RowText, Closeable
         finally
         {
             if (!isOpen)
-                IOUtils.closeWhileHandlingException(openedAhead, openedStarts, openedLengths, openedWords, wordsIn, rowsIn, treeIn, positionsIn, lengthsIn);
+                IOUtils.closeWhileHandlingException(openedAhead, openedBits, openedStarts, openedLengths, openedWords, wordsIn, rowsIn, treeIn, positionsIn, lengthsIn);
         }
         this.words = openedWords;
         this.lengths = openedLengths;
         this.starts = openedStarts;
+        this.bits = openedBits;
         this.startsAhead = openedStartsAhead;
         this.ahead = openedAhead;
     }
@@ -325,6 +330,22 @@ public final class TextSegment implements TextSource, RowText, Closeable
                 throw new CorruptTextException("The texts are damaged: " + e.getMessage(), name, e);
             }
         }
+        try (TextWordsReader ofWords = openWholeWords(); IndexInput ofBits = files.openWhole(TextFiles.BITS))
+        {
+            bits.validate(ofWords, ofBits, stop);
+        }
+        catch (CorruptIndexException | EOFException e)
+        {
+            throw new CorruptTextException("The texts are damaged: " + e.getMessage(), TextFiles.BITS, e);
+        }
+    }
+
+    /**
+     * @return whether a filter reads bits for the word and not its list
+     */
+    boolean hasBits(V10SectionB.Entry entry)
+    {
+        return bits.find(entry) >= 0;
     }
 
     private static long checksum(IndexInput file, SearchLimit stop) throws IOException
@@ -436,7 +457,7 @@ public final class TextSegment implements TextSource, RowText, Closeable
 
     TextReader reader(int end, SearchLimit work, int stepsOfEntry)
     {
-        return new TextReader(words, lengths, rows, end, work, stepsOfEntry, null);
+        return new TextReader(words, lengths, bits, rows, end, work, stepsOfEntry, null);
     }
 
     /**
@@ -444,7 +465,7 @@ public final class TextSegment implements TextSource, RowText, Closeable
      */
     TextReader reader(HeldTerms held, int stepsOfEntry)
     {
-        return new TextReader(words, lengths, rows, rows, held.work, stepsOfEntry, held);
+        return new TextReader(words, lengths, bits, rows, rows, held.work, stepsOfEntry, held);
     }
 
     @Override
@@ -616,6 +637,6 @@ public final class TextSegment implements TextSource, RowText, Closeable
     @Override
     public void close() throws IOException
     {
-        IOUtils.close(words, lengths, starts, ahead, wholeWords, wholeLengths);
+        IOUtils.close(words, lengths, starts, bits, ahead, wholeWords, wholeLengths);
     }
 }
