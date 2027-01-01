@@ -70,8 +70,8 @@ final class SegmentLocalUnionHelper
     }
 
     /**
-     * Plans {@code OR} / {@code IN} index scans using batched exact counts on format JA segments when term
-     * histograms are unavailable or disabled, avoiding per-term {@link PrimaryKeyMap} opens and cached iterators
+     * Plans {@code OR} / {@code IN} index scans using batched exact counts on format JA segments, with enabled term
+     * histograms only for the rare values, avoiding per-term {@link PrimaryKeyMap} opens and cached iterators
      * during planning so execution can combine postings per segment.
      */
     static void addBatchedOrIndexScans(QueryController controller,
@@ -130,6 +130,12 @@ final class SegmentLocalUnionHelper
             {
                 for (int i = 0; i < group.size(); i++)
                     addSingleExactOrFallback(controller, builder, group.get(i), scope, tableRows);
+                continue;
+            }
+
+            if (controller.usesTermsHistograms())
+            {
+                controller.addIndexScansUsingHistograms(builder, group, scope);
                 continue;
             }
 
@@ -316,7 +322,7 @@ final class SegmentLocalUnionHelper
                                                  Plan.DataScope scope,
                                                  long tableRows)
     {
-        if (isExactCountEligible(expression) && !controller.hasCachedKeyIterator(expression, scope))
+        if (!controller.usesTermsHistograms() && isExactCountEligible(expression) && !controller.hasCachedKeyIterator(expression, scope))
         {
             long exact = tryExactCount(controller, expression, scope);
             if (exact >= 0L)

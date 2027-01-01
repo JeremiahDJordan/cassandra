@@ -92,6 +92,9 @@ public class TermsDistributionNetworkStorageTest
             assertThat(reads.inSequence()).as(reads.toString()).isLessThan(SSTABLES / 2);
 
             assertThat(readsOfPlan(query, false).countBy(read -> read.kind)).doesNotContainKey("SAI Meta.db");
+
+            // the statistics have the first and the last term, so the index doesn't count values outside of these
+            assertThat(readsOfPlan("SELECT pk FROM %s WHERE a = 1000", true).countBy(read -> read.kind)).containsOnlyKeys("SAI Meta.db");
         }
 
         /**
@@ -123,10 +126,11 @@ public class TermsDistributionNetworkStorageTest
         public void testFailingRead() throws Throwable
         {
             expectEstimateFailures = true;
-            createTable("CREATE TABLE %s (pk int PRIMARY KEY, a int)");
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, a int, b text)");
             createIndex("CREATE INDEX ON %s (a) USING 'sai'");
+            createIndex("CREATE INDEX ON %s (b) USING 'sai'");
             for (int i = 0; i < 100; i++)
-                execute("INSERT INTO %s (pk, a) VALUES (?, ?)", i, i);
+                execute("INSERT INTO %s (pk, a, b) VALUES (?, ?, ?)", i, i, "b" + i);
             flush();
 
             NetworkFileSystem storage = NetworkStorageProvider.fileSystem();
@@ -135,7 +139,10 @@ public class TermsDistributionNetworkStorageTest
             try
             {
                 assertThat(execute("SELECT pk FROM %s WHERE a < 10").size()).isEqualTo(10);
-                assertThat(estimateFailures(getCurrentColumnFamilyStore())).isPositive();
+                long failures = estimateFailures(getCurrentColumnFamilyStore());
+                assertThat(failures).isPositive();
+                assertThat(execute("SELECT pk FROM %s WHERE b IN ('b1', 'b2', 'b3')").size()).isEqualTo(3);
+                assertThat(estimateFailures(getCurrentColumnFamilyStore())).isGreaterThan(failures);
             }
             finally
             {
