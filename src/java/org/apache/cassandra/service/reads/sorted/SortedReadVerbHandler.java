@@ -18,6 +18,7 @@ package org.apache.cassandra.service.reads.sorted;
 import java.io.IOException;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -30,6 +31,7 @@ import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.Throwables;
 
@@ -46,6 +48,7 @@ public final class SortedReadVerbHandler implements IVerbHandler<ReadCommand>
     {
         private final Pair<InetAddressAndPort, Long> page;
         private final SortedReadCommand command;
+        private volatile Runnable endWait = () -> {};
 
         private Running(Pair<InetAddressAndPort, Long> page, SortedReadCommand command)
         {
@@ -72,11 +75,37 @@ public final class SortedReadVerbHandler implements IVerbHandler<ReadCommand>
         SortedReadCommand command = (SortedReadCommand) message.payload;
         Running read = new Running(Pair.create(message.from(), command.page()), command);
         running.add(read);
+        // looked up after the read was added, so that no stop comes between
+        if (stopped.getIfPresent(read.page) != null)
+        {
+            running.remove(read);
+            return;
+        }
+        int slots = command.slots();
+        if (slots == 0)
+        {
+            run(read, message);
+            return;
+        }
+
+        Supplier<Void> search = () -> {
+            run(read, message);
+            return null;
+        };
+        RankedReads.instance.submit(new SearchOfCommand(command, message.expiresAtNanos()), slots, command.mayRefuse(), search, endWait -> read.endWait = endWait)
+                            .addCallback(done -> {}, failure -> {
+                                running.remove(read);
+                                if (!command.isStopped())
+                                    MessagingService.instance().inboundSink.fail(message.header, failure);
+                            });
+    }
+
+    private void run(Running read, Message<ReadCommand> message)
+    {
+        SortedReadCommand command = read.command;
         try
         {
-            // looked up after the read was added, so that no stop comes between
-            if (stopped.getIfPresent(read.page) == null)
-                ReadCommandVerbHandler.instance.doVerb(message);
+            ReadCommandVerbHandler.instance.doVerb(message);
         }
         catch (RuntimeException e)
         {
@@ -97,7 +126,10 @@ public final class SortedReadVerbHandler implements IVerbHandler<ReadCommand>
         for (Running read : running)
         {
             if (read.page.equals(ended))
+            {
                 read.command.stop();
+                read.endWait.run();
+            }
         }
     }
 }

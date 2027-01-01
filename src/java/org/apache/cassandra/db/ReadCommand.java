@@ -2038,7 +2038,7 @@ public abstract class ReadCommand extends AbstractReadQuery
     }
 
     @Nullable
-    private ReadCommandExecutionInfo setupExecutionInfo(Index.Searcher searcher)
+    ReadCommandExecutionInfo setupExecutionInfo(Index.Searcher searcher)
     {
         // if we have a searcher, it may use its own custom execution info instead of the generic one
         if (searcher != null)
