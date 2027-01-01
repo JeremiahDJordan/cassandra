@@ -45,6 +45,15 @@ public interface ReadQuery
      */
     static ReadQuery empty(final TableMetadata metadata, DataLimits limits)
     {
+        return empty(metadata, limits, RowFilter.REJECT_ALL); // filters out all rows, so no rows are returned
+    }
+
+    /**
+     * @param rowFilter that of the query, which can tell what the client gets beside the rows
+     * @return a read query that returns no rows
+     */
+    static ReadQuery empty(final TableMetadata metadata, DataLimits limits, RowFilter rowFilter)
+    {
         return new ReadQuery()
         {
             public TableMetadata metadata()
@@ -116,7 +125,7 @@ public interface ReadQuery
             @Override
             public RowFilter rowFilter()
             {
-                return RowFilter.REJECT_ALL; // filters out all rows, so no rows are returned
+                return rowFilter;
             }
 
             @Override

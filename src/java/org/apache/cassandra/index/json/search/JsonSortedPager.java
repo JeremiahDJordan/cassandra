@@ -126,7 +126,7 @@ public final class JsonSortedPager extends SortedReadPager
         this.ofCounts = ofCounts;
         this.partitions = partitions;
         this.expression = AbstractJsonIndex.expression(ofCounts);
-        this.search = expression.query().sort().search();
+        this.search = expression.query().sort() == null ? null : expression.query().sort().search();
         if (partitions == null && expression.keyColumns() != null && expression.keyColumns().first() != null && expression.conditions().restriction() == null)
         {
             if (expression.keyColumns().first().isPartitionKey())
@@ -175,6 +175,12 @@ public final class JsonSortedPager extends SortedReadPager
     {
         // the counts before the hits have the time of a range read, also for named partitions
         return wantsTotal() ? DatabaseDescriptor.getAggregationRpcTimeout(NANOSECONDS) : ofCounts.getTimeout(NANOSECONDS);
+    }
+
+    @Override
+    protected boolean wantsTotal()
+    {
+        return expression.query().tracksTotal();
     }
 
     @Override
@@ -328,7 +334,8 @@ public final class JsonSortedPager extends SortedReadPager
     @Nullable
     private Boolean readRowsOfOtherWords(Page page, int rows)
     {
-        long timeoutNanos = timeoutNanos();
+        // that of the page can be longer than the client waits
+        long timeoutNanos = ofCounts.getTimeout(NANOSECONDS);
         if (otherWords == OtherWords.TOO_MANY || approxTime.now() > page.deadline - timeoutNanos / 2)
             return null;
         boolean isFirst = otherWords == OtherWords.LATER;

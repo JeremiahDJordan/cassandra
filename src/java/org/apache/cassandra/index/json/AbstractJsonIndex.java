@@ -93,6 +93,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.service.reads.sorted.SortedOrder;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.transport.Dispatcher;
@@ -433,6 +434,15 @@ public abstract class AbstractJsonIndex implements Index
                                                 int limit, SearchLimit work);
 
     /**
+     * @param query without an order, over all tokens
+     * @param ranges of the search, sorted and without overlaps
+     * @param after the key that the rows come after, {@code null} for all in the ranges
+     * @param work of the rows that are read
+     */
+    public abstract UnorderedSearch unorderedSearch(PartitionRangeReadCommand query, List<AbstractBounds<PartitionPosition>> ranges, @Nullable RowKey after,
+                                                    ReadExecutionController controller, PageLimit work);
+
+    /**
      * The filter can be one that no document matches, as when a query names nothing but keys. Then there are none here, and an index that has no condition for
      * it must not take it for every document.
      *
@@ -692,6 +702,11 @@ public abstract class AbstractJsonIndex implements Index
         return OptionalLong.empty();
     }
 
+    private static boolean hasOwnPager(JsonExpression expression)
+    {
+        return expression.isOrdered() || expression.tracksTotal();
+    }
+
     private final class JsonQueryPlan extends SingletonIndexQueryPlan implements CountingQueryPlan
     {
         private JsonQueryPlan(RowFilter filter)
@@ -726,12 +741,12 @@ public abstract class AbstractJsonIndex implements Index
         }
 
         /**
-         * A search with an order has a pager of its own.
+         * A search with an order or with the number of all matches has a pager of its own.
          */
         @Override
         public boolean supportsMultiRangeReadCommand()
         {
-            return ((JsonExpression) postIndexQueryFilter().customExpression).query().sort() == null;
+            return !hasOwnPager((JsonExpression) postIndexQueryFilter().customExpression);
         }
 
         @Override
@@ -755,13 +770,13 @@ public abstract class AbstractJsonIndex implements Index
         @Override
         public QueryPager pagerFor(PartitionRangeReadCommand command, @Nullable PagingState state)
         {
-            return expression(command).query().sort() == null ? null : new JsonSortedPager(command, state);
+            return hasOwnPager(expression(command)) ? new JsonSortedPager(command, state) : null;
         }
 
         @Override
         public QueryPager pagerFor(SinglePartitionReadCommand.Group group, @Nullable PagingState state)
         {
-            return expression(group.queries.get(0)).query().sort() == null ? null : new JsonSortedPager(group, state);
+            return hasOwnPager(expression(group.queries.get(0))) ? new JsonSortedPager(group, state) : null;
         }
 
         @Override

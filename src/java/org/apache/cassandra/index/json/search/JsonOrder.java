@@ -145,9 +145,9 @@ public final class JsonOrder implements SortedOrder
     public void validate(SortedPlace place)
     {
         SortOrder sort = expression.query().sort();
-        if (sort.isCompound())
+        if (sort != null && sort.isCompound())
             sort.split(place.sortKey);
-        if (place.sortKey.length == 0 || sort.search() != null && !isScore(place.sortKey))
+        if ((sort == null) != (place.sortKey.length == 0) || sort != null && sort.search() != null && !isScore(place.sortKey))
             throw new IllegalArgumentException("No row of the query has this place");
         expression.table().comparator.validate(place.key.clustering(expression.table().comparator));
     }
@@ -173,7 +173,7 @@ public final class JsonOrder implements SortedOrder
     public int slots()
     {
         SortOrder sort = expression.query().sort();
-        if (sort.search() == null)
+        if (sort == null || sort.search() == null)
             return 0;
         RankedText ranked = expression.rankedText();
         // it fails when it begins

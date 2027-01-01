@@ -31,7 +31,9 @@ import com.google.common.annotations.VisibleForTesting;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.Row;
@@ -40,6 +42,7 @@ import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.SortedEntries;
+import org.apache.cassandra.index.json.UnorderedSearch;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -148,7 +151,7 @@ final class NarrowSearch
      */
     static boolean isPossible(JsonExpression expression, boolean namesPartitions)
     {
-        TextQuery search = expression.query().sort().search();
+        TextQuery search = expression.query().sort() == null ? null : expression.query().sort().search();
         return search != null && search.hasPatterns() && (namesPartitions || expression.query().filter().kind() != Filter.Kind.EVERY_DOCUMENT);
     }
 
@@ -297,6 +300,13 @@ final class NarrowSearch
                 // there are none when the search has failed after this one
                 if (entries != null)
                     entries.rejected(entry, partitionDeletion, row);
+            }
+
+            @Override
+            @Nullable
+            public UnorderedSearch matches(PartitionRangeReadCommand query, ReadExecutionController controller, PageLimit work)
+            {
+                return entries == null ? null : entries.matches(query, controller, work);
             }
 
             @Override

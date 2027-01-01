@@ -707,6 +707,28 @@ SELECT count(*) FROM books WHERE doc.tags = 'walk';
 -- 2
 ----
 
+=== Rows and the number of all matches
+
+`"track_total_hits": true` in an OpenSearch search gives the rows and the exact number of all matches in one request.
+The number is under the key `total_hits` in the custom payload of the response, as a `bigint`.
+It is the one of `count(*)` with the same search, whatever `LIMIT` and the page size are.
+
+[source,cql]
+----
+SELECT id FROM books WHERE expr(books_by_doc, '{"query": {"range": {"price": {"lt": 30}}}, "sort": [{"price": "asc"}], "track_total_hits": true}') LIMIT 2;
+-- odd, walk (total_hits: 3)
+----
+
+Only the first page of a result has the number.
+Without the option, or with `false`, nothing is counted. A number in place of `true` is refused.
+Rows and number come from the same files and memtables of a replica, but rows that are written during the request can be in one and not in the other.
+
+* The option needs the consistency level `ONE`, `LOCAL_ONE`, or `NODE_LOCAL`, and native protocol v4 or later.
+* It is refused with `knn`, `ORDER BY ... ANN OF`, aggregates such as `count(*)`, `GROUP BY`, `DISTINCT`, and `PER PARTITION LIMIT`.
+* The query has the time of `aggregation_request_timeout`, but not more than `native_transport_timeout`. It fails if the number can't be found in this time.
+* `FACET BY` can be used with it.
+* A search of several named partitions without a sort gives them in the order of their tokens, and without the option in the order of their keys.
+
 === Facets
 
 `SELECT FACET(...)` and `FACET BY` count table columns over rows filtered by a JSON index.
@@ -734,7 +756,7 @@ Unsupported clauses or options fail with their path in the JSON value.
 
 === OpenSearch language
 
-Top-level keys are `"query"` and `"sort"` (plus `"track_scores": false`).
+Top-level keys are `"query"`, `"sort"`, and `"track_total_hits"` (plus `"track_scores": false`).
 Every query clause also accepts `_name` and `boost` of `1`.
 
 [cols="2,3,1,3",options="header"]

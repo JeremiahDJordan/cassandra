@@ -21,7 +21,10 @@ import java.util.Iterator;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
 
 /**
@@ -89,6 +92,19 @@ public interface SortedEntries extends AutoCloseable
      * @param row {@code null} when there is only a deletion, or nothing
      */
     void rejected(Entry entry, DeletionTime partitionDeletion, @Nullable Row row);
+
+    /**
+     * To be called before {@link #close}, which the other search doesn't outlive.
+     *
+     * @param query that finds the same rows, without an order and over all tokens
+     * @param work of the rows that are read
+     * @return a search of all rows that match in the view that these entries are from, {@code null} if they have none open
+     */
+    @Nullable
+    default UnorderedSearch matches(PartitionRangeReadCommand query, ReadExecutionController controller, PageLimit work)
+    {
+        return null;
+    }
 
     @Override
     void close();

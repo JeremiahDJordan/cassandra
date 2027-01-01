@@ -158,6 +158,14 @@ public final class PageLimit implements SearchLimit, RankedReads.Work
         return work;
     }
 
+    /**
+     * For a search that reads all rows that match, however many they are. Only its time ends it.
+     */
+    static PageLimit ofAllRows(long expiresAtNanos)
+    {
+        return new PageLimit(expiresAtNanos, Long.MAX_VALUE, 0, Long.MAX_VALUE, 1, 1, Integer.MAX_VALUE, "");
+    }
+
     static PageLimit ofOtherWords(long expiresAtNanos, long usedSteps, int maxOpenLists)
     {
         return new PageLimit(expiresAtNanos, approxTime.now(), usedSteps, 1, PART_OF_OTHER_WORDS, maxOpenLists);

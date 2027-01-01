@@ -32,6 +32,7 @@ import com.google.common.base.Throwables;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
@@ -47,6 +48,7 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.SortedEntries;
+import org.apache.cassandra.index.json.UnorderedSearch;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.io.FSReadError;
@@ -58,6 +60,7 @@ import org.apache.cassandra.service.reads.sorted.PlacedRows;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.tracing.Tracing;
+import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.Closeable;
 
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
@@ -107,7 +110,49 @@ public final class JsonSortedSearcher implements Index.Searcher
     @Override
     public UnfilteredPartitionIterator search(ReadExecutionController executionController)
     {
-        return new Rows();
+        return order.expression.query().sort() == null ? new RowsWithoutOrder(executionController) : new Rows(executionController);
+    }
+
+    /**
+     * @return the limit for all rows of the answer and of its total, however many they are
+     */
+    private PageLimit ofAllRows()
+    {
+        return PageLimit.ofAllRows(work.expiresAtNanos).stoppedBy(command::isStopped);
+    }
+
+    private PageLimit ofLists()
+    {
+        return PageLimit.ofCount(work.expiresAtNanos, 0).stoppedBy(command::isStopped);
+    }
+
+    private List<AbstractBounds<PartitionPosition>> ranges()
+    {
+        List<AbstractBounds<PartitionPosition>> ranges = new ArrayList<>();
+        for (DataRange range : command.ranges())
+        {
+            if (command.replicatedRanges() == null)
+                ranges.add(range.keyRange());
+            else
+                ranges.addAll(command.replicatedRanges().within(range.keyRange()));
+        }
+        return ranges;
+    }
+
+    /**
+     * @return those of the ranges that can have rows of the filter
+     */
+    private List<AbstractBounds<PartitionPosition>> searched(List<AbstractBounds<PartitionPosition>> ranges)
+    {
+        return NamedPartitions.ofFilter(order.expression, command.metadata().partitioner, ranges);
+    }
+
+    private RuntimeException failure(Throwable t)
+    {
+        if (t instanceof IOException)
+            throw new FSReadError("Failed to read index " + index.getIndexMetadata().name, t);
+        Throwables.throwIfUnchecked(t);
+        return new RuntimeException(t);
     }
 
     /**
@@ -136,9 +181,11 @@ public final class JsonSortedSearcher implements Index.Searcher
         private boolean isEnd;
         private boolean isClosed;
         private SortedPlace place;
+        private final ReadExecutionController controller;
 
-        private Rows()
+        private Rows(ReadExecutionController controller)
         {
+            this.controller = controller;
             SortedEntries opened = null;
             try
             {
@@ -157,16 +204,9 @@ public final class JsonSortedSearcher implements Index.Searcher
 
         private SortedEntries entries() throws IOException
         {
-            List<AbstractBounds<PartitionPosition>> ranges = new ArrayList<>();
-            for (DataRange range : command.ranges())
-            {
-                if (command.replicatedRanges() == null)
-                    ranges.add(range.keyRange());
-                else
-                    ranges.addAll(command.replicatedRanges().within(range.keyRange()));
-            }
+            List<AbstractBounds<PartitionPosition>> ranges = ranges();
             NarrowSearch narrow = new NarrowSearch(index, command, order.expression, work);
-            List<AbstractBounds<PartitionPosition>> searched = NamedPartitions.ofFilter(order.expression, metadata().partitioner, ranges);
+            List<AbstractBounds<PartitionPosition>> searched = searched(ranges);
             if (searched.isEmpty())
                 return SortedEntries.of(Collections.emptyIterator());
             boolean isFiltered = order.fewRows != NarrowSearch.NOT_FEW;
@@ -174,14 +214,6 @@ public final class JsonSortedSearcher implements Index.Searcher
             if (fewRows != NarrowSearch.NOT_FEW)
                 return narrow.entries(fewRows, searched, command.after(), command.rowLimit(), isFiltered);
             return index.sortedEntries(order.expression, searched, command.after(), command.rowLimit(), work);
-        }
-
-        private RuntimeException failure(Throwable t)
-        {
-            if (t instanceof IOException)
-                throw new FSReadError("Failed to read index " + index.getIndexMetadata().name, t);
-            Throwables.throwIfUnchecked(t);
-            return new RuntimeException(t);
         }
 
         @Override
@@ -250,6 +282,32 @@ public final class JsonSortedSearcher implements Index.Searcher
         }
 
         @Override
+        public long[] totals()
+        {
+            // the hits can lack rows that match, with other words than the best ones or where a value has expired
+            List<AbstractBounds<PartitionPosition>> searched = searched(ranges());
+            if (searched.isEmpty())
+                return new FoundRows.Counter(command).counts;
+
+            PageLimit all = ofAllRows();
+            PageLimit ofLists = ofLists();
+            all.countIn(counted);
+            ofLists.countIn(counted);
+            PartitionRangeReadCommand query = FoundRows.query(index, command);
+            UnorderedSearch search = entries.matches(query, controller, all);
+            if (search == null)
+                search = index.unorderedSearch(query, searched, null, controller, all);
+            try (FoundRows found = new FoundRows(command, query, search, all))
+            {
+                return found.totals(ofLists);
+            }
+            catch (IOException e)
+            {
+                throw failure(e);
+            }
+        }
+
+        @Override
         public void close()
         {
             if (isClosed)
@@ -282,6 +340,141 @@ public final class JsonSortedSearcher implements Index.Searcher
                 // the limit ends the search, and this is for the log
                 command.isAborted();
                 index.onSearchEnd(work.counts(started));
+            }
+        }
+    }
+
+    /**
+     * The rows of a query without an order, whose place is their key.
+     */
+    private final class RowsWithoutOrder extends AbstractUnfilteredPartitionIterator implements PlacedRows
+    {
+        private final long started = nanoTime();
+        private final PageLimit all = ofAllRows();
+        private final CountedRows counted = all.countIn(new CountedRows(command, () -> all.countRowsRead(1)));
+        /** {@code null} if the filter names no key in the ranges. */
+        @Nullable
+        private final FoundRows found;
+        private SortedPlace place;
+        private int given;
+        private boolean hasNext;
+        private boolean isEnd;
+        private boolean isClosed;
+
+        private RowsWithoutOrder(ReadExecutionController controller)
+        {
+            try
+            {
+                counted.begin();
+                List<AbstractBounds<PartitionPosition>> searched = searched(ranges());
+                if (searched.isEmpty())
+                {
+                    found = null;
+                    return;
+                }
+                PartitionRangeReadCommand query = FoundRows.query(index, command);
+                RowKey after = command.after() == null ? null : command.after().key;
+                found = new FoundRows(command, query, index.unorderedSearch(query, searched, after, controller, all), all);
+            }
+            catch (Throwable t)
+            {
+                end();
+                throw failure(t);
+            }
+        }
+
+        @Override
+        public TableMetadata metadata()
+        {
+            return command.metadata();
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            if (!hasNext && !isEnd)
+            {
+                try
+                {
+                    hasNext = found != null && found.next();
+                }
+                catch (IOException e)
+                {
+                    throw failure(e);
+                }
+                isEnd = !hasNext;
+            }
+            return hasNext;
+        }
+
+        @Override
+        public UnfilteredRowIterator next()
+        {
+            if (!hasNext())
+                throw new NoSuchElementException();
+            hasNext = false;
+            given++;
+            place = new SortedPlace(ByteArrayUtil.EMPTY_BYTE_ARRAY, RowKey.of(found.partition.partitionKey(), found.row.clustering(), metadata().comparator));
+            return command.withRow(found.partition, found.row);
+        }
+
+        @Override
+        public SortedPlace place()
+        {
+            return place;
+        }
+
+        @Override
+        public long rowsLeftOut()
+        {
+            return all.rowsRead() - given;
+        }
+
+        @Override
+        public long[] totals()
+        {
+            if (found == null)
+                return new FoundRows.Counter(command).counts;
+            PageLimit ofLists = ofLists();
+            ofLists.countIn(counted);
+            try
+            {
+                return isEnd ? found.given() : found.totals(ofLists);
+            }
+            catch (IOException e)
+            {
+                throw failure(e);
+            }
+        }
+
+        @Override
+        public void close()
+        {
+            if (isClosed)
+                return;
+            isClosed = true;
+            try
+            {
+                if (found != null)
+                    found.close();
+            }
+            finally
+            {
+                end();
+            }
+        }
+
+        private void end()
+        {
+            try
+            {
+                counted.close();
+            }
+            finally
+            {
+                all.countRowsFound(given);
+                command.isAborted();
+                index.onSearchEnd(all.counts(started));
             }
         }
     }
