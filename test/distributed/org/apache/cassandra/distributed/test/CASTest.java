@@ -88,6 +88,31 @@ public class CASTest extends TestBaseImpl
     }
 
     @Test
+    public void testBatchDeletingWrittenRows() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.create(3)))
+        {
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+
+            assertBatchDeletingWrittenRow(cluster, 1, "");
+            assertBatchDeletingWrittenRow(cluster, 2, " AND ck >= 2", row(2, 1, 1));
+            assertBatchDeletingWrittenRow(cluster, 3, " AND ck = 2", row(3, 1, 1));
+        }
+    }
+
+    private static void assertBatchDeletingWrittenRow(Cluster cluster, int pk, String restrictions, Object[]... expected)
+    {
+        cluster.coordinator(1).execute("INSERT INTO " + KEYSPACE + ".tbl (pk, ck, v) VALUES (?, 1, 1) IF NOT EXISTS", ConsistencyLevel.QUORUM, pk);
+        assertRows(cluster.coordinator(1).execute("BEGIN BATCH " +
+                                                  "DELETE FROM " + KEYSPACE + ".tbl WHERE pk = ?" + restrictions + "; " +
+                                                  "INSERT INTO " + KEYSPACE + ".tbl (pk, ck, v) VALUES (?, 2, 2) IF NOT EXISTS; " +
+                                                  "APPLY BATCH", ConsistencyLevel.QUORUM, pk, pk),
+                   row(true));
+        assertRows(cluster.coordinator(1).execute("SELECT * FROM " + KEYSPACE + ".tbl WHERE pk = ?", ConsistencyLevel.SERIAL, pk),
+                   expected);
+    }
+
+    @Test
     public void incompletePrepare() throws Throwable
     {
         try (Cluster cluster = init(Cluster.create(3, config -> config.set("write_request_timeout_in_ms", REQUEST_TIMEOUT)
