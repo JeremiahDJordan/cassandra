@@ -185,7 +185,7 @@ final class LimitedWords implements Words
     public boolean next() throws IOException
     {
         boolean hasNext = words.next();
-        steps.add(hasNext ? SearchSteps.walked(words.word().remaining()) : SearchSteps.MIN_WALKED);
+        steps.add(SearchSteps.wordsWalked(1, hasNext ? words.word().remaining() : 0));
         return hasNext && canGoOn();
     }
 
@@ -251,7 +251,7 @@ final class LimitedWords implements Words
             return canGoOn() && spendSteps.test(more);
         });
         if (hasMatch)
-            steps.add(SearchSteps.walked(words.word().remaining()));
+            steps.add(SearchSteps.wordsWalked(1, words.word().remaining()));
         return hasMatch && canGoOn();
     }
 
@@ -264,7 +264,7 @@ final class LimitedWords implements Words
             steps.add(more);
             return canGoOn() && spendSteps.test(more);
         });
-        steps.add(hasMatch ? SearchSteps.walked(words.word().remaining()) : SearchSteps.MIN_WALKED);
+        steps.add(SearchSteps.wordsWalked(1, hasMatch ? words.word().remaining() : 0));
         return hasMatch && canGoOn();
     }
 }

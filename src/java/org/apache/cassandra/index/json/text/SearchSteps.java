@@ -28,8 +28,12 @@ public final class SearchSteps
     public static final int RANKED_ENTRY = 10;
     /** Of a look at the best score of a block of entries, which may then be skipped, and of a jump over whole blocks. */
     public static final int BLOCK = 100;
-    /** Of a word or a key that is walked over: one for each byte, but not fewer than these. */
-    public static final int MIN_WALKED = 5;
+    /** Of a key that is walked over, besides one for each four of the bytes that it doesn't share with the key before. */
+    public static final int KEY_WALKED = 5;
+    /** Of a key that is left out because it shares a start with one that can't match. */
+    public static final int KEY_SKIPPED = 2;
+    /** Of a word that is walked over, besides one for each two of its bytes that are compared. */
+    public static final int WORD_WALKED = 2;
     /** Of a value in a range that is counted in a segment. */
     public static final int VALUE_COUNTED = 30;
     /** Of a value in a range that is walked over in a memtable. */
@@ -96,8 +100,19 @@ public final class SearchSteps
         return LOOKUP + lookedUp(keys, LOOKUP_IN_ORDER);
     }
 
+    /**
+     * @param bytes of a key that are compared
+     */
     public static int walked(int bytes)
     {
-        return Math.max(MIN_WALKED, bytes);
+        return KEY_WALKED + bytes / 4;
+    }
+
+    /**
+     * @param bytes of the words that are compared
+     */
+    public static int wordsWalked(int words, int bytes)
+    {
+        return words * WORD_WALKED + bytes / 2;
     }
 }

@@ -810,7 +810,7 @@ public final class TextStatistics
      */
     private static long stepsOf(long words, long rowsOfRare)
     {
-        return 2 * (words * (SearchSteps.MIN_WALKED + SearchSteps.MATCH) + rowsOfRare * SearchSteps.RANKED_ENTRY);
+        return 2 * (words * (SearchSteps.WORD_WALKED + SearchSteps.MATCH) + rowsOfRare * SearchSteps.RANKED_ENTRY);
     }
 
     /**

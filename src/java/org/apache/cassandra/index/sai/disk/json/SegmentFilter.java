@@ -23,11 +23,14 @@ import java.util.Arrays;
 import java.util.List;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.exceptions.QueryCancelledException;
+import org.apache.cassandra.index.json.search.RefusedSearchException;
 import org.apache.cassandra.index.json.text.RowFilter;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.disk.PostingList;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.util.FileUtils;
 
 /**
@@ -269,6 +272,10 @@ public final class SegmentFilter implements RowFilter, Closeable
         {
             // a search can have many small segments
             steps.finish();
+        }
+        catch (RefusedSearchException | AbortedOperationException | QueryCancelledException e)
+        {
+            // the search ends at its next step, or has for this reason
         }
         finally
         {

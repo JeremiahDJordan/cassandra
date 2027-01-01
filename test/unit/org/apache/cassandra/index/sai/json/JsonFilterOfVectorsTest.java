@@ -516,7 +516,7 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
             assertThatThrownBy(() -> executeNet("SELECT id FROM %s WHERE expr(" + index + ", '" + wide + "') ORDER BY embedding ANN OF " + java.util.Arrays.toString(query) + " LIMIT 10"))
                 .hasMessageContaining("The search on index " + index + " is too expensive.");
         }
-        try (WithProperties limited = new WithProperties().set(JSON_INDEX_SEARCH_STEP_LIMIT, 25_000))
+        try (WithProperties limited = new WithProperties().set(JSON_INDEX_SEARCH_STEP_LIMIT, 9_000))
         {
             assertThatThrownBy(() -> sessionNet().execute(String.format("SELECT id FROM %s.%s WHERE expr(%s, '{\"query\":{\"bool\":{\"filter\":{\"wildcard\":{\"name.keyword\":\"*word*\"}}}}}') ORDER BY embedding ANN OF %s LIMIT 10",
                                                               KEYSPACE, currentTable(), index, java.util.Arrays.toString(query))))

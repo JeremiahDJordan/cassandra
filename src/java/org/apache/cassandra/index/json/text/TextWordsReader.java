@@ -671,7 +671,7 @@ final class TextWordsReader implements Closeable
             }
             try
             {
-                for (boolean hasMatch = startMatching(pattern, canGoOn); hasMatch; hasMatch = canGoOn.test(walk.matchCount * SearchSteps.MIN_WALKED) && advanceMatchBlock(canGoOn))
+                for (boolean hasMatch = startMatching(pattern, canGoOn); hasMatch; hasMatch = canGoOn.test(walk.matchCount * SearchSteps.WORD_WALKED) && advanceMatchBlock(canGoOn))
                 {
                     int[] entries = walk.entryIndices;
                     for (int i = 0, end; i < walk.matchCount; i = end)
@@ -706,7 +706,7 @@ final class TextWordsReader implements Closeable
                     int to = found >= 0 ? found : ~found;
                     if (from < to)
                         collectRows(from, to, rows);
-                    hasBlock = canGoOn.test(SearchSteps.BLOCK + (to - from) * SearchSteps.MIN_WALKED) && to == view.entryCount && view.nextBlockStart < blocksEnd;
+                    hasBlock = canGoOn.test(SearchSteps.BLOCK + (to - from) * SearchSteps.WORD_WALKED) && to == view.entryCount && view.nextBlockStart < blocksEnd;
                     if (hasBlock)
                     {
                         currentBlockStart = view.nextBlockStart;
@@ -760,7 +760,7 @@ final class TextWordsReader implements Closeable
 
             if (walk == null)
                 walk = new PatternWalk();
-            walk.start(table);
+            walk.start(table, !pattern.isLengthLimited());
             if (numBlocks == 1)
             {
                 walk.blocks.reset();
@@ -772,7 +772,7 @@ final class TextWordsReader implements Closeable
                 try
                 {
                     if (!V10UpperTrie.collectAutomatonBlocks(tree, treeRoot, blocksEnd, numBlocks, path, pattern.prefix(), table,
-                                                             nodes -> spendSteps.test(nodes * SearchSteps.MIN_WALKED), walk.blocks))
+                                                             nodes -> spendSteps.test(nodes * SearchSteps.WORD_WALKED), walk.blocks))
                         return false;
                 }
                 finally
@@ -809,7 +809,7 @@ final class TextWordsReader implements Closeable
                 V10BlockCodec.readSectionAOnly(wordsCursor, blockStart, blocksEnd, null, MAX_ENTRIES_OF_BLOCK, view);
                 walk.sequentialNextBlock = view.nextBlockStart;
                 int scanSteps = (isSequential ? SearchSteps.BLOCK : SearchSteps.JUMP)
-                                + view.entryCount * SearchSteps.MIN_WALKED + view.secALen;
+                                + SearchSteps.wordsWalked(view.entryCount, walk.readsAllBytes ? view.secALen : 0);
                 if (!spendSteps.test(scanSteps))
                 {
                     view.clearBuffers();
@@ -842,12 +842,14 @@ final class TextWordsReader implements Closeable
         private int matchCount;
         private int matchPos;
         private V10UpperTrie.DfaLiveTable table;
+        private boolean readsAllBytes;
         private int nextBlockIdx;
         private long sequentialNextBlock;
 
-        private void start(V10UpperTrie.DfaLiveTable table)
+        private void start(V10UpperTrie.DfaLiveTable table, boolean readsAllBytes)
         {
             this.table = table;
+            this.readsAllBytes = readsAllBytes;
             nextBlockIdx = 0;
             sequentialNextBlock = -1L;
         }
