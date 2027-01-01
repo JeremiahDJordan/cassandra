@@ -50,6 +50,7 @@ import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.PathLookup;
 import org.apache.cassandra.index.json.model.TypedValueEncoder;
+import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.query.IdConditions;
 import org.apache.cassandra.index.json.query.IdType;
 import org.apache.cassandra.index.json.query.InvalidExpressionException;
@@ -199,6 +200,25 @@ public final class JsonExpression extends RowFilter.CustomExpression
         if (search == null || !rankedText.isOf(search))
             throw new InvalidRequestException("The weights of the words are not those of this search");
         return new JsonExpression(this, parsed(), rankedText.withPhrases(search));
+    }
+
+    /**
+     * @param ranked the search by score whose rows this expression finds too
+     * @return this expression with the terms that the search knows in place of its patterns
+     */
+    public JsonExpression withFoundWords(RankedText ranked)
+    {
+        Filter filter = query().filter().withFoundWords(ranked);
+        if (filter == query().filter())
+            return this;
+        try
+        {
+            return new JsonExpression(this, new Parsed(table, new IdConditions(query().withFilter(filter), idType), textPaths), rankedText);
+        }
+        catch (InvalidExpressionException e)
+        {
+            throw new InvalidRequestException(e.getMessage());
+        }
     }
 
     /**
