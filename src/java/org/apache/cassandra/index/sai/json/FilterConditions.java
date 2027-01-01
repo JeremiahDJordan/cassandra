@@ -18,7 +18,6 @@ package org.apache.cassandra.index.sai.json;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.BitSet;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -30,11 +29,9 @@ import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.query.Operator;
 import org.apache.cassandra.index.json.text.SearchLimit;
-import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentKeys;
-import org.apache.cassandra.service.reads.sorted.RowKey;
 
 /**
  * Turns a filter into conditions on the keys of a segment. All documents that match the filter match all conditions; others can too, so each
@@ -50,16 +47,7 @@ final class FilterConditions
     private boolean isComplete = true;
     @Nullable
     private DividedRows divided;
-    /** Without the divided rows. */
-    private List<SegmentCondition> ofParts = List.of();
-    @Nullable
-    private String place;
-    private List<String> missing = List.of();
     final List<SegmentCondition> conditions = new ArrayList<>();
-    /** So many keys can be looked up in the time of a read. */
-    static final int KEYS_FOR_A_READ = SearchSteps.ROW_READ / SearchSteps.LOOKUP_IN_ORDER;
-    /** How many keys a sorted or ranked search has looked up of rows that don't match. One that was read counts as several. */
-    long keysInVain;
 
     /**
      * @param patternPaths those that have the keys for patterns
@@ -233,70 +221,22 @@ final class FilterConditions
      *
      * @param place the path of a sort that has the place of a row from one of its parts, or {@code null}. A part whose value there doesn't match hasn't the place of a row that
      * does, so a condition on it holds for each part
-     * @param missing the paths without a value in all documents that match
+     * @param isInOrder whether some parts are ruled out as others give the place
      */
-    void addDividedRows(DividedRows divided, @Nullable String place, List<String> missing) throws IOException
+    void addDividedRows(DividedRows divided, @Nullable String place, boolean isInOrder) throws IOException
     {
         if (divided.isEmpty())
             return;
         this.divided = divided;
         isComplete = false;
-        if (conditions.isEmpty())
+        if (!conditions.isEmpty())
+        {
+            SegmentCondition canMatch = divided.canMatch();
+            conditions.replaceAll(condition -> place != null && condition.isAt(place) ? condition : SegmentCondition.union(List.of(condition, canMatch)));
+        }
+        else if (!isInOrder)
             return;
-        this.ofParts = new ArrayList<>(conditions);
-        this.place = place;
-        this.missing = missing;
-        addCandidates();
-    }
-
-    /**
-     * @return whether {@link #lookUpLeftOut} can save reads
-     */
-    boolean isAnyLeftOut()
-    {
-        return divided != null && divided.isAnyLeftOut(place);
-    }
-
-    /**
-     * Changes {@link #conditions} so that they rule out the divided rows that don't match, see {@link DividedRows#lookUpLeftOut}.
-     *
-     * @return whether they have changed
-     */
-    boolean lookUpLeftOut() throws IOException
-    {
-        if (!divided.lookUpLeftOut(ofParts))
-            return false;
-        conditions.clear();
-        conditions.addAll(ofParts);
-        addCandidates();
-        return true;
-    }
-
-    /**
-     * @return the places of the entries whose rows don't match for sure, as far as their parts tell
-     */
-    BitSet withoutMatch(List<BatchedEntries.Found> entries) throws IOException
-    {
-        return divided.withoutMatch(ofParts, entries);
-    }
-
-    /**
-     * @return false if the parts of the row tell that it doesn't match
-     */
-    boolean canMatch(RowKey key) throws IOException
-    {
-        return !isAnyLeftOut() || divided.canMatch(ofParts, key);
-    }
-
-    private void addCandidates() throws IOException
-    {
-        SegmentCondition candidates = divided.asCondition();
-        SegmentCondition leading = divided.leading();
-        conditions.replaceAll(condition -> condition == leading || place != null && condition.isAt(place) ? condition : SegmentCondition.union(List.of(condition, candidates)));
-        if (leading != null && !conditions.contains(leading))
-            conditions.add(0, leading);
-        for (String path : missing)
-            conditions.add(divided.withoutValue(path));
+        conditions.add(divided.isNotRuledOut());
     }
 
     private void addUnion(List<Filter> filters, Set<String> patternPaths, @Nullable JsonIndex merged, SearchLimit work, List<SegmentCondition> conditions)

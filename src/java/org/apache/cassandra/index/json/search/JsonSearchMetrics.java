@@ -17,7 +17,9 @@
 package org.apache.cassandra.index.json.search;
 
 import com.codahale.metrics.Counter;
+import com.codahale.metrics.Gauge;
 
+import org.apache.cassandra.index.sai.json.UpdatedRowsCache;
 import org.apache.cassandra.metrics.DefaultNameFactory;
 import org.apache.cassandra.metrics.MetricNameFactory;
 
@@ -48,6 +50,8 @@ public final class JsonSearchMetrics
 
     /** Entries that the cache of filters has thrown out for others. */
     public static final Counter evictedFilters = Metrics.counter(factory.createMetricName("EvictedFilters"));
+    /** What searches of updated rows keep for the next ones. */
+    public static final Gauge<Long> updatedRowsCacheBytes = Metrics.register(factory.createMetricName("UpdatedRowsCacheBytes"), UpdatedRowsCache::bytes);
 
     private JsonSearchMetrics()
     {

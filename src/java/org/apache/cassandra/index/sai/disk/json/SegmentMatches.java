@@ -661,6 +661,15 @@ final class SegmentMatches implements Closeable
     }
 
     /**
+     * @param others the only other ones that a row has to match
+     * @return whether to test the listed rows that this leaves out costs less than to mark all rows of a range
+     */
+    boolean leavesOutFewerRowsThan(SegmentMatches others)
+    {
+        return condition.kind == SegmentCondition.Kind.NOT && members.get(0).isRuns() && others.isRange() && members.get(0).count <= segment.documents() / 2;
+    }
+
+    /**
      * @return whether the rows can be taken off a count one by one
      */
     static boolean areFew(long rows, SegmentReader segment)
@@ -1081,12 +1090,7 @@ final class SegmentMatches implements Closeable
                 ownMarks = MatchingRows.emptied(ownMarks, words);
                 markDocuments(ownMarks, from, end);
                 marksOfOthers = MatchingRows.emptied(marksOfOthers, words);
-                for (int row = condition.rows.firstFrom(from); row < end; row = condition.rows.firstFrom(row))
-                {
-                    int next = Math.min(end, condition.rows.endOfRun(row));
-                    MatchingRows.markAll(marksOfOthers, row - from, next - from);
-                    row = next;
-                }
+                condition.rows.mark(marksOfOthers, from, end);
                 for (int i = 0; i < words; i++)
                     marks[i] |= ownMarks[i] & marksOfOthers[i];
                 return;
@@ -1557,7 +1561,7 @@ final class SegmentMatches implements Closeable
                 tested++;
                 return hasText(row);
             case ROWS:
-                return condition.rows.firstFrom(row) == row;
+                return condition.rows.contains(row);
             case ELEMENT_IN_RANGE:
             case KEPT:
                 return collected.contains(row);

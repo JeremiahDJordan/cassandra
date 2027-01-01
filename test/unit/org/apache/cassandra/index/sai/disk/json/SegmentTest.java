@@ -2105,7 +2105,7 @@ public class SegmentTest
         try (SegmentReader segment = segment(documents))
         {
             List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(documents.length), 0));
-            SegmentCondition listed = SegmentCondition.rows(Map.of(segment, () -> ListedRows.ofRuns(new int[]{ 1, 2, 3, 4, 250, 251 }, documents.length)), Map.of());
+            SegmentCondition listed = SegmentCondition.rows(Map.of(segment, () -> RowRuns.of(new int[]{ 1, 2, 3, 4, 250, 251 }, documents.length)), Map.of());
             for (SegmentCondition other : new SegmentCondition[]{ null, SegmentCondition.range("a", number(1000), true, null, false), SegmentCondition.anyOf("a", number(7)) })
             {
                 SegmentCondition union = SegmentCondition.union(other == null ? List.of(listed) : List.of(other, listed));
@@ -3182,7 +3182,7 @@ public class SegmentTest
         assertTrue(id != null);
         assertEquals(id, condition.get().id());
         // patterns are kept by an id of their own, and each member by its one, and listed rows aren't kept
-        Set<String> others = new HashSet<>(List.of("pattern", "grams", "isLeftToDocuments", "walked", "members", "rows", "listsBySegment", "rowsByShard"));
+        Set<String> others = new HashSet<>(List.of("pattern", "grams", "isLeftToDocuments", "walked", "members", "rows", "listsBySegment", "rowsByShard", "testsByShard"));
         // these don't change which rows of a segment are found
         others.addAll(List.of("work", "needsWholeValue", "isExact", "hasKnownDoubts", "wasSkipped", "id"));
         // the test of TextQuery looks at its definition

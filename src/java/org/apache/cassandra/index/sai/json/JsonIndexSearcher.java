@@ -22,7 +22,6 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -66,6 +65,7 @@ import org.apache.cassandra.index.sai.disk.json.MemorySearch;
 import org.apache.cassandra.index.sai.disk.json.PatternMatches;
 import org.apache.cassandra.index.sai.disk.json.RowSearch;
 import org.apache.cassandra.index.sai.disk.json.RowSet;
+import org.apache.cassandra.index.sai.disk.json.RowTest;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.index.sai.plan.QueryController;
@@ -230,7 +230,7 @@ final class JsonIndexSearcher implements Index.Searcher
         {
             super(cfs, command, executionController);
             this.view = view;
-            filterConditions = group.index.conditions(filter, view, null, Collections.emptyList(), ConditionChoice.Read.IN_NO_ORDER, 0, command.nowInSec(), work);
+            filterConditions = group.index.conditions(filter, view, null, command.nowInSec(), work);
             conditions = new ConditionChoice(view, lookedFor.apply(filterConditions), command.limits().count(), ConditionChoice.Read.IN_NO_ORDER, work);
             this.ranges = ranges;
             this.limit = limit;
@@ -278,7 +278,7 @@ final class JsonIndexSearcher implements Index.Searcher
             FilterConditions checked = conditions.looksUpAll() ? filterConditions : null;
             Entry entry = hits.next(checked);
             // the index doesn't know the conditions on the key
-            while (entry != null && !(expression.mayMatch(entry.key.partitionKey) && filterConditions.canMatch(entry.key)))
+            while (entry != null && !expression.mayMatch(entry.key.partitionKey))
                 entry = hits.next(checked);
             if (entry == null)
                 return null;
@@ -357,14 +357,15 @@ final class JsonIndexSearcher implements Index.Searcher
                     if (notWhole.length > 0)
                         add(new NotWholeHit(segment, notWhole));
                 }
+                List<SegmentCondition> tests = MemorySearch.tests(conditions);
                 for (int i = 0; i < view.shards().size(); i++)
                 {
                     JsonIndexView.Shard shard = view.shards().get(i);
                     if (!view.canHaveRowsIn(shard.documents.bounds) || after != null && shard.documents.bounds.right.compareTo(after.partitionKey) < 0)
                         continue;
                     MemorySearch.Shard searched = view.searchedShard(i);
-                    addBeforeFirst(new MemoryHit(shard.documents, true, () -> searched.rows(conditions, isCount, work).iterator()));
-                    addBeforeFirst(new MemoryHit(shard.documents, false, () -> RowSet.of(shard.notWhole()).iterator()));
+                    addBeforeFirst(new MemoryHit(shard.documents, true, () -> searched.rowsToTest(conditions, isCount, work).iterator(), tests.isEmpty() ? null : row -> searched.isLeftOut(tests, row)));
+                    addBeforeFirst(new MemoryHit(shard.documents, false, () -> RowSet.of(shard.notWhole()).iterator(), null));
                 }
                 // most segments don't have a rare value, and the page goes through all of them then
                 if (KeyLookups.count(conditions) * segments.size() <= MAX_LOOKUPS_AT_ONCE)
@@ -783,6 +784,8 @@ final class JsonIndexSearcher implements Index.Searcher
             private final MemtableDocuments.Shard shard;
             private final RowsOfShard search;
             private final boolean isWhole;
+            @Nullable
+            private final RowTest leftOut;
             private DecoratedKey current;
             /**
              * {@code null} before the search. They don't count towards the budget of the filters, as a page without an order isn't refused for the rows that it has to put in
@@ -794,8 +797,12 @@ final class JsonIndexSearcher implements Index.Searcher
             private int inOrder;
             private int next;
 
-            private MemoryHit(MemtableDocuments.Shard shard, boolean isWhole, RowsOfShard search)
+            /**
+             * @param leftOut those of the rows that aren't hits, looked at when it's their turn, {@code null} for none
+             */
+            private MemoryHit(MemtableDocuments.Shard shard, boolean isWhole, RowsOfShard search, @Nullable RowTest leftOut)
             {
+                this.leftOut = leftOut;
                 this.shard = shard;
                 this.isWhole = isWhole;
                 this.search = search;
@@ -814,12 +821,18 @@ final class JsonIndexSearcher implements Index.Searcher
             {
                 if (rows == null)
                     rows = inRange(search.rows());
-                if (next == rows.length)
-                    return false;
-                // a page may need few
-                if (next == inOrder)
-                    inOrder = shard.sortNext(rows, inOrder, Math.max(FIRST_IN_ORDER, 3 * inOrder));
-                current = shard.key(rows[next++]);
+                int row;
+                do
+                {
+                    if (next == rows.length)
+                        return false;
+                    // a page may need few
+                    if (next == inOrder)
+                        inOrder = shard.sortNext(rows, inOrder, Math.max(FIRST_IN_ORDER, 3 * inOrder));
+                    row = rows[next++];
+                }
+                while (leftOut != null && leftOut.contains(row));
+                current = shard.key(row);
                 token = current.getToken().getLongValue();
                 key = current.getKey();
                 clustering = shard.clusteringBytes(rows[next - 1]);

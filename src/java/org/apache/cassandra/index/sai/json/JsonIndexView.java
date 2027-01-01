@@ -74,7 +74,6 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
 import org.apache.lucene.util.SparseFixedBitSet;
 
-
 /**
  * The segments of the sstables and memtables of one moment. They are open until the view is closed. For one thread.
  * <p>
@@ -90,15 +89,13 @@ final class JsonIndexView implements Closeable
         NO_PREFETCH,
         /** The same for a comparison in the background, which can come while a build has some of the segments still to do. */
         COMPARISON,
-        /** The same without memtables, for work in the background that can take long. Their memory couldn't be freed until it ends. */
-        SSTABLES_ONLY,
         /** Whole-index word reads that never check replaced rows or value indexes. */
         TEXTS_ONLY;
 
         /** Only a search starts the build of a segment that is missing or the comparison of the segments, and waits for that. */
         boolean isOfSearch()
         {
-            return this != COMPARISON && this != SSTABLES_ONLY;
+            return this != COMPARISON;
         }
     }
 
@@ -125,6 +122,7 @@ final class JsonIndexView implements Closeable
     private ComparedRows dividedRows;
     @Nullable
     private SharedRows<SSTableSegment>.View sharedRows;
+    private boolean canShareWithOthers;
     /** If it isn't that of the snapshot. */
     @Nullable
     private SharedRows<SSTableSegment>.View ownSharedRows;
@@ -279,6 +277,7 @@ final class JsonIndexView implements Closeable
         for (Segment segment : segments)
             searched.add(segment.segment);
         sharedRows = snapshot.shared(group.segments, searched);
+        canShareWithOthers = sharedRows != null && !snapshot.covers(fragment.sstables);
         if (sharedRows != null)
             return true;
         // those that this search needs can be compared already
@@ -334,6 +333,14 @@ final class JsonIndexView implements Closeable
     SharedRows<SSTableSegment>.View sharedRows()
     {
         return sharedRows;
+    }
+
+    /**
+     * @return whether {@link #sharedRows} can have rows that are only shared with SSTables that came after those of this view
+     */
+    boolean canShareWithOthers()
+    {
+        return canShareWithOthers;
     }
 
     /** During a switch the old memtable can still have writes in flight. */
@@ -720,29 +727,6 @@ final class JsonIndexView implements Closeable
         return ranges;
     }
 
-    void findSkippedParts()
-    {
-        group.findSkippedParts();
-    }
-
-    /**
-     * When an sstable is dropped, the lists go after it has left the table and before its segment does. A search that has the segment without the sstable can have lists that count
-     * on its values. The sources of a compaction are in a view for longer.
-     *
-     * @return {@code null} if there are none, or none for this view
-     */
-    @Nullable
-    PartsWithoutPlace.Lists lists(PartsWithoutPlace parts)
-    {
-        PartsWithoutPlace.Lists lists = parts.lists();
-        return lists == null || !snapshot.covers(fragment.sstables) ? null : lists;
-    }
-
-    PartsWithoutPlace.Cache withoutPlace()
-    {
-        return group.withoutPlace;
-    }
-
     /**
      * @param others ascending, as the rows
      */
@@ -937,6 +921,11 @@ final class JsonIndexView implements Closeable
         int find(RowKey key) throws IOException;
 
         long timestamp(int row) throws IOException;
+
+        /**
+         * @return the least write time of anything that the source has of the row
+         */
+        long oldestTimestamp(int row) throws IOException;
 
         long hash(int row) throws IOException;
 
@@ -1310,6 +1299,12 @@ final class JsonIndexView implements Closeable
             return keys.timestamp(row);
         }
 
+        @Override
+        public long oldestTimestamp(int row) throws IOException
+        {
+            return keys.oldestTimestamp(row);
+        }
+
         long minTimestamp()
         {
             return sstable == null ? Long.MIN_VALUE : sstable.getMinTimestamp();
@@ -1545,6 +1540,12 @@ final class JsonIndexView implements Closeable
         public long timestamp(int row)
         {
             return documents.timestamp(row);
+        }
+
+        @Override
+        public long oldestTimestamp(int row)
+        {
+            return documents.oldestTimestamp(row);
         }
 
         VersionPairs.InMemory comparison(Source other, Object key)

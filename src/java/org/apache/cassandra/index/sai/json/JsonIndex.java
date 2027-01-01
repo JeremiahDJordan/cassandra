@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.json;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -34,6 +35,7 @@ import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.CassandraWriteContext;
 import org.apache.cassandra.db.Clustering;
@@ -75,7 +77,6 @@ import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.query.ArrayWays;
 import org.apache.cassandra.index.json.query.Filter;
-import org.apache.cassandra.index.json.query.Operator;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.PageLimit;
@@ -93,6 +94,7 @@ import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.index.sai.disk.json.KeyedRows;
 import org.apache.cassandra.index.sai.disk.json.PreparedDocument;
+import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.plan.KeyFilter;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.transactions.IndexTransaction;
@@ -303,13 +305,72 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     }
 
     /**
-     * @param place as {@link FilterConditions#addDividedRows}
-     * @param columnsOfPlace as for {@link DividedRows}
-     * @param read as for {@link DividedRows}
-     * @param wanted as for {@link DividedRows}
+     * @return the columns with the values that give the place of a row in an order if several parts of it can each have some of them, otherwise {@code null}
+     */
+    @Nullable
+    List<String> columnsInParts(SortOrder sort)
+    {
+        if (!documents.areMerged())
+            return null;
+        if (sort.search() != null)
+            return columnsOfTexts(sort.search());
+        List<String> columns = new ArrayList<>();
+        boolean isDivisible = false;
+        int values = 0;
+        for (SortOrder.Field field : sort.isByPath() ? sort.fields() : List.<SortOrder.Field>of())
+        {
+            List<String> segments = EscapedPaths.split(field.path);
+            // each part has the key
+            if (isKeyColumn(segments.get(0)))
+                continue;
+            values++;
+            String column = EscapedPaths.join(segments.subList(0, 1));
+            if (!columns.contains(column))
+                columns.add(column);
+            isDivisible |= documents.isDivisible(segments);
+        }
+        return isDivisible || values > 1 ? columns : null;
+    }
+
+    private boolean isKeyColumn(String name)
+    {
+        return baseCfs.metadata().getColumn(ColumnIdentifier.getInterned(name, true)).isPrimaryKeyColumn();
+    }
+
+    /**
+     * @return {@code null} if only the key gives the place of a row
+     */
+    @Nullable
+    private WholeRows.Place placeOf(SortOrder sort, JsonIndexView view, SearchLimit work)
+    {
+        List<String> inParts = columnsInParts(sort);
+        if (inParts != null)
+            inParts.removeIf(view::isKeyColumn);
+        if (sort.search() != null)
+        {
+            TextQuery words = sort.search().ofAnyWord();
+            List<String> columns = new ArrayList<>(columnsOfPlace(sort, view));
+            return columns.isEmpty() ? null : new WholeRows.Place(columns, inParts, true, words == null ? null : SegmentCondition.text(words, work));
+        }
+        // a search by the first value finds the others
+        boolean isByFirst = inParts != null && pathOfPlace(sort) != null;
+        List<String> paths = new ArrayList<>();
+        for (SortOrder.Field field : sort.isByPath() ? sort.fields() : List.<SortOrder.Field>of())
+        {
+            boolean isKey = isKeyColumn(EscapedPaths.split(field.path).get(0));
+            if (!isKey)
+                paths.add(field.path);
+            if (isByFirst && !isKey)
+                break;
+        }
+        return paths.isEmpty() ? null : new WholeRows.Place(paths, inParts, !isByFirst, null);
+    }
+
+    /**
+     * @param sort {@code null} for a search in no order
      * @return the conditions of a search in the segments, with the divided rows of the view if there are some
      */
-    FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable String place, Collection<String> columnsOfPlace, @Nullable ConditionChoice.Read read, int wanted, long nowInSec, SearchLimit work) throws IOException
+    FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable SortOrder sort, long nowInSec, SearchLimit work) throws IOException
     {
         filter = withWays(filter, view, work);
         FilterConditions conditions = new FilterConditions(filter, setOfPatternPaths, documents.areMerged() ? this : null, work);
@@ -318,11 +379,10 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             conditions.conditions.replaceAll(condition -> condition.orExpired(textPaths(), nowInSec, work));
         if (view.dividedRows() != null)
         {
-            // another part can have a value there that has expired
-            List<String> missing = canBeExpired ? List.of() : missingPaths(filter);
-            // which of the divided rows have a value there is looked up for those that can match
-            ConditionChoice.Read ofParts = read == ConditionChoice.Read.IN_NO_ORDER && !missing.isEmpty() ? null : read;
-            conditions.addDividedRows(new DividedRows(view, conditions.conditions, columnsOfPlace, ofParts, wanted, work), place, missing);
+            WholeRows.Place place = sort == null ? null : placeOf(sort, view, work);
+            Collection<String> columns = sort == null ? Collections.emptyList() : columnsOfPlace(sort, view);
+            DividedRows divided = new DividedRows(view, conditions.conditions, columns, place, canBeExpired ? nowInSec : DividedRows.NOTHING_EXPIRES, work);
+            conditions.addDividedRows(divided, sort == null ? null : pathOfPlace(sort), place != null);
         }
         conditions.use();
         return conditions;
@@ -365,22 +425,6 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                 return !hasArray(segments);
             }
         });
-    }
-
-    /**
-     * @return the paths of keys that a document has no value at if it matches
-     */
-    static List<String> missingPaths(Filter filter)
-    {
-        List<String> paths = new ArrayList<>();
-        if (filter.kind() == Filter.Kind.AND)
-        {
-            for (Filter member : ((Filter.Group) filter).members())
-                paths.addAll(missingPaths(member));
-        }
-        else if (filter.kind() == Filter.Kind.CONDITION && ((Filter.Condition) filter).operator() == Operator.NOT_EXISTS && !((Filter.Condition) filter).isAtLaterPosition())
-            paths.add(((Filter.Condition) filter).path());
-        return paths;
     }
 
     @Override
@@ -785,7 +829,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             private void add(@Nullable byte[] bytes, Clustering<?> clustering, RowDocument document)
             {
                 PreparedRow added = prepared(clustering, document);
-                shard.add(key, bytes, document.timestamp(), added, memtable, write);
+                shard.add(key, bytes, document.timestamp(), document.oldestTimestamp(), added, memtable, write);
                 // the others are released together
                 if (added != prepared)
                     added.document.release();

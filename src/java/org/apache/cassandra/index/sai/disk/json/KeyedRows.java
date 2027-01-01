@@ -41,6 +41,16 @@ public interface KeyedRows extends Closeable
     }
 
     /**
+     * For merged documents, whose hash has all indexed values of the row with their times.
+     *
+     * @return whether the first part of a row can go without a loss, as the second one is newer or the same. Of two that are the same each can
+     */
+    static boolean isCovered(long timestamp, long oldestTimestamp, long hash, long timestampOfOther, long oldestTimestampOfOther, long hashOfOther)
+    {
+        return hides(oldestTimestampOfOther, hashOfOther, timestamp) || timestamp == timestampOfOther && oldestTimestamp == oldestTimestampOfOther && hash == hashOfOther;
+    }
+
+    /**
      * Goes to the first row with the token or a greater one.
      *
      * @return whether there is one
@@ -86,6 +96,11 @@ public interface KeyedRows extends Closeable
      * @return the write time of the document or of the deletion
      */
     long timestamp();
+
+    /**
+     * @return the least write time of anything that the row has here, also of its deletions
+     */
+    long oldestTimestamp();
 
     /**
      * @return a hash of the text of the document, or {@link #DELETION}

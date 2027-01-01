@@ -513,6 +513,8 @@ public class Config
     public DataStorageSpec.LongMebibytesBound json_index_filter_cache_size = null;
     /** The counts of words that a coordinator of ranked searches on JSON indexes keeps in the heap for some seconds. By default a hundredth of it, at most 64 MiB. */
     public DataStorageSpec.LongMebibytesBound json_index_word_counts_cache_size = null;
+    /** What searches by the JSON indexes of the node keep for updated rows in the heap. By default a 64th of it. */
+    public DataStorageSpec.LongMebibytesBound json_index_updated_rows_cache_size = null;
 
     @Replaces(oldName = "counter_cache_size_in_mb", converter = Converters.MEBIBYTES_DATA_STORAGE_LONG, deprecated = true)
     public DataStorageSpec.LongMebibytesBound counter_cache_size = null;

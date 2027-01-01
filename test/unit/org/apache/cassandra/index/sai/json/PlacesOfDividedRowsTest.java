@@ -65,7 +65,6 @@ public class PlacesOfDividedRowsTest extends JsonIndexTester
     public void restoreBatches()
     {
         RandomRowIndexTest.setBatches(false);
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
     }
 
     /**
@@ -136,7 +135,6 @@ public class PlacesOfDividedRowsTest extends JsonIndexTester
                 for (boolean isLast : new boolean[]{ true, false })
                 {
                     RandomRowIndexTest.setBatches(random.nextBoolean());
-                    DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[random.nextInt(3)];
                     createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int, title text, body text, tags set<text>, nums list<int>, attr map<text, int>)");
                     disableCompaction();
                     index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, body, tags'}");
@@ -255,7 +253,6 @@ public class PlacesOfDividedRowsTest extends JsonIndexTester
         {
             random = new Random(seed);
             RandomRowIndexTest.setBatches(random.nextBoolean());
-            DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[random.nextInt(3)];
             List<String> steps = new ArrayList<>();
             createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, title text, body text, tags set<text>, nums list<int>, attr map<text, int>)");
             disableCompaction();
@@ -309,7 +306,6 @@ public class PlacesOfDividedRowsTest extends JsonIndexTester
         for (long seed = System.nanoTime(); System.nanoTime() < end; seed++)
         {
             random = new Random(seed);
-            DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[random.nextInt(3)];
             List<String> steps = new ArrayList<>();
             createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, title text, body text, tags set<text>, nums list<int>, attr map<text, int>)");
             disableCompaction();

@@ -62,13 +62,15 @@ public final class RowKeysWriter implements Closeable
     private final LongArrayList partitions = new LongArrayList();
     private final IntArrayList keyEnds = new IntArrayList();
     private final ByteCollector keys = new ByteCollector(RowKeysPage.BYTES);
-    /** For clustered tables: write time and hash of each row. For plain tables: token, write time and hash of each row. */
+    /** For clustered tables: write time, age of the oldest value and hash of each row. For plain tables: token and the same of each row. */
     private final LongArrayList rowsOfPage = new LongArrayList();
     private final IntArrayList clusteringEnds = new IntArrayList();
     private final ByteCollector clusterings = new ByteCollector(RowKeysPage.BYTES);
     private final ByteCollector pageBuffer = new ByteCollector(RowKeysPage.BYTES);
     private long minTimestamp;
     private long maxTimestamp;
+    /** The most that the oldest time of a row is less than its own, without a sign. */
+    private long maxAge;
     private boolean isContinued;
     private boolean pageHasDeletions;
 
@@ -126,7 +128,7 @@ public final class RowKeysWriter implements Closeable
         assert !hasPartition || token > this.token || (token == this.token && FastByteOperations.compareUnsigned(currentKey.bytes, 0, currentKey.length, key) < 0)
             : "The partitions aren't in their order";
         int keyBytes = key.remaining();
-        if (!keyEnds.isEmpty() && clusteredPageBytes(1, keyBytes, 0, 0, minTimestamp, maxTimestamp, pageHasDeletions || deletion != RowKeysReader.NO_DELETION) > maxPageBytes())
+        if (!keyEnds.isEmpty() && clusteredPageBytes(1, keyBytes, 0, 0, minTimestamp, maxTimestamp, maxAge, pageHasDeletions || deletion != RowKeysReader.NO_DELETION) > maxPageBytes())
             writePage();
         this.hasPartition = true;
         this.token = token;
@@ -158,11 +160,11 @@ public final class RowKeysWriter implements Closeable
     /**
      * Convenience method for tables without clustering columns.
      */
-    public void add(long token, ByteBuffer key, long timestamp, long hash) throws IOException
+    public void add(long token, ByteBuffer key, long timestamp, long oldestTimestamp, long hash) throws IOException
     {
         assert !hasClusterings : "The table has clustering columns";
         startPartition(token, key, RowKeysReader.NO_DELETION);
-        add(ByteBufferUtil.EMPTY_BYTE_BUFFER, timestamp, hash);
+        add(ByteBufferUtil.EMPTY_BYTE_BUFFER, timestamp, oldestTimestamp, hash);
     }
 
     /**
@@ -194,6 +196,7 @@ public final class RowKeysWriter implements Closeable
         firstTokens.addLong(pageToken);
         minTimestamp = Long.MAX_VALUE;
         maxTimestamp = Long.MIN_VALUE;
+        maxAge = 0;
     }
 
     /**
@@ -228,13 +231,18 @@ public final class RowKeysWriter implements Closeable
         }
     }
 
-    public void add(ByteBuffer clustering, long timestamp, long hash) throws IOException
+    /**
+     * @param oldestTimestamp the least write time of anything in the row, not after the other one
+     */
+    public void add(ByteBuffer clustering, long timestamp, long oldestTimestamp, long hash) throws IOException
     {
+        assert oldestTimestamp <= timestamp : "The oldest time of a row is after its newest one";
+        long age = timestamp - oldestTimestamp;
         assert hash >>> RowKeysPage.HASH_BYTES * Byte.SIZE == 0 : "The hash has more than " + RowKeysPage.HASH_BYTES + " bytes";
         if (!hasClusterings)
         {
             assert !clustering.hasRemaining() : "The table has clustering columns";
-            addPlain(plainKey, timestamp, hash);
+            addPlain(plainKey, timestamp, age, hash);
             return;
         }
         assert !partitionHasRows || FastByteOperations.compareUnsigned(lastClustering.bytes, 0, lastClustering.length, clustering) < 0 : "The rows aren't in their order";
@@ -245,7 +253,7 @@ public final class RowKeysWriter implements Closeable
         }
         int shared = sharedBytes(clustering);
         boolean hasOthers = keyEnds.size() > 1 || !clusteringEnds.isEmpty();
-        if (hasOthers && clusteredPageBytes(0, 0, 1, 1 + clustering.remaining() - shared, Math.min(minTimestamp, timestamp), Math.max(maxTimestamp, timestamp), pageHasDeletions) > maxPageBytes())
+        if (hasOthers && clusteredPageBytes(0, 0, 1, 1 + clustering.remaining() - shared, Math.min(minTimestamp, timestamp), Math.max(maxTimestamp, timestamp), maxOf(maxAge, age), pageHasDeletions) > maxPageBytes())
         {
             writePage();
             isContinued = true;
@@ -254,7 +262,9 @@ public final class RowKeysWriter implements Closeable
         }
         minTimestamp = Math.min(minTimestamp, timestamp);
         maxTimestamp = Math.max(maxTimestamp, timestamp);
+        maxAge = maxOf(maxAge, age);
         rowsOfPage.addLong(timestamp);
+        rowsOfPage.addLong(age);
         rowsOfPage.addLong(hash);
         clusterings.putFixed(shared, 1);
         clusterings.putSlice(clustering, shared, clustering.remaining() - shared);
@@ -265,9 +275,9 @@ public final class RowKeysWriter implements Closeable
         rows++;
     }
 
-    private void addPlain(ByteBuffer key, long timestamp, long hash) throws IOException
+    private void addPlain(ByteBuffer key, long timestamp, long age, long hash) throws IOException
     {
-        if (!keyEnds.isEmpty() && plainPageBytes(keyEnds.size() + 1, keys.length + key.remaining(), Math.min(minTimestamp, timestamp), Math.max(maxTimestamp, timestamp)) > RowKeysPage.BYTES)
+        if (!keyEnds.isEmpty() && plainPageBytes(keyEnds.size() + 1, keys.length + key.remaining(), Math.min(minTimestamp, timestamp), Math.max(maxTimestamp, timestamp), maxOf(maxAge, age)) > RowKeysPage.BYTES)
             writePage();
         if (keyEnds.isEmpty())
             startPage(token, key, ByteBufferUtil.EMPTY_BYTE_BUFFER);
@@ -278,8 +288,10 @@ public final class RowKeysWriter implements Closeable
         }
         minTimestamp = Math.min(minTimestamp, timestamp);
         maxTimestamp = Math.max(maxTimestamp, timestamp);
+        maxAge = maxOf(maxAge, age);
         rowsOfPage.addLong(token);
         rowsOfPage.addLong(timestamp);
+        rowsOfPage.addLong(age);
         rowsOfPage.addLong(hash);
         keys.putCopy(key);
         keyEnds.addInt(keys.length);
@@ -321,41 +333,53 @@ public final class RowKeysWriter implements Closeable
         return own <= RowKeysPage.BYTES / 2 ? RowKeysPage.BYTES : (int) SegmentWriter.roundUp(own, RowKeysPage.BYTES) + RowKeysPage.BYTES;
     }
 
-    private int clusteredPageBytes(int morePartitions, int moreKeyBytes, int moreRows, int moreClusteringBytes, long minTs, long maxTs, boolean withDeletions)
+    private int clusteredPageBytes(int morePartitions, int moreKeyBytes, int moreRows, int moreClusteringBytes, long minTs, long maxTs, long ofAge, boolean withDeletions)
     {
         int pCount = keyEnds.size() + morePartitions;
         int rCount = clusteringEnds.size() + moreRows;
         int pFixed = withDeletions ? RowKeysPage.PARTITION_WITH_DELETION_BYTES : RowKeysPage.PARTITION_BYTES;
-        int bytes = RowKeysPage.HEADER_BYTES + pCount * pFixed + rCount * (timeBytes(minTs, maxTs) + RowKeysPage.HASH_BYTES)
+        int bytes = RowKeysPage.HEADER_BYTES + pCount * pFixed + rCount * (timeBytes(minTs, maxTs) + bytesOf(ofAge) + RowKeysPage.HASH_BYTES)
                     + keys.length + moreKeyBytes + clusterings.length + moreClusteringBytes;
         int length = (int) SegmentWriter.roundUp(bytes + (pCount + rCount) * Short.BYTES, RowKeysPage.BYTES);
         return RowKeysPage.endBytes(length) == Short.BYTES ? length : (int) SegmentWriter.roundUp(bytes + (pCount + rCount) * Integer.BYTES, RowKeysPage.BYTES);
     }
 
-    private static int plainPageBytes(int rowCount, int keyBytes, long minTs, long maxTs)
+    private static int plainPageBytes(int rowCount, int keyBytes, long minTs, long maxTs, long ofAge)
     {
-        int bytes = RowKeysPage.HEADER_BYTES + rowCount * (Long.BYTES + timeBytes(minTs, maxTs) + RowKeysPage.HASH_BYTES) + keyBytes;
+        int bytes = RowKeysPage.HEADER_BYTES + rowCount * (Long.BYTES + timeBytes(minTs, maxTs) + bytesOf(ofAge) + RowKeysPage.HASH_BYTES) + keyBytes;
         int length = (int) SegmentWriter.roundUp(bytes + rowCount * Short.BYTES, RowKeysPage.BYTES);
         return RowKeysPage.endBytes(length) == Short.BYTES ? length : (int) SegmentWriter.roundUp(bytes + rowCount * Integer.BYTES, RowKeysPage.BYTES);
     }
 
     private static int timeBytes(long min, long max)
     {
-        return min >= max ? 0 : (Long.SIZE - Long.numberOfLeadingZeros(max - min) + Byte.SIZE - 1) / Byte.SIZE;
+        return min >= max ? 0 : bytesOf(max - min);
+    }
+
+    private static int bytesOf(long number)
+    {
+        return (Long.SIZE - Long.numberOfLeadingZeros(number) + Byte.SIZE - 1) / Byte.SIZE;
+    }
+
+    private static long maxOf(long age, long other)
+    {
+        return Long.compareUnsigned(age, other) < 0 ? other : age;
     }
 
     private void writePage() throws IOException
     {
         int length = hasClusterings
-                     ? clusteredPageBytes(0, 0, 0, 0, minTimestamp, maxTimestamp, pageHasDeletions)
-                     : plainPageBytes(keyEnds.size(), keys.length, minTimestamp, maxTimestamp);
+                     ? clusteredPageBytes(0, 0, 0, 0, minTimestamp, maxTimestamp, maxAge, pageHasDeletions)
+                     : plainPageBytes(keyEnds.size(), keys.length, minTimestamp, maxTimestamp, maxAge);
         longestPage = Math.max(longestPage, length);
         int endBytes = RowKeysPage.endBytes(length);
         int timeBytes = timeBytes(minTimestamp, maxTimestamp);
+        int ageBytes = bytesOf(maxAge);
         int rowCount = hasClusterings ? clusteringEnds.size() : keyEnds.size();
         int flags = (isContinued ? RowKeysPage.FLAG_CONTINUED : 0)
                     | (hasClusterings ? RowKeysPage.FLAG_HAS_CLUSTERINGS : 0)
-                    | (pageHasDeletions ? RowKeysPage.FLAG_HAS_DELETIONS : 0);
+                    | (pageHasDeletions ? RowKeysPage.FLAG_HAS_DELETIONS : 0)
+                    | ageBytes << RowKeysPage.SHIFT_OF_AGE_BYTES;
 
         pageBuffer.length = 0;
         pageBuffer.reserve(length);
@@ -379,8 +403,9 @@ public final class RowKeysWriter implements Closeable
             }
             for (int i = 0; i < clusteringEnds.size(); i++)
             {
-                pageBuffer.putFixed(rowsOfPage.getLong(2 * i) - minTimestamp, timeBytes);
-                pageBuffer.putFixed(rowsOfPage.getLong(2 * i + 1), RowKeysPage.HASH_BYTES);
+                pageBuffer.putFixed(rowsOfPage.getLong(3 * i) - minTimestamp, timeBytes);
+                pageBuffer.putFixed(rowsOfPage.getLong(3 * i + 1), ageBytes);
+                pageBuffer.putFixed(rowsOfPage.getLong(3 * i + 2), RowKeysPage.HASH_BYTES);
                 pageBuffer.putFixed(clusteringEnds.getInt(i), endBytes);
             }
             pageBuffer.put(keys.bytes, 0, keys.length);
@@ -394,14 +419,15 @@ public final class RowKeysWriter implements Closeable
         {
             for (int i = 0; i < keyEnds.size(); i++)
             {
-                pageBuffer.putFixed(rowsOfPage.getLong(3 * i), Long.BYTES);
-                pageBuffer.putFixed(rowsOfPage.getLong(3 * i + 1) - minTimestamp, timeBytes);
-                pageBuffer.putFixed(rowsOfPage.getLong(3 * i + 2), RowKeysPage.HASH_BYTES);
+                pageBuffer.putFixed(rowsOfPage.getLong(4 * i), Long.BYTES);
+                pageBuffer.putFixed(rowsOfPage.getLong(4 * i + 1) - minTimestamp, timeBytes);
+                pageBuffer.putFixed(rowsOfPage.getLong(4 * i + 2), ageBytes);
+                pageBuffer.putFixed(rowsOfPage.getLong(4 * i + 3), RowKeysPage.HASH_BYTES);
                 pageBuffer.putFixed(keyEnds.getInt(i), endBytes);
             }
             pageBuffer.put(keys.bytes, 0, keys.length);
             int lastIdx = keyEnds.size() - 1;
-            long lastToken = rowsOfPage.getLong(3 * lastIdx);
+            long lastToken = rowsOfPage.getLong(4 * lastIdx);
             int lastKeyStart = lastIdx == 0 ? 0 : keyEnds.getInt(lastIdx - 1);
             int lastKeyEnd = keyEnds.getInt(lastIdx);
             currentKey.length = 0;

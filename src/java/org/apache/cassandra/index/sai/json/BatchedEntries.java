@@ -20,7 +20,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.BitSet;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
@@ -155,7 +154,7 @@ abstract class BatchedEntries implements SortedEntries
         }
         try
         {
-            filter = group.index.conditions(expression.query().filter(), view, group.index.pathOfPlace(expression.query().sort()), group.index.columnsOfPlace(expression.query().sort(), view), read, limit, nowInSec, work);
+            filter = group.index.conditions(expression.query().filter(), view, expression.query().sort(), nowInSec, work);
             conditions = new ConditionChoice(view, filter.conditions, limit, read, work);
         }
         catch (IOException e)
@@ -243,8 +242,6 @@ abstract class BatchedEntries implements SortedEntries
         if (next != null)
         {
             conditions.read();
-            if (areTooManyInVain(0))
-                lookUpAll();
         }
         return next;
     }
@@ -294,7 +291,6 @@ abstract class BatchedEntries implements SortedEntries
             // those of the entries before
             view.spendOnKeyPages(work);
             search();
-            dropWithoutMatch();
             beginAgainIfChanged();
             dropReplaced();
         }
@@ -319,15 +315,6 @@ abstract class BatchedEntries implements SortedEntries
     boolean isPlacedByRead(Found entry)
     {
         return expired.contains(entry.place.key);
-    }
-
-    /**
-     * @return the columns whose rows are read at the start if several parts have something of them
-     */
-    @Nullable
-    List<String> columnsReadAtStart()
-    {
-        return columnsOfPlace();
     }
 
     /**
@@ -357,11 +344,8 @@ abstract class BatchedEntries implements SortedEntries
         wanted.add(SegmentCondition.not(SegmentCondition.isGone(nowInSec, true, work)));
         if (divided != null)
         {
-            wanted.add(divided.notCandidates());
-            divided.forEachExpired(columns, nowInSec, (source, row) -> {
-                if (filter.canMatch(source.rowKey(row)))
-                    readExpired(source, row, all);
-            });
+            wanted.add(divided.isWhole());
+            divided.forEachExpired(columns, (source, row) -> readExpired(source, row, all));
         }
         int[] batch = new int[1024];
         for (JsonIndexView.Segment segment : view.segments())
@@ -408,53 +392,14 @@ abstract class BatchedEntries implements SortedEntries
      */
     private void readWithoutPlace(List<Found> all) throws IOException
     {
-        // all with something of the columns in several parts are read
-        if (columnsReadAtStart() != null && filter.isAnyLeftOut())
-            lookUpAll();
-        filter.divided().forEachWithoutPlace(columnsReadAtStart(), hasPlace(), (source, row) -> {
-            if (filter.canMatch(source.rowKey(row)))
+        filter.divided().forEachReadAtStart((source, row) -> {
+            // some were read as a value has expired
+            if (!expired.contains(source.rowKey(row)))
                 addByRead(source, row, all);
         });
     }
 
-    /**
-     * @param more how many will be read in vain beside those that were
-     */
-    final boolean areTooManyInVain(int more)
-    {
-        return filter.isAnyLeftOut() && filter.keysInVain + (long) more * FilterConditions.KEYS_FOR_A_READ > filter.divided().vainBeforeLookUps();
-    }
-
-    /**
-     * @return whether the conditions have changed
-     */
-    final boolean lookUpAll() throws IOException
-    {
-        int before = conditions.changes();
-        if (filter.isAnyLeftOut() && filter.lookUpLeftOut())
-            conditions.changed();
-        // the others wait as well if more should be read first
-        if (!filter.isAnyLeftOut())
-            conditions.lookUpAll();
-        return conditions.changes() != before;
-    }
-
     abstract boolean hasExactPlace(SortedPlace place);
-
-    /**
-     * @return the columns with the values that give the place of a row, {@code null} if it is one value
-     */
-    @Nullable
-    abstract List<String> columnsOfPlace();
-
-    /**
-     * @return a condition that one of the parts of each row with a place matches, or {@code null}
-     */
-    @Nullable
-    SegmentCondition hasPlace()
-    {
-        return null;
-    }
 
     /**
      * Adds a row at the place that it has as a whole, if it matches the filter.
@@ -480,26 +425,7 @@ abstract class BatchedEntries implements SortedEntries
         Row current = row(read(key), key);
         // the caller tests whether it is still alive
         SortedPlace place = current == null ? null : expression.place(key, current, timeOfPlace(), work);
-        if (place == null)
-            filter.keysInVain += FilterConditions.KEYS_FOR_A_READ;
         return place == null || after != null && order.compare(place, after) <= 0 ? null : new Found(place, source, row, source.timestamp(row));
-    }
-
-    /**
-     * Leaves out the entries of rows in parts that the conditions let through, but that no part matches.
-     */
-    private void dropWithoutMatch() throws IOException
-    {
-        if (found.isEmpty() || !filter.isAnyLeftOut())
-            return;
-        List<Found> all = new ArrayList<>(found.size());
-        for (Found next = found.poll(); next != null; next = found.poll())
-            all.add(next);
-        BitSet without = filter.withoutMatch(all);
-        filter.keysInVain += without.cardinality();
-        found = new ArrayDeque<>();
-        for (int i = without.nextClearBit(0); i < all.size(); i = without.nextClearBit(i + 1))
-            found.add(all.get(i));
     }
 
     /**
@@ -539,7 +465,6 @@ abstract class BatchedEntries implements SortedEntries
     @Override
     public void rejected(Entry entry, DeletionTime partitionDeletion, @Nullable Row row)
     {
-        filter.keysInVain += FilterConditions.KEYS_FOR_A_READ;
         Found rejected = (Found) entry;
         RowDocument document = row == null ? null : documents.documentOf(entry.place.key.partitionKey, row);
         // otherwise it is the document of the entry, which has expired or doesn't match

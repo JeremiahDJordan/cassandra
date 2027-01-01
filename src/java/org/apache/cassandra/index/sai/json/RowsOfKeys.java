@@ -17,13 +17,11 @@
 package org.apache.cassandra.index.sai.json;
 
 import java.io.IOException;
-import java.util.BitSet;
 import java.util.List;
 import java.util.function.IntPredicate;
 
 import com.carrotsearch.hppc.IntArrayList;
 import org.apache.cassandra.index.json.text.SearchLimit;
-import org.apache.cassandra.index.sai.disk.json.KeyedRows;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 
 /**
@@ -36,21 +34,16 @@ final class RowsOfKeys
     private final IntArrayList segments = new IntArrayList();
     private final IntArrayList keys = new IntArrayList();
     private int[] rows;
-    private final BitSet deletions = new BitSet();
 
     /**
-     * @param isSearched whether to look into a segment
      * @param isWanted whether to look for a key
-     * @param findsDeletions whether {@link #isDeletion} is asked for, which reads more of each row
      * @param owner of the memory, who releases it
      */
-    static RowsOfKeys find(JsonIndexView view, List<RowKey> wanted, IntPredicate isSearched, IntPredicate isWanted, boolean findsDeletions, Object owner, SearchLimit work) throws IOException
+    static RowsOfKeys find(JsonIndexView view, List<RowKey> wanted, IntPredicate isWanted, Object owner, SearchLimit work) throws IOException
     {
         RowsOfKeys found = new RowsOfKeys();
         for (int i = 0; i < view.segments().size(); i++)
         {
-            if (!isSearched.test(i))
-                continue;
             JsonIndexView.Segment segment = view.segments().get(i);
             work.spend(0);
             for (int key = 0; key < wanted.size(); key++)
@@ -65,10 +58,7 @@ final class RowsOfKeys
         found.rows = new int[found.keys.size()];
         view.lookUp(found.rows.length, i -> {
             JsonIndexView.Segment segment = view.segments().get(found.segments.get(i));
-            int row = segment.findInKeys(wanted.get(found.keys.get(i)));
-            if (findsDeletions && row >= 0 && segment.hash(row) == KeyedRows.DELETION)
-                found.deletions.set(i);
-            found.rows[i] = row;
+            found.rows[i] = segment.findInKeys(wanted.get(found.keys.get(i)));
         }, work);
         return found;
     }
@@ -99,8 +89,4 @@ final class RowsOfKeys
         return rows[pair];
     }
 
-    boolean isDeletion(int pair)
-    {
-        return deletions.get(pair);
-    }
 }

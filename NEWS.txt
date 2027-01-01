@@ -1090,6 +1090,8 @@ Upgrading
       up. Don't use their names for other indexes until the SSTables of that time have been compacted. A rebuild of a
       JSON index keeps the files of the last build until searches use the new ones, so it needs the disk space of the
       index twice.
+    - A build of a development version can change the files of JSON indexes. A node that finds files of another version
+      at its start, or in an import, builds the index of these SSTables again.
     - Storage-attached indexes (SAI) read the index files Apache Cassandra 5.0 wrote (on-disk version "aa", files
       named SAI+aa+...) instead of rebuilding them: after an in-place upgrade from Apache Cassandra 5.0, the indexes
       that exist when the node starts use them, as do these indexes for sstables imported (nodetool import) or

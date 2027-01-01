@@ -73,7 +73,6 @@ public class RowsWrittenDuringSearchTest extends JsonIndexTester
     {
         writes.set(null);
         Injections.deleteAll();
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
         RandomRowIndexTest.setBatches(false);
     }
 
@@ -119,7 +118,6 @@ public class RowsWrittenDuringSearchTest extends JsonIndexTester
         flush();
         for (int id = 0; id < 600; id++)
             execute("UPDATE %s SET " + (id < 20 ? "a = 1" : "b = " + (id + 1000)) + " WHERE id = ?", id);
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         writes.set(() -> CompletableFuture.runAsync(() -> {
             for (int id = 0; id < 20; id++)
                 write("a = 1, b = 30", id);
@@ -134,7 +132,6 @@ public class RowsWrittenDuringSearchTest extends JsonIndexTester
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 't'}");
         // the look-ups of the conditions begin late in some of the searches
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[random.nextInt(3)];
         RandomRowIndexTest.setBatches(random.nextBoolean());
         int rows = 10 + random.nextInt(200);
         for (int part = random.nextInt(4); part >= 0; part--)

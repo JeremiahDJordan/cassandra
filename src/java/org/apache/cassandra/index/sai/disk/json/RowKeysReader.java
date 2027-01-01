@@ -657,6 +657,14 @@ public final class RowKeysReader implements Closeable
             return page.timestamp(openPageOf(row));
         }
 
+        /**
+         * @return the least write time of anything that the row has here
+         */
+        public long oldestTimestamp(int row) throws IOException
+        {
+            return page.oldestTimestamp(openPageOf(row));
+        }
+
         public long hash(int row) throws IOException
         {
             return page.hash(openPageOf(row));
@@ -730,6 +738,12 @@ public final class RowKeysReader implements Closeable
         public long timestamp()
         {
             return page.timestamp(currentInPage());
+        }
+
+        @Override
+        public long oldestTimestamp()
+        {
+            return page.oldestTimestamp(currentInPage());
         }
 
         @Override

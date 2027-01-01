@@ -738,6 +738,21 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
     }
 
     @Test
+    public void testImportOfAnotherVersion() throws Throwable
+    {
+        createTableWithSegments(2);
+        for (File meta : files("JsonMeta.db"))
+            SegmentHeads.setVersion(meta.toPath(), 3);
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        table.snapshotWithoutMemtable("other_version");
+        String source = Directories.getSnapshotDirectory(table.getDirectories().getCFDirectories().get(0), "other_version").absolutePath();
+        table.truncateBlockingWithoutSnapshot();
+        assertThat(table.importNewSSTables(Set.of(source), true, true, false, false, true, false, true)).isEmpty();
+        waitForAssert(() -> assertThat(isQueryable()).isTrue(), 60, TimeUnit.SECONDS);
+        assertThat(sorted()).isEqualTo(expected());
+    }
+
+    @Test
     public void testDropWhileTheIndexIsNotQueryable() throws Throwable
     {
         withReplicas(() -> {

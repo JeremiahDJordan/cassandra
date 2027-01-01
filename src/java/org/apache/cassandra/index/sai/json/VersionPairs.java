@@ -407,7 +407,7 @@ final class VersionPairs
         private final Marks own = new Marks();
         private final Marks other = new Marks();
         /** In place of the marks for merged documents. */
-        private final SharedInMemory ownShared = new SharedInMemory();
+        private final SharedInMemory ownShared = new SharedInMemory(true);
         private final SharedInMemory otherShared = new SharedInMemory();
         private volatile long[] divided = new long[0];
         private volatile int count;
@@ -558,7 +558,7 @@ final class VersionPairs
                 own.mark(row, row, this, work);
             else if (relation == Relation.BOTH_PARTS)
             {
-                long added = ownShared.add(row, row) + otherShared.add(found, row);
+                long added = ownShared.add(row, found) + otherShared.add(found, row);
                 if (added > 0)
                     allocateForMemtable(added);
             }

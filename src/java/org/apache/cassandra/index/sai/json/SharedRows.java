@@ -43,7 +43,8 @@ import com.carrotsearch.hppc.IntArrayList;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
 import org.apache.cassandra.index.json.text.SearchSteps;
-import org.apache.lucene.util.SparseFixedBitSet;
+import org.apache.lucene.util.BitSet;
+import org.apache.lucene.util.FixedBitSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -51,6 +52,7 @@ import org.apache.cassandra.concurrent.LocalAwareExecutorPlus;
 import org.apache.cassandra.concurrent.SharedExecutorPool;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.sai.disk.json.OtherVersionException;
 import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -65,9 +67,11 @@ import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.lucene.search.DocIdSetIterator;
 
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
+
 /**
- * For indexes whose documents are parts of rows: which rows of a segment another one has a part of as well. Each segment has a few lists of them, with the segments that
- * they were compared with. A list can have a row too many, as when the other segment is gone, which only costs a read of that row.
+ * For indexes whose documents are parts of rows: which rows of a segment another one has a part of as well. Each segment has a list of them for each other one that it shares
+ * rows with. A comparison with several others writes all its lists to one file, so there are about as many files as segments.
  * <p>
  * The lists belong to this node, not to the sstables, which other nodes can have as well, so they are with the saved caches. One that is missing is made again.
  */
@@ -78,8 +82,6 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
     private static final String NAME = "-SharedRows-";
     private static final String SUFFIX = ".rows";
     private static final Pattern NAME_OF_FILE = Pattern.compile("([0-9a-f]{32})-(.+)" + NAME + ".*");
-    /** So many lists of a segment stay apart, each with the rows that it shares with one other. Searches leave out those of segments that don't matter to them. */
-    private static final int MAX_RUNS = 16;
     static final int ROWS_BETWEEN_CHECKS = 1024;
     /** What one thread compares at once. */
     @VisibleForTesting
@@ -104,7 +106,16 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
     /** Rows found in a comparison, in ascending order. */
     public interface MatchSink
     {
-        void add(int rowInFew, int rowInMany) throws IOException;
+        default void add(int rowInFew, int rowInMany) throws IOException
+        {
+            add(rowInFew, rowInMany, false, false);
+        }
+
+        /**
+         * @param isFewOlder whether all that the segment with fewer rows has of the row was written before all that the other one has
+         * @param isManyOlder the same the other way round
+         */
+        void add(int rowInFew, int rowInMany, boolean isFewOlder, boolean isManyOlder) throws IOException;
 
         void addFewOnly(int rowInFew) throws IOException;
 
@@ -182,45 +193,106 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
          */
         int firstFrom(int row) throws IOException;
 
+        /**
+         * @return whether all that the segment has of the row that was found last was written before all that the other one has
+         */
+        default boolean isOlder() throws IOException
+        {
+            return false;
+        }
+
         @Override
         void close();
     }
 
     /**
-     * One list. Closed, and deleted if it isn't wanted any more, when the last user has released it.
+     * The file of a comparison. Closed, and deleted if none of its lists is wanted any more, when the last one is released.
      */
-    private static final class Run
+    private static final class Written
+    {
+        private final File file;
+        private final SharedRowsFile lists;
+        private final AtomicInteger used;
+        private volatile boolean isNeeded;
+
+        private Written(File file, SharedRowsFile lists, int used)
+        {
+            this.file = file;
+            this.lists = lists;
+            this.used = new AtomicInteger(used);
+        }
+
+        private void release(boolean isStillNeeded)
+        {
+            isNeeded |= isStillNeeded;
+            if (used.decrementAndGet() > 0)
+                return;
+            lists.close();
+            if (!isNeeded)
+                deleteQuietly(file);
+        }
+    }
+
+    /**
+     * One list, which is released by the last user.
+     */
+    private static final class Run implements UpdatedRowsCache.Kept
     {
         /** The keys of the segments that it was compared with and that are still there. Guarded by the lists. */
         private final Set<String> others;
-        /** The same with those that have gone since. */
-        private final Set<String> compared;
         private final int count;
-        private final File file;
-        /** {@code null} if there are no rows. */
-        @Nullable
-        private final SharedRowsFile rows;
+        private final Written written;
+        private final SharedRowsFile.RowsOfSegment rows;
+        /** For some columns, by what is asked of them, the rows whose value the other segment has replaced. */
+        private final Map<Object, ReplacedRows> replaced = new ConcurrentHashMap<>();
         private final AtomicInteger references = new AtomicInteger(1);
         private volatile boolean isNeeded = true;
+        private volatile long lastUsedAt = nanoTime();
 
-        private Run(Set<String> others, File file, SharedRowsFile rows)
+        /**
+         * @param others one if there are rows
+         */
+        private Run(Set<String> others, Written written, SharedRowsFile.RowsOfSegment rows)
         {
             this.others = others;
-            this.compared = Set.copyOf(others);
-            this.file = file;
+            this.written = written;
             this.count = rows.count();
-            this.rows = count > 0 ? rows : null;
-            if (count == 0)
-                rows.close();
+            this.rows = rows;
+        }
+
+        @Override
+        public long lastUsedAt()
+        {
+            return lastUsedAt;
+        }
+
+        private void keep(Object key, ReplacedRows rows)
+        {
+            replaced.put(key, rows);
+            UpdatedRowsCache.register(this);
+        }
+
+        @Override
+        public long bytesKept()
+        {
+            long bytes = 0;
+            for (ReplacedRows rows : replaced.values())
+                bytes += rows.bytes();
+            return bytes;
+        }
+
+        @Override
+        public void forgetKept()
+        {
+            replaced.clear();
         }
 
         private void release()
         {
             if (references.decrementAndGet() > 0)
                 return;
-            FileUtils.closeQuietly(rows);
-            if (!isNeeded)
-                deleteQuietly(file);
+            forgetKept();
+            written.release(isNeeded);
         }
 
         private void drop()
@@ -230,21 +302,25 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         }
     }
 
-    private static final Run[] NO_RUNS = new Run[0];
     /** In the place of the keys of all segments. No segment has this one. */
     private static final Set<String> ALL = Collections.singleton("");
 
     /**
      * The lists of some segments.
      */
-    public final class View implements Closeable
+    public final class View implements Closeable, UpdatedRowsCache.Kept
     {
         /** The rows that searches with other columns share are others. */
         private static final int MAX_MARKS = 16;
+        private static final int MAX_BYTES_OF_A_MARK = 24;
 
-        private final Map<S, Run[]> runs = new IdentityHashMap<>();
+        /** Those with rows, by the key of the segment that shares them. */
+        private final Map<S, Map<String, Run>> runs = new IdentityHashMap<>();
         /** For the segments that some searches asked about, each row that is in one of its lists. */
-        private final Map<Set<String>, Map<S, SparseFixedBitSet>> marks = new ConcurrentHashMap<>();
+        private final Map<Set<String>, Map<S, BitSet>> marks = new ConcurrentHashMap<>();
+        /** By a segment, others and what is asked, the rows whose value one of the others has replaced. */
+        private final Map<Object, ReplacedRows> replaced = new ConcurrentHashMap<>();
+        private volatile long lastUsedAt = nanoTime();
 
         /**
          * @return whether this was made for these segments, and perhaps others
@@ -286,25 +362,31 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         long count(S segment, @Nullable Set<String> others)
         {
             long count = 0;
-            for (Run run : runs.getOrDefault(segment, NO_RUNS))
-                count += isWith(run, others) ? run.count : 0;
+            for (Map.Entry<String, Run> run : runs.getOrDefault(segment, Collections.emptyMap()).entrySet())
+                count += others == null || others.contains(run.getKey()) ? run.getValue().count : 0;
             return count;
         }
 
         /**
          * @param others as for {@link #count}
-         * @return the same rows as {@link #open}, kept for the next search. Not to be changed
+         * @return the same rows as {@link #open}, kept for the next search, or {@code null} without room for them. Not to be changed
          */
-        SparseFixedBitSet marks(S segment, @Nullable Set<String> others, SearchLimit work) throws IOException
+        @Nullable
+        BitSet marks(S segment, @Nullable Set<String> others, SearchLimit work) throws IOException
         {
             Set<String> key = others == null ? ALL : others;
             if (marks.size() > MAX_MARKS && !marks.containsKey(key))
                 marks.clear();
-            Map<S, SparseFixedBitSet> ofOthers = marks.computeIfAbsent(key, ofKey -> new ConcurrentHashMap<>());
-            SparseFixedBitSet known = ofOthers.get(segment);
+            Map<S, BitSet> ofOthers = marks.computeIfAbsent(key, ofKey -> new ConcurrentHashMap<>());
+            lastUsedAt = nanoTime();
+            BitSet known = ofOthers.get(segment);
             if (known != null)
                 return known;
-            SparseFixedBitSet rows = new SparseFixedBitSet(Math.max(1, segment.rowCount()));
+            // a word and its array for each of them at most, or all words, and the places of both
+            long bytes = Math.min(segment.rowCount() / Byte.SIZE, count(segment, others) * MAX_BYTES_OF_A_MARK) + segment.rowCount() / Long.SIZE + MAX_BYTES_OF_A_MARK;
+            if (!UpdatedRowsCache.makesRoomFor(bytes))
+                return null;
+            FixedBitSet rows = new FixedBitSet(Math.max(1, segment.rowCount()));
             try (Reader reader = open(segment, others))
             {
                 int steps = 0;
@@ -315,38 +397,112 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
                         work.spend(ROWS_BETWEEN_CHECKS * SearchSteps.ENTRY);
                 }
             }
-            ofOthers.put(segment, rows);
-            return rows;
+            BitSet kept = ReplacedRows.compact(rows);
+            ofOthers.put(segment, kept);
+            UpdatedRowsCache.register(this);
+            return kept;
         }
 
-        private boolean isWith(Run run, @Nullable Set<String> others)
+        @Override
+        public long lastUsedAt()
         {
-            return others == null || !Collections.disjoint(run.compared, others);
+            return lastUsedAt;
+        }
+
+        @Override
+        public long bytesKept()
+        {
+            long bytes = 0;
+            for (Map<S, BitSet> ofOthers : marks.values())
+            {
+                for (BitSet rows : ofOthers.values())
+                    bytes += rows.ramBytesUsed();
+            }
+            for (ReplacedRows rows : replaced.values())
+                bytes += rows.bytes();
+            return bytes;
+        }
+
+        @Override
+        public void forgetKept()
+        {
+            marks.clear();
+            replaced.clear();
         }
 
         /**
-         * @return whether the two can have parts of the same row, also if it isn't known any more because one of them has left the table
+         * @return the rows that two different segments of this view share, {@code null} if there are none
          */
-        public boolean canShare(S left, S right)
+        @Nullable
+        PairedRows pairs(S first, S second)
         {
-            if (!left.overlaps(right))
-                return false;
-            synchronized (SharedRows.this)
+            Run ofFirst = with(first, second);
+            Run ofSecond = with(second, first);
+            if (ofFirst == null || ofSecond == null)
+                return null;
+            SharedRowsFile.Rows rows = ofFirst.rows.open();
+            try
             {
-                boolean ofLeft = isWithout(left, right);
-                boolean ofRight = isWithout(right, left);
-                return left.hasExtraComparisons(right) || right.hasExtraComparisons(left) ? !ofLeft || !ofRight : !ofLeft && !ofRight;
+                return new PairedRows.OnDisk(rows, ofSecond.rows.open(), first.key().compareTo(second.key()) < 0);
+            }
+            catch (RuntimeException | FSError e)
+            {
+                FileUtils.closeQuietly(rows);
+                throw e;
             }
         }
 
-        private boolean isWithout(S segment, S other)
+        /**
+         * @param others the keys of other segments
+         * @return what these replace in a segment all together, {@code null} if nobody has found that out
+         */
+        @Nullable
+        ReplacedRows replaced(S segment, Set<String> others, Object key)
         {
-            for (Run run : runs.getOrDefault(segment, NO_RUNS))
-            {
-                if (run.count == 0 && run.others.contains(other.key()))
-                    return true;
-            }
-            return false;
+            lastUsedAt = nanoTime();
+            return replaced.get(List.of(segment.key(), others, key));
+        }
+
+        void keepReplaced(S segment, Set<String> others, Object key, ReplacedRows rows)
+        {
+            if (!UpdatedRowsCache.makesRoomFor(rows.bytes()))
+                return;
+            replaced.put(List.of(segment.key(), Set.copyOf(others), key), rows);
+            UpdatedRowsCache.register(this);
+        }
+
+        /**
+         * @return what the two segments replace in each other, {@code null} if nobody has found that out
+         */
+        @Nullable
+        ReplacedRows[] replaced(S first, S second, Object key)
+        {
+            Run ofFirst = with(first, second);
+            Run ofSecond = with(second, first);
+            ReplacedRows inFirst = ofFirst == null ? null : ofFirst.replaced.get(key);
+            ReplacedRows inSecond = ofSecond == null ? null : ofSecond.replaced.get(key);
+            if (inFirst == null || inSecond == null)
+                return null;
+            ofFirst.lastUsedAt = ofSecond.lastUsedAt = nanoTime();
+            return new ReplacedRows[]{ inFirst, inSecond };
+        }
+
+        /**
+         * @return whether there is room for them
+         */
+        boolean keepReplaced(S first, S second, Object key, ReplacedRows[] rows)
+        {
+            if (!UpdatedRowsCache.makesRoomFor(rows[0].bytes() + rows[1].bytes()))
+                return false;
+            with(first, second).keep(key, rows[0]);
+            with(second, first).keep(key, rows[1]);
+            return true;
+        }
+
+        @Nullable
+        private Run with(S segment, S other)
+        {
+            return runs.getOrDefault(segment, Collections.emptyMap()).get(other.key());
         }
 
         public Reader open(S segment)
@@ -362,10 +518,10 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
             List<RowList> lists = new ArrayList<>();
             try
             {
-                for (Run run : runs.getOrDefault(segment, NO_RUNS))
+                for (Map.Entry<String, Run> run : runs.getOrDefault(segment, Collections.emptyMap()).entrySet())
                 {
-                    if (run.count > 0 && isWith(run, others))
-                        lists.add(run.rows.open());
+                    if (others == null || others.contains(run.getKey()))
+                        lists.add(run.getValue().rows.open());
                 }
                 return new Reader(lists);
             }
@@ -379,11 +535,9 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         @Override
         public void close()
         {
-            for (Run[] ofSegment : runs.values())
-            {
-                for (Run run : ofSegment)
-                    run.release();
-            }
+            forgetKept();
+            for (Map<String, Run> ofSegment : runs.values())
+                ofSegment.values().forEach(Run::release);
         }
     }
 
@@ -423,6 +577,8 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         private final int maxInMemory;
         private int count;
         private IntArrayList rows = new IntArrayList();
+        /** The places of the older ones among them. */
+        private final java.util.BitSet older = new java.util.BitSet();
         @Nullable
         private File file;
         @Nullable
@@ -433,11 +589,13 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
             this.maxInMemory = maxInMemory;
         }
 
-        private void add(int row) throws IOException
+        private void add(int row, boolean isOlder) throws IOException
         {
             count++;
             if (writer == null && rows.size() < maxInMemory)
             {
+                if (isOlder)
+                    older.set(rows.size());
                 rows.add(row);
                 return;
             }
@@ -446,17 +604,18 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
                 file = newFile();
                 writer = new SharedRowsFile.Writer(file);
                 for (int i = 0; i < rows.size(); i++)
-                    writer.add(rows.get(i));
+                    writer.add(rows.get(i), older.get(i));
                 rows = new IntArrayList();
             }
-            writer.add(row);
+            writer.add(row, isOlder);
         }
 
         private void finish() throws IOException
         {
             if (writer == null)
                 return;
-            writer.finish(Collections.emptyList());
+            writer.endList(Collections.emptyList());
+            writer.finish();
             writer.close();
             writer = null;
         }
@@ -464,15 +623,21 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         private RowList open() throws IOException
         {
             if (file == null)
-                return new InMemory(rows);
+                return new InMemory(rows, older);
             SharedRowsFile written = new SharedRowsFile(file, false);
-            SharedRowsFile.Rows list = written.open();
+            SharedRowsFile.Rows list = written.lists().get(0).open();
             return new RowList()
             {
                 @Override
                 public int firstFrom(int row) throws IOException
                 {
                     return list.firstFrom(row);
+                }
+
+                @Override
+                public boolean isOlder() throws IOException
+                {
+                    return list.isOlder();
                 }
 
                 @Override
@@ -495,11 +660,13 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
     private static final class InMemory implements RowList
     {
         private final IntArrayList rows;
+        private final java.util.BitSet older;
         private int position;
 
-        private InMemory(IntArrayList rows)
+        private InMemory(IntArrayList rows, java.util.BitSet older)
         {
             this.rows = rows;
+            this.older = older;
         }
 
         @Override
@@ -508,6 +675,12 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
             while (position < rows.size() && rows.get(position) < row)
                 position++;
             return position < rows.size() ? rows.get(position) : DocIdSetIterator.NO_MORE_DOCS;
+        }
+
+        @Override
+        public boolean isOlder()
+        {
+            return older.get(position);
         }
 
         @Override
@@ -543,6 +716,12 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
                 close();
             }
             return DocIdSetIterator.NO_MORE_DOCS;
+        }
+
+        @Override
+        public boolean isOlder() throws IOException
+        {
+            return current.isOlder();
         }
 
         @Override
@@ -627,9 +806,9 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
                     MatchSink sink = new MatchSink()
                     {
                         @Override
-                        public void add(int rowInFew, int rowInMany) throws IOException
+                        public void add(int rowInFew, int rowInMany, boolean isFewOlder, boolean isManyOlder) throws IOException
                         {
-                            extra.add(rowInMany);
+                            extra.add(rowInMany, isManyOlder);
                         }
 
                         @Override
@@ -640,7 +819,7 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
                         @Override
                         public void addManyOnly(int rowInMany) throws IOException
                         {
-                            extra.add(rowInMany);
+                            extra.add(rowInMany, false);
                         }
                     };
                     few.compareExtras(many, sstable == null ? null : sstable.get(), sink, work, this::isOver);
@@ -655,22 +834,22 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
                 MatchSink sink = new MatchSink()
                 {
                     @Override
-                    public void add(int rowInFew, int rowInMany) throws IOException
+                    public void add(int rowInFew, int rowInMany, boolean isFewOlder, boolean isManyOlder) throws IOException
                     {
-                        ofFew.add(rowInFew);
-                        ofMany.add(rowInMany);
+                        ofFew.add(rowInFew, isFewOlder);
+                        ofMany.add(rowInMany, isManyOlder);
                     }
 
                     @Override
                     public void addFewOnly(int rowInFew) throws IOException
                     {
-                        ofFew.add(rowInFew);
+                        ofFew.add(rowInFew, false);
                     }
 
                     @Override
                     public void addManyOnly(int rowInMany) throws IOException
                     {
-                        ofMany.add(rowInMany);
+                        ofMany.add(rowInMany, false);
                     }
                 };
                 few.compareRange(many, first, last, sstable == null ? null : sstable.get(), sink, work, this::isOver);
@@ -730,8 +909,8 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
     private final Object writing = new Object();
     private volatile boolean isLoaded;
     private boolean isClosed;
-    /** By the key of the segment, the longest list first. Guarded by this object, the lists aren't changed. */
-    private final Map<String, List<Run>> runs = new HashMap<>();
+    /** By the keys of both segments. One that shares no rows with several others has one list for these. Guarded by this object. */
+    private final Map<String, Map<String, Run>> runs = new HashMap<>();
     /** How many comparisons are going on. Guarded by this object. */
     private int comparing;
     /** The keys of the segments that have gone while the saved lists are read or segments compared. Guarded by this object. */
@@ -808,7 +987,7 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
                 open.add(segment.key());
                 identifiers.add(segment.id());
             }
-            Map<Run, String> loaded = new IdentityHashMap<>();
+            Map<Run, String> loaded = new LinkedHashMap<>();
             for (File file : files(""))
             {
                 Matcher name = NAME_OF_FILE.matcher(file.name());
@@ -865,23 +1044,34 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
      */
     private void load(File file, Set<String> live, Set<String> open, Set<String> identifiers, Map<Run, String> loaded)
     {
-        SharedRowsFile rows = null;
         try
         {
-            rows = new SharedRowsFile(file, true);
-            List<String> names = rows.names();
-            Set<String> others = new HashSet<>(names);
-            others.retainAll(open);
-            boolean isOpen = !names.isEmpty() && others.remove(names.get(0));
-            if (isOpen && !others.isEmpty())
+            SharedRowsFile rows = new SharedRowsFile(file, true);
+            Map<SharedRowsFile.RowsOfSegment, Set<String>> used = new LinkedHashMap<>();
+            boolean canBeOpened = false;
+            for (SharedRowsFile.RowsOfSegment list : rows.lists())
             {
-                loaded.put(new Run(others, file, rows), names.get(0));
-                return;
+                List<String> names = list.names();
+                Set<String> others = new HashSet<>(names);
+                others.retainAll(open);
+                boolean isOpen = !names.isEmpty() && others.remove(names.get(0));
+                if (isOpen && !others.isEmpty())
+                    used.put(list, others);
+                // the segment can be opened later
+                canBeOpened |= !names.isEmpty() && live.contains(idOf(names.get(0))) && !identifiers.contains(idOf(names.get(0)));
             }
-            rows.close();
-            // the segment can be opened later
-            if (!names.isEmpty() && live.contains(idOf(names.get(0))) && !identifiers.contains(idOf(names.get(0))))
+            Written written = new Written(file, rows, used.size());
+            for (Map.Entry<SharedRowsFile.RowsOfSegment, Set<String>> list : used.entrySet())
+                loaded.put(new Run(list.getValue(), written, list.getKey()), list.getKey().names().get(0));
+            if (!used.isEmpty())
                 return;
+            rows.close();
+            if (canBeOpened)
+                return;
+        }
+        catch (OtherVersionException e)
+        {
+            logger.debug("{}, so the rows of its SSTable are compared again", e.getMessage());
         }
         catch (IOException | RuntimeException | FSError e)
         {
@@ -896,9 +1086,9 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
     public synchronized long count()
     {
         long count = 0;
-        for (List<Run> ofSegment : runs.values())
+        for (Map<String, Run> ofSegment : runs.values())
         {
-            for (Run run : ofSegment)
+            for (Run run : ofSegment.values())
                 count += run.count;
         }
         return count;
@@ -906,10 +1096,20 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
 
     private void insert(String key, Run run)
     {
-        List<Run> ofSegment = new ArrayList<>(runs.getOrDefault(key, Collections.emptyList()));
-        ofSegment.add(run);
-        ofSegment.sort((left, right) -> Integer.compare(right.count, left.count));
-        runs.put(key, ofSegment);
+        Map<String, Run> ofSegment = runs.computeIfAbsent(key, any -> new HashMap<>());
+        for (String other : run.others)
+        {
+            // two threads can have compared the same ones
+            Run before = ofSegment.put(other, run);
+            if (before != null)
+                leaveOut(before, other);
+        }
+    }
+
+    private void leaveOut(Run run, String other)
+    {
+        if (run.others.remove(other) && run.others.isEmpty())
+            run.drop();
     }
 
     /**
@@ -925,10 +1125,16 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
             return view;
         if (!isLoaded || !missing(segments, true).isEmpty())
             return null;
+        Set<String> keys = new HashSet<>();
+        for (S segment : segments)
+            keys.add(segment.key());
         for (S segment : segments)
         {
-            Run[] ofSegment = runs.getOrDefault(segment.key(), Collections.emptyList()).toArray(NO_RUNS);
-            for (Run run : ofSegment)
+            Map<String, Run> ofSegment = new HashMap<>(runs.getOrDefault(segment.key(), Collections.emptyMap()));
+            // a flush or an import can have compared newer segments already, which a search with these ones doesn't have
+            ofSegment.keySet().retainAll(keys);
+            ofSegment.values().removeIf(run -> run.count == 0);
+            for (Run run : ofSegment.values())
                 run.references.incrementAndGet();
             view.runs.put(segment, ofSegment);
         }
@@ -974,12 +1180,7 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
     @Nullable
     private Run with(String key, String other)
     {
-        for (Run run : runs.getOrDefault(key, Collections.emptyList()))
-        {
-            if (run.others.contains(other))
-                return run;
-        }
-        return null;
+        return runs.getOrDefault(key, Collections.emptyMap()).get(other);
     }
 
     /**
@@ -1134,154 +1335,76 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         return failure.get();
     }
 
+    /**
+     * Writes the lists without the lock that searches need.
+     */
     private void addAll(S segment, List<Comparison> comparisons) throws IOException
     {
-        Map<S, Comparison> sharing = new LinkedHashMap<>();
-        List<S> notSharing = new ArrayList<>();
-        List<S> zeroOthers = new ArrayList<>();
-        for (Comparison comparison : comparisons)
-        {
-            if (!comparison.isDone())
-                continue;
-            long sharedInSeg = comparison.countOf(segment);
-            long sharedInOther = comparison.countOf(comparison.other);
-            boolean asymmetric = comparison.hasExtra
-                                 || segment.hasExtraComparisons(comparison.other)
-                                 || comparison.other.hasExtraComparisons(segment);
-            if (sharedInSeg == 0 && sharedInOther == 0)
-            {
-                notSharing.add(comparison.other);
-                if (asymmetric)
-                    zeroOthers.add(comparison.other);
-                continue;
-            }
-            // Write non-zero sides before zero sides so an interrupted write cannot leave only a 0-count file.
-            if (sharedInOther > 0)
-                add(comparison.other, Collections.singletonList(segment), Collections.singletonList(comparison.rowsOf(comparison.other)), sharedInOther);
-            else
-                zeroOthers.add(comparison.other);
-            if (sharedInSeg > 0)
-            {
-                sharing.put(comparison.other, comparison);
-            }
-            else
-            {
-                notSharing.add(comparison.other);
-            }
-        }
-        for (Map.Entry<S, Comparison> with : sharing.entrySet())
-            add(segment, Collections.singletonList(with.getKey()), Collections.singletonList(with.getValue().rowsOf(segment)), with.getValue().countOf(segment));
-        for (int i = 0; i < zeroOthers.size(); i++)
-            add(zeroOthers.get(i), Collections.singletonList(segment), Collections.emptyList(), 0);
-        if (!notSharing.isEmpty())
-            add(segment, notSharing, Collections.emptyList(), 0);
-    }
-
-    /**
-     * Writes a list without the lock that searches need.
-     *
-     * @param count of the rows of all lists, 0 if the segments share none
-     */
-    private void add(S segment, List<S> compared, List<RowList> lists, long count) throws IOException
-    {
-        synchronized (writing)
-        {
-            String key = segment.key();
-            Set<String> others = new HashSet<>();
-            List<Run> merged = new ArrayList<>();
-            synchronized (this)
-            {
-                if (isGone(segment))
-                    return;
-                List<Run> ofSegment = runs.getOrDefault(key, Collections.emptyList());
-                for (int i = ofSegment.size() - 1; i >= 0; i--)
-                {
-                    Run last = ofSegment.get(i);
-                    // those without rows stay among themselves
-                    if (last.count == 0 && count > 0)
-                        continue;
-                    if (last.count > 0 && (count == 0 || ofSegment.size() < MAX_RUNS || merged.size() >= MAX_RUNS / 2))
-                        break;
-                    last.references.incrementAndGet();
-                    merged.add(last);
-                    others.addAll(last.others);
-                }
-            }
-            for (S other : compared)
-                others.add(other.key());
-
-            Run added;
-            try
-            {
-                added = write(key, others, lists, merged);
-            }
-            finally
-            {
-                merged.forEach(Run::release);
-            }
-            synchronized (this)
-            {
-                if (isGone(segment))
-                {
-                    added.drop();
-                    return;
-                }
-                // some can have gone since then
-                added.others.clear();
-                for (S other : compared)
-                {
-                    if (!isGone(other))
-                        added.others.add(other.key());
-                }
-                List<Run> kept = new ArrayList<>(runs.getOrDefault(key, Collections.emptyList()));
-                for (Run run : merged)
-                {
-                    if (!kept.remove(run))
-                        continue;
-                    added.others.addAll(run.others);
-                    run.drop();
-                }
-                runs.put(key, kept);
-                if (added.others.isEmpty())
-                    added.drop();
-                else
-                    insert(key, added);
-            }
-        }
-    }
-
-    private Run write(String key, Set<String> others, List<RowList> lists, List<Run> merged) throws IOException
-    {
-        List<String> names = new ArrayList<>();
-        names.add(key);
-        names.addAll(others);
+        List<Comparison> done = new ArrayList<>(comparisons);
+        done.removeIf(comparison -> !comparison.isDone());
+        if (done.isEmpty())
+            return;
         File file = newFile();
-        List<RowList> all = new ArrayList<>(lists);
-        try (SharedRowsFile.Writer writer = new SharedRowsFile.Writer(file); Reader rows = new Reader(all))
-        {
-            for (Run run : merged)
-            {
-                if (run.count > 0)
-                    all.add(run.rows.open());
-            }
-            for (int row = rows.firstFrom(0); row != DocIdSetIterator.NO_MORE_DOCS; row = rows.firstFrom(row + 1))
-                writer.add(row);
-            writer.finish(names);
-        }
-        catch (IOException | RuntimeException | FSError e)
-        {
-            deleteQuietly(file);
-            throw e;
-        }
+        SharedRowsFile written;
         try
         {
-            return new Run(others, file, new SharedRowsFile(file, false));
+            try (SharedRowsFile.Writer writer = new SharedRowsFile.Writer(file))
+            {
+                List<String> notSharing = new ArrayList<>();
+                notSharing.add(segment.key());
+                for (Comparison comparison : done)
+                {
+                    S other = comparison.other;
+                    boolean isEmpty = comparison.countOf(segment) == 0;
+                    if (isEmpty)
+                        notSharing.add(other.key());
+                    else
+                        write(writer, comparison, segment, other);
+                    // if both share no rows, one of them tells
+                    if (!isEmpty || comparison.countOf(other) > 0 || comparison.hasExtra || segment.hasExtraComparisons(other) || other.hasExtraComparisons(segment))
+                        write(writer, comparison, other, segment);
+                }
+                if (notSharing.size() > 1)
+                    writer.endList(notSharing);
+                writer.finish();
+            }
+            written = new SharedRowsFile(file, false);
         }
         catch (IOException | RuntimeException | FSError e)
         {
             deleteQuietly(file);
             throw e;
         }
+        synchronized (this)
+        {
+            Written ofAll = new Written(file, written, written.lists().size());
+            Map<String, S> byKey = new HashMap<>();
+            byKey.put(segment.key(), segment);
+            for (Comparison comparison : done)
+                byKey.put(comparison.other.key(), comparison.other);
+            for (SharedRowsFile.RowsOfSegment list : written.lists())
+            {
+                String key = list.names().get(0);
+                Set<String> others = new HashSet<>(list.names().subList(1, list.names().size()));
+                // some can have gone since then
+                others.removeIf(other -> isGone(byKey.get(other)));
+                Run run = new Run(others, ofAll, list);
+                if (others.isEmpty() || isGone(byKey.get(key)))
+                    run.drop();
+                else
+                    insert(key, run);
+            }
+        }
+    }
+
+    private void write(SharedRowsFile.Writer writer, Comparison comparison, S segment, S other) throws IOException
+    {
+        try (RowList rows = comparison.rowsOf(segment))
+        {
+            for (int row = rows.firstFrom(0); row != DocIdSetIterator.NO_MORE_DOCS; row = rows.firstFrom(row + 1))
+                writer.add(row, rows.isOlder());
+        }
+        writer.endList(List.of(segment.key(), other.key()));
     }
 
     /**
@@ -1292,21 +1415,14 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         String key = segment.key();
         if (!isLoaded || comparing > 0)
             forgotten.add(key);
-        for (Run run : runs.getOrDefault(key, Collections.emptyList()))
-            run.drop();
-        runs.remove(key);
-        for (Map.Entry<String, List<Run>> ofSegment : runs.entrySet())
+        Map<String, Run> gone = runs.remove(key);
+        if (gone != null)
+            gone.forEach((other, run) -> leaveOut(run, other));
+        for (Map<String, Run> ofSegment : runs.values())
         {
-            List<Run> kept = new ArrayList<>();
-            for (Run run : ofSegment.getValue())
-            {
-                // one with others that are still there stays as it is, with some rows too many
-                if (run.others.remove(key) && run.others.isEmpty())
-                    run.drop();
-                else
-                    kept.add(run);
-            }
-            ofSegment.setValue(kept);
+            Run run = ofSegment.remove(key);
+            if (run != null)
+                leaveOut(run, key);
         }
     }
 
@@ -1330,8 +1446,8 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
     @Override
     public synchronized void close()
     {
-        for (List<Run> ofSegment : runs.values())
-            ofSegment.forEach(Run::release);
+        for (Map<String, Run> ofSegment : runs.values())
+            new HashSet<>(ofSegment.values()).forEach(Run::release);
         runs.clear();
         isClosed = true;
     }

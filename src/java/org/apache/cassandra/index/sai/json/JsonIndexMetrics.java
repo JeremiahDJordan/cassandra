@@ -38,10 +38,7 @@ final class JsonIndexMetrics extends AbstractMetrics
         Metrics.register(createMetricName("MemtableOnHeapIndexBytes"), (Gauge<Long>) group::memtableBytesOnHeap);
         Metrics.register(createMetricName("MemtableOffHeapIndexBytes"), (Gauge<Long>) group::memtableBytesOffHeap);
         if (group.areMerged())
-        {
             Metrics.register(createMetricName("SSTableRowsInParts"), (Gauge<Long>) group.segments.sharedRows::count);
-            Metrics.register(createMetricName("SkippedPartsBytes"), (Gauge<Long>) group.withoutPlace::bytes);
-        }
     }
 
     private static long diskUsedBytes(JsonIndex index)

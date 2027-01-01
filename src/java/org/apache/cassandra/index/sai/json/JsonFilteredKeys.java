@@ -20,7 +20,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -115,7 +114,7 @@ final class JsonFilteredKeys implements FilteredKeys
         }
         try
         {
-            conditions = FilterConditions.orAnyDocument(group.index.conditions(expression.query().filter(), view, null, Collections.emptyList(), null, 0, nowInSec, work).conditions);
+            conditions = FilterConditions.orAnyDocument(group.index.conditions(expression.query().filter(), view, null, nowInSec, work).conditions);
         }
         catch (IOException e)
         {
@@ -270,7 +269,7 @@ final class JsonFilteredKeys implements FilteredKeys
 
         if (rows.length < isRetained.length)
             rows = new int[isRetained.length];
-        RowsOfKeys found = RowsOfKeys.find(view, keys, segment -> true, key -> !isRetained[key], false, this, work);
+        RowsOfKeys found = RowsOfKeys.find(view, keys, key -> !isRetained[key], this, work);
         int[] positions = new int[isRetained.length];
         int pair = 0;
         for (int i = 0; i < view.segments().size(); i++)

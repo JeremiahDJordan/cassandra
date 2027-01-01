@@ -111,12 +111,14 @@ public class WholeKeysTest
     private static final class Row extends Place
     {
         private final long timestamp;
+        private final long oldestTimestamp;
         private final long hash;
 
-        private Row(Partition partition, ByteBuffer clustering, long timestamp, long hash)
+        private Row(Partition partition, ByteBuffer clustering, long timestamp, long oldestTimestamp, long hash)
         {
             super(partition.token, partition.key, clustering);
             this.timestamp = timestamp;
+            this.oldestTimestamp = oldestTimestamp;
             this.hash = hash;
         }
     }
@@ -153,7 +155,10 @@ public class WholeKeysTest
                 if (partition.first < rows.size() && rows.get(rows.size() - 1).clustering.equals(clustering))
                     continue;
                 long hash = random.nextInt(10) == 0 ? KeyedRows.DELETION : 1 + (random.nextLong() >>> 17);
-                rows.add(new Row(partition, clustering, bitsOfTime == 0 ? 5 : random.nextLong() >> Long.SIZE - bitsOfTime, hash));
+                long timestamp = bitsOfTime == 0 ? 5 : random.nextLong() >> Long.SIZE - bitsOfTime;
+                // most rows have only one time
+                long oldest = random.nextInt(50) == 0 ? Math.min(timestamp, random.nextLong() >> random.nextInt(Long.SIZE)) : timestamp;
+                rows.add(new Row(partition, clustering, timestamp, oldest, hash));
             }
             partition.end = rows.size();
             if (partition.first < partition.end || deletion != RowKeysReader.NO_DELETION)
@@ -236,7 +241,7 @@ public class WholeKeysTest
             {
                 writer.startPartition(partition.token, partition.key, partition.deletion);
                 for (Row row : rows.rows.subList(partition.first, partition.end))
-                    writer.add(row.clustering, row.timestamp, row.hash);
+                    writer.add(row.clustering, row.timestamp, row.oldestTimestamp, row.hash);
             }
             assertThat(writer.rows()).isEqualTo(rows.rows.size());
             writer.finish();
@@ -279,6 +284,8 @@ public class WholeKeysTest
                 assertThat(cursor.key()).isEqualTo(row.key);
                 assertThat(cursor.clustering()).isEqualTo(row.clustering);
                 assertThat(cursor.timestamp()).isEqualTo(row.timestamp);
+                assertThat(cursor.oldestTimestamp()).isEqualTo(row.oldestTimestamp);
+                assertThat(cursor.oldestTimestamp(i)).isEqualTo(row.oldestTimestamp);
                 assertThat(cursor.hash()).isEqualTo(row.hash);
             }
             assertThat(hasRow).isFalse();
@@ -467,7 +474,7 @@ public class WholeKeysTest
                             tokens[row] = Long.MIN_VALUE + (row + 1) * (Long.MAX_VALUE / count * 2);
                         int length = kind < 2 ? 0 : kind == 2 ? random.nextInt(1000) : kind == 3 ? random.nextInt(100) == 0 ? 10_000 : 5 : row < count / 2 ? 0 : 1500;
                         written[row] = ByteBufferUtil.bytes(String.format("key %06d", row) + "x".repeat(length));
-                        writer.add(tokens[row], written[row], row, 1);
+                        writer.add(tokens[row], written[row], row, row, 1);
                     }
                     writer.finish();
                 }
@@ -661,7 +668,7 @@ public class WholeKeysTest
             {
                 token += random.nextInt(50) == 0 ? 0 : 2 + random.nextInt(10);
                 tokens[row] = token;
-                writer.add(token, ByteBufferUtil.bytes(String.format("key %06d", row)), row, 1);
+                writer.add(token, ByteBufferUtil.bytes(String.format("key %06d", row)), row, row, 1);
             }
             writer.finish();
         }

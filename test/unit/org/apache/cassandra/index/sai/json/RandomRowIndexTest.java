@@ -151,7 +151,6 @@ public class RandomRowIndexTest extends JsonIndexTester
     @After
     public void restore()
     {
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
         SharedRows.rowsOfAPart = 1 << 18;
         RowSearch.rowsOfWindow = 1 << 20;
         SharedWalk.nanosAlone = nanosAlone;
@@ -163,7 +162,6 @@ public class RandomRowIndexTest extends JsonIndexTester
     {
         JsonSortedEntries.firstBatch = areSmall ? 1 : 32;
         JsonSortedEntries.maxBatch = areSmall ? 3 : 1024;
-        DividedRows.minLookUps = areSmall ? 0 : 1000;
     }
 
     @Ignore("The index needs a table without clustering columns")
@@ -190,8 +188,6 @@ public class RandomRowIndexTest extends JsonIndexTester
         lastTimestamp = 1000 * time;
         purges = random.nextInt(3) == 0;
         // the ways for many rows
-        // with a few at once it can be told from them that there are too many
-        DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[random.nextInt(3)];
         SharedRows.rowsOfAPart = random.nextBoolean() ? 2 : 1 << 18;
         RowSearch.rowsOfWindow = random.nextBoolean() ? 1 + random.nextInt(5) : 1 << 20;
         // other threads help with each pattern

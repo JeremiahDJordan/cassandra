@@ -22,11 +22,13 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
@@ -122,6 +124,8 @@ public final class SegmentCondition
     private Map<SegmentReader, Supplier<ListedRows>> listsBySegment;
     @Nullable
     private Map<MemorySearch.Shard, Supplier<int[]>> rowsByShard;
+    @Nullable
+    private Map<MemorySearch.Shard, RowTest> testsByShard;
     /** Whether it is about the whole value at a path, of which a segment can have a part. */
     private boolean needsWholeValue;
     private boolean isExact = true;
@@ -178,6 +182,34 @@ public final class SegmentCondition
         return not(rows);
     }
 
+    /**
+     * The documents that aren't among some, which are only told of single rows.
+     *
+     * @param lists as for {@link #rows}
+     * @param tests for each shard whether a row is one of them
+     */
+    public static SegmentCondition notRowsOf(Map<SegmentReader, Supplier<ListedRows>> lists, Map<MemorySearch.Shard, RowTest> tests)
+    {
+        SegmentCondition rows = rows(lists, Map.of());
+        rows.isExact = true;
+        rows.testsByShard = tests;
+        return not(rows);
+    }
+
+    /**
+     * @return whether {@link #leavesOut} tells which rows of a shard match
+     */
+    boolean isTest()
+    {
+        return kind == Kind.NOT && members.get(0).testsByShard != null;
+    }
+
+    boolean leavesOut(MemorySearch.Shard shard, int row) throws IOException
+    {
+        RowTest test = members.get(0).testsByShard.get(shard);
+        return test != null && test.contains(row);
+    }
+
     SegmentCondition in(SegmentReader segment)
     {
         if (listsBySegment == null)
@@ -202,6 +234,16 @@ public final class SegmentCondition
         for (String column : columns)
             any.get(i++).addKey(column, SegmentKeys.DELETION, new byte[0]);
         return union(any);
+    }
+
+    /**
+     * A part of a row deletes something of one column, but not of the whole row.
+     */
+    public static SegmentCondition hasDeletionOnlyIn(String column)
+    {
+        SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, column);
+        condition.addKey(column, SegmentKeys.DELETION, new byte[0]);
+        return condition;
     }
 
     /**
@@ -289,6 +331,26 @@ public final class SegmentCondition
         return columns;
     }
 
+    /**
+     * @return the paths that it is about if it has no members, {@code null} if not all of them are known
+     */
+    @Nullable
+    public List<String> paths(@Nullable TextPaths texts)
+    {
+        List<String> paths = new ArrayList<>();
+        for (int i = 0; text != null && i < text.pathCount(); i++)
+            paths.add(texts.path(text.path(i)));
+        if (text == null && prefix != null)
+            paths.add(SegmentKeys.path(prefix));
+        for (String path : paths)
+        {
+            // one for the texts of all members of an object is more than one value
+            if (path.isEmpty() || SegmentKeys.isOfAny(path) || text != null && TextPaths.isOfMembers(EscapedPaths.split(path)))
+                return null;
+        }
+        return paths.isEmpty() ? null : paths;
+    }
+
     private static String column(String path)
     {
         return EscapedPaths.join(EscapedPaths.split(path).subList(0, 1));
@@ -311,6 +373,14 @@ public final class SegmentCondition
         copy.isExact = isExact;
         copy.hasKnownDoubts = hasKnownDoubts;
         return copy;
+    }
+
+    /**
+     * @return whether the index has a list of exactly the rows that match
+     */
+    public boolean isExists()
+    {
+        return kind == Kind.EXISTS;
     }
 
     public boolean isUnion()
@@ -992,7 +1062,7 @@ public final class SegmentCondition
     /**
      * @return whether a search goes through lists of words
      */
-    boolean hasWords()
+    public boolean hasWords()
     {
         for (SegmentCondition member : members)
         {
@@ -1336,6 +1406,40 @@ public final class SegmentCondition
     public static SegmentCondition text(TextQuery query, SearchLimit work)
     {
         return new SegmentCondition(query.isLongWalk() ? query.ofOneSearch() : query, work);
+    }
+
+    /**
+     * Takes words apart that can be in the texts of several columns.
+     *
+     * @param texts the analyzed paths of the index
+     * @param isWritten whether a write replaces all of a column
+     * @return a condition made of others that are each on one word in one column, {@code null} if it is on one column or can't be told from these
+     */
+    @Nullable
+    public SegmentCondition byColumns(@Nullable TextPaths texts, Predicate<String> isWritten)
+    {
+        if (text == null)
+            return null;
+        List<String> columns = new ArrayList<>(text.pathCount());
+        for (int i = 0; i < text.pathCount(); i++)
+            columns.add(column(texts.path(text.path(i))));
+        List<List<TextQuery>> words = new HashSet<>(columns).size() < 2 ? null : text.byWordAndPart(columns);
+        if (words == null)
+            return null;
+        List<SegmentCondition> all = new ArrayList<>(words.size());
+        for (List<TextQuery> word : words)
+        {
+            List<SegmentCondition> any = new ArrayList<>(word.size());
+            for (TextQuery inColumn : word)
+            {
+                SegmentCondition condition = text(inColumn, work);
+                condition.isExact = isExact;
+                condition.needsWholeValue = needsWholeValue && !isWritten.test(column(texts.path(inColumn.path(0))));
+                any.add(condition);
+            }
+            all.add(union(any));
+        }
+        return text.isAll() ? intersection(all, work) : union(all);
     }
 
     private static byte[] next(byte[] key)
