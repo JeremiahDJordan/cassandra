@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.json.query;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import javax.annotation.Nullable;
@@ -25,6 +26,7 @@ import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.pattern.StringPattern;
+import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.TextPhrase;
 import org.apache.cassandra.index.json.text.TextQuery;
 
@@ -79,6 +81,15 @@ public abstract class Filter
     }
 
     /**
+     * @param ranked a search for the same documents as a part of this filter
+     * @return this filter with the terms that it knows in place of the patterns of that part
+     */
+    public Filter withFoundWords(RankedText ranked)
+    {
+        return this;
+    }
+
+    /**
      * @return the paths and the operators, without the literals, which are user data
      */
     @Override
@@ -114,6 +125,20 @@ public abstract class Filter
         public List<Filter> members()
         {
             return members;
+        }
+
+        @Override
+        public Filter withFoundWords(RankedText ranked)
+        {
+            List<Filter> changed = new ArrayList<>(members.size());
+            boolean isSame = true;
+            for (Filter member : members)
+            {
+                Filter withWords = member.withFoundWords(ranked);
+                isSame &= withWords == member;
+                changed.add(withWords);
+            }
+            return isSame ? this : new Group(kind(), changed);
         }
 
         @Override
@@ -247,6 +272,13 @@ public abstract class Filter
         public TextQuery query()
         {
             return query;
+        }
+
+        @Override
+        public Filter withFoundWords(RankedText ranked)
+        {
+            TextQuery withWords = isNegated ? query : ranked.filter(query);
+            return withWords == query ? this : new TextMatch(paths, withWords, false);
         }
 
         public boolean isNegated()
