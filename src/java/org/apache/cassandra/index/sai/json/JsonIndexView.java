@@ -653,17 +653,35 @@ final class JsonIndexView implements Closeable
      */
     boolean canHaveExpired(long nowInSec)
     {
+        return canHaveExpiredInMemory(nowInSec) || canHaveExpiredOnDisk(nowInSec);
+    }
+
+    boolean canHaveExpiredOnDisk(long nowInSec)
+    {
+        for (Segment segment : segments)
+        {
+            if (canHaveExpired(segment, nowInSec))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * A write during the search can change it, which doesn't matter for what the view has.
+     */
+    boolean canHaveExpiredInMemory(long nowInSec)
+    {
         for (Memtable memtable : fragment.memtables)
         {
             if (memtable.hasExpiringData() && memtable.getMinLocalDeletionTime() <= nowInSec)
                 return true;
         }
-        for (Segment segment : segments)
-        {
-            if (segment.sstable != null && segment.sstable.getMaxTTL() != Cell.NO_TTL && segment.sstable.getMinLocalDeletionTime() <= nowInSec)
-                return true;
-        }
         return false;
+    }
+
+    static boolean canHaveExpired(Segment segment, long nowInSec)
+    {
+        return segment.sstable != null && segment.sstable.getMaxTTL() != Cell.NO_TTL && segment.sstable.getMinLocalDeletionTime() <= nowInSec;
     }
 
     /**

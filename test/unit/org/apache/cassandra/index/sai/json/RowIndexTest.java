@@ -58,6 +58,7 @@ import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.json.text.SharedWalk;
+import org.apache.cassandra.index.sai.disk.json.PatternMatches;
 import org.apache.cassandra.index.sai.disk.json.RowSearch;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.inject.Injections;
@@ -1374,6 +1375,83 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * Only the rows are read of which something that the filter asks for can have expired.
+     */
+    @Test
+    public void testCountOfRowsThatExpire() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 100; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, ?)", id, id % 10, id % 2);
+        for (int id = 100; id < 110; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, 3, 1) USING TTL 10000", id);
+        for (int id = 110; id < 120; id++)
+        {
+            execute("INSERT INTO %s (id, a, b) VALUES (?, 3, 1)", id);
+            execute("UPDATE %s USING TTL 40000 SET a = 3 WHERE id = ?", id);
+        }
+        // a tombstone is older than all that expires
+        execute("UPDATE %s SET c = null WHERE id = 0");
+        long written = FBUtilities.nowInSeconds();
+        beforeAndAfterFlush(() -> {
+            assertCount(written, 30, 0, "{\"a\": 3}");
+            assertCount(written, 120, 0, "{}");
+            // the rows are gone
+            assertCount(written + 20_000, 20, 0, "{\"a\": 3}");
+            assertCount(written + 20_000, 60, 0, "{\"b\": 1}");
+            assertCount(written + 20_000, 90, 0, "{\"a\": {\"$ne\": 3}}");
+            assertCount(written + 20_000, 110, 0, "{}");
+            // the values, too
+            assertCount(written + 60_000, 10, 10, "{\"a\": 3}");
+            assertCount(written + 60_000, 60, 0, "{\"b\": 1}");
+            assertCount(written + 60_000, 100, 10, "{\"a\": {\"$ne\": 3}}");
+            assertCount(written + 60_000, 10, 10, "{\"a\": {\"$exists\": false}}");
+            assertCount(written + 60_000, 110, 0, "{}");
+        });
+    }
+
+    private void assertCount(long nowInSec, long expected, long reads, String filter)
+    {
+        QueryState state = new QueryState(ClientState.forInternalCalls(), Long.MIN_VALUE, nowInSec);
+        // the rows of a condition are kept from its second use
+        for (int time = 0; time < 3; time++)
+        {
+            String as = filter + " at " + nowInSec;
+            long before = countedFromLists();
+            long read = rowsRead();
+            assertThat(executeLocalSearch(state, "SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}').one().getLong("count")).as(as).isEqualTo(expected);
+            assertThat(countedFromLists() - before).as(as).isOne();
+            assertThat(rowsRead() - read).as(as).isEqualTo(reads);
+        }
+    }
+
+    /**
+     * A deletion during a count gives the memtable an older time, at which nothing of the view has expired.
+     */
+    @Test
+    public void testCountDuringADeletion() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 20; id++)
+            execute("INSERT INTO %s (id, a) VALUES (?, 3) USING TTL 100000", id);
+        long later = FBUtilities.nowInSeconds() + 1000;
+        assertThat(countAt(later, "{\"a\": 3}")).isEqualTo(20);
+        Injections.Hold count = Injections.newHold("count_has_its_conditions")
+                                          .add(InvokePointBuilder.newInvokePoint().onClass(PatternMatches.class.getName()).onMethod("findInAll").atEntry())
+                                          .build();
+        Injections.inject(count);
+        CompletableFuture<Long> counted = CompletableFuture.supplyAsync(() -> countAt(later, "{\"a\": 3}"));
+        count.awaitHeld();
+        execute("DELETE FROM %s WHERE id = 100");
+        count.release();
+        assertThat(counted.get(60, TimeUnit.SECONDS)).isEqualTo(20);
+    }
+
+    /**
      * The index has no values of the vector, and a compaction can take over what the index has of the other part.
      */
     @Test
@@ -2061,6 +2139,39 @@ public class RowIndexTest extends JsonIndexTester
         compact();
         assertThat(count("{}")).isEqualTo(10_000);
         assertThat(count("{\"a\": 1}")).isEqualTo(9_999);
+    }
+
+    /**
+     * The index has no values of that column, but it was the only one that the row had.
+     */
+    @Test
+    public void testCountAfterDropOfAColumnWithoutIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, v vector<float, 2>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 1; id < 4; id++)
+            execute("UPDATE %s SET v = [1, 2] WHERE id = ?", id);
+        execute("UPDATE %s SET a = 1, v = [1, 2] WHERE id = 4");
+        execute("UPDATE %s SET v = [1, 2] WHERE id = 5");
+        execute("UPDATE %s USING TTL 10000 SET a = 1 WHERE id = 5");
+        execute("INSERT INTO %s (id) VALUES (6) USING TTL 10000");
+        execute("UPDATE %s SET v = [1, 2] WHERE id = 6");
+        flush();
+        // one of them has a second part
+        execute("UPDATE %s SET v = [1, 3] WHERE id = 1");
+        flush();
+        assertThat(count("{}")).isEqualTo(6);
+        execute("ALTER TABLE %s DROP v");
+        assertThat(execute("SELECT id FROM %s").size()).isEqualTo(3);
+        assertThat(count("{}")).isEqualTo(3);
+        assertThat(count("{\"a\": {\"$exists\": false}}")).isOne();
+        // the index still says that the row with an expired value has another one
+        long later = FBUtilities.nowInSeconds() + 20_000;
+        assertThat(countAt(later, "{}")).isOne();
+        assertThat(countAt(later, "{\"id\": {\"$gte\": 0}}")).isOne();
+        assertThat(countAt(later, "{\"a\": {\"$exists\": false}}")).isZero();
+        assertThat(search("{\"filter\": {\"a\": {\"$exists\": false}}}").size()).isOne();
     }
 
     /**

@@ -284,6 +284,12 @@ final class RowDocuments implements DocumentSource
     }
 
     @Override
+    public String pathOfMarker()
+    {
+        return EscapedPaths.join(List.of(table.get().partitionKeyColumns().get(0).name.toString()));
+    }
+
+    @Override
     public boolean areMerged()
     {
         return true;
@@ -447,6 +453,9 @@ final class RowDocuments implements DocumentSource
             long ofRow = expiry(false);
             if (ofRow != NEVER)
                 document.addExpiry("", ofRow);
+            LivenessInfo marker = row.primaryKeyLivenessInfo();
+            if (marker.isExpiring() && marker.localExpirationTime() < ofRow)
+                document.addExpiry(pathOfMarker(), marker.localExpirationTime());
             for (ColumnData ofColumn : data)
             {
                 String name = ofColumn.column().name.toString();

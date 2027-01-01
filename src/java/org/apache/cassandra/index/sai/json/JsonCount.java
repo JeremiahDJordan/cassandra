@@ -192,10 +192,13 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         return null;
     }
 
+    /**
+     * Only the documents of whole rows have the times when something of them expires.
+     */
     @Nullable
     private String reasonToRead(JsonIndexView view)
     {
-        return view.canHaveExpired(command.nowInSec()) ? "some data can have expired" : view.reasonToRead();
+        return !group.index.documents().areMerged() && view.canHaveExpired(command.nowInSec()) ? "some data can have expired" : view.reasonToRead();
     }
 
     private static OptionalLong readInstead(JsonIndexGroup group, String reason)
@@ -460,7 +463,8 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
     }
 
     /**
-     * Counts the rows that one source has all of from the lists, and reads the others that may match.
+     * Counts the rows that one source has all of from the lists, and reads the others that may match. Those of which something that the filter asks for can have
+     * expired are read, too.
      *
      * @return -1 if more divided rows can match than can be read, or if a condition was left to the documents
      */
@@ -469,13 +473,18 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         TreeSet<RowKey> keys = new TreeSet<>();
         List<SegmentCondition> wanted = new ArrayList<>(filter);
         long found = 0;
+        List<SegmentCondition> conditions = expression.query().filter().kind() == Filter.Kind.EVERY_DOCUMENT ? Collections.emptyList() : filter;
+        boolean canChangeInMemory = view.canHaveExpiredInMemory(command.nowInSec());
+        boolean canHaveExpired = canChangeInMemory || view.canHaveExpiredOnDisk(command.nowInSec());
         if (view.dividedRows() != null)
         {
-            List<SegmentCondition> conditions = expression.query().filter().kind() == Filter.Kind.EVERY_DOCUMENT ? Collections.emptyList() : filter;
-            DividedRows divided = new DividedRows(view, conditions, Collections.emptyList(), null, 0, work);
+            DividedRows divided = new DividedRows(view, canHaveExpired ? orExpired(conditions, work) : conditions, Collections.emptyList(), null, 0, work);
             if (!divided.isEmpty())
             {
-                found = divided.count(conditions, columns(), limit.remainingSteps() / SearchSteps.ROW_READ, (source, row) -> add(view, source, row, keys, work, limit));
+                if (canHaveExpired)
+                    return -1;
+                long most = limit.remainingSteps() / SearchSteps.ROW_READ;
+                found = divided.count(conditions, columns(), most, (source, row) -> add(view, source, row, keys, work, limit));
                 if (found < 0)
                     return -1;
                 wanted.add(divided.notCandidates());
@@ -503,6 +512,18 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             }
         }
 
+        List<SegmentCondition> lasting = wanted;
+        List<SegmentCondition> changing = Collections.emptyList();
+        if (canHaveExpired)
+        {
+            SegmentCondition canChange = canChange(conditions, work);
+            lasting = new ArrayList<>(wanted);
+            lasting.add(SegmentCondition.not(canChange));
+            changing = orExpired(wanted, work);
+            changing.add(canChange);
+            changing.add(SegmentCondition.not(SegmentCondition.isGone(command.nowInSec(), true, work)));
+        }
+
         view.askForEdges(work);
         List<SegmentReader> readers = new ArrayList<>(view.segments().size());
         for (Segment segment : view.segments())
@@ -515,20 +536,30 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                 continue;
             // they are read
             int[] notWhole = segment.segment.notWhole;
-            found += RowSearch.count(segment.reader, wanted, runs, notWhole, row -> add(view, segment, row, keys, work, limit), marked, work);
+            boolean canChange = JsonIndexView.canHaveExpired(segment, command.nowInSec());
+            found += RowSearch.count(segment.reader, canChange ? lasting : wanted, runs, notWhole, row -> add(view, segment, row, keys, work, limit), marked, work);
             if (!canBeCounted(wanted))
                 return -1;
+            if (canChange)
+                addChanging(view, segment, changing, runs, keys, work, limit);
         }
         for (int i = 0; i < view.shards().size(); i++)
         {
             Shard shard = view.shards().get(i);
             if (shard.end == 0 || !view.canHaveRowsIn(shard.documents.bounds))
                 continue;
-            RowSet matches = view.searchedShard(i).rows(wanted, true, work);
+            RowSet matches = view.searchedShard(i).rows(canChangeInMemory ? lasting : wanted, true, work);
             if (!canBeCounted(wanted))
                 return -1;
+            RowSet others = canChangeInMemory ? view.searchedShard(i).rows(changing, true, work) : RowSet.empty();
             if (marked != null)
-                marked.add(view.searchedShard(i), matches);
+                marked.add(view.searchedShard(i), matches, others);
+            RowIterator toRead = others.iterator();
+            for (int row = toRead.next(); row != RowIterator.END; row = toRead.next())
+            {
+                if (shard.isLast(row))
+                    add(view, shard, row, keys, work, limit);
+            }
             RowIterator rows = matches.iterator();
             boolean isExact = isExact(wanted);
             // a row whose only cells are deletions has a document, but isn't there
@@ -546,6 +577,55 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         }
         view.spendOnKeyPages(work);
         return found + countMatching(keys.iterator(), controller, work);
+    }
+
+    /**
+     * @param conditions of the filter
+     * @return that something of the columns of the conditions can have expired, or all of the row
+     */
+    private SegmentCondition canChange(List<SegmentCondition> conditions, SearchLimit work)
+    {
+        Set<String> columns = new HashSet<>();
+        for (SegmentCondition condition : conditions)
+        {
+            Set<String> ofCondition = condition.columns(group.index.textPaths());
+            columns.addAll(ofCondition == null ? columns() : ofCondition);
+        }
+        // what is left of a row after its marker has expired can have been in a column that was dropped
+        columns.remove(group.index.documents().pathOfMarker());
+        if (!table.droppedColumns.isEmpty())
+        {
+            columns.addAll(columns());
+            columns.add(group.index.documents().pathOfMarker());
+        }
+        return SegmentCondition.canHaveExpired(columns, command.nowInSec(), work);
+    }
+
+    private List<SegmentCondition> orExpired(List<SegmentCondition> conditions, SearchLimit work)
+    {
+        List<SegmentCondition> others = new ArrayList<>(conditions);
+        others.replaceAll(condition -> condition.orExpired(group.index.textPaths(), command.nowInSec(), work));
+        return others;
+    }
+
+    private void addChanging(JsonIndexView view, Segment segment, List<SegmentCondition> changing, int[] runs, TreeSet<RowKey> keys, SearchLimit work,
+                             PageLimit limit) throws IOException
+    {
+        long[] marks = null;
+        try (RowSearch search = RowSearch.open(segment.reader, segment, changing, runs, true, work))
+        {
+            for (int size = search.next(batch); size > 0; size = search.next(batch))
+            {
+                if (marks == null && marked != null)
+                    marks = marked.marksOf(segment.reader);
+                for (int i = 0; i < size; i++)
+                {
+                    if (marks != null)
+                        marks[batch[i] >> 6] |= 1L << batch[i];
+                    add(view, segment, batch[i], keys, work, limit);
+                }
+            }
+        }
     }
 
     /**

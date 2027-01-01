@@ -697,7 +697,7 @@ The system property `cassandra.index.json.count_from_lists` controls list counti
 `SELECT count(*)` falls back to reading rows when index lists alone cannot decide the count:
 
 * Tables with clustering columns, static columns, strict liveness, or a dropped indexed column.
-* A memtable or SSTable on that replica that holds a TTL cell and whose oldest expiration or deletion time has passed.
+* A memtable or SSTable on that replica that holds a TTL cell and whose oldest expiration or deletion time has passed. A whole-row index reads only the rows that the expiration can have changed.
 * Whole-string `LIKE`, `REGEX`, or `FUZZY` with edits, geo conditions, `_id` or `ids`, and unindexed or wide phrases.
 * Higher consistency levels, and initial version comparisons after writes or flushes.
 

@@ -88,6 +88,16 @@ public interface DocumentSource
     boolean areMerged();
 
     /**
+     * To be called only if the documents are merged.
+     *
+     * @return the path that has the time when the row marker of a part expires, if something else of the part is left then
+     */
+    default String pathOfMarker()
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
      * @param path the segments of a path
      * @return whether several writes can each have a part of the value there, or decide what is there, as elements of a list do
      */
