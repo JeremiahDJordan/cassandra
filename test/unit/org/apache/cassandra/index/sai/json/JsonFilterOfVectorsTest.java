@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.sai.json;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
@@ -35,16 +36,24 @@ import org.junit.Test;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonCQLTester;
+import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.search.NarrowSearches;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
@@ -52,7 +61,9 @@ import org.apache.cassandra.index.sai.plan.KeyFilter;
 import org.apache.cassandra.index.sai.plan.Plan;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS;
@@ -75,6 +86,8 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
         /** Runs once, after the first filter. */
         @Nullable
         private static Runnable actionAfter;
+        /** Of the last filter. */
+        private static long expectedRows;
 
         public FlushedJsonIndex(ColumnFamilyStore baseCfs, IndexMetadata metadata)
         {
@@ -83,11 +96,12 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
 
         @Override
         @Nullable
-        public KeyFilter keyFilter(RowFilter.CustomExpression expression, List<AbstractBounds<PartitionPosition>> ranges, PrimaryKey.Factory keys, QueryContext context)
+        public KeyFilter keyFilter(RowFilter.CustomExpression expression, List<AbstractBounds<PartitionPosition>> ranges, Predicate<SSTableReader> isInRanges, PrimaryKey.Factory keys, QueryContext context)
         {
             if (flushesBefore)
                 baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
-            KeyFilter filter = super.keyFilter(expression, ranges, keys, context);
+            KeyFilter filter = super.keyFilter(expression, ranges, isInRanges, keys, context);
+            expectedRows = filter == null ? 0 : filter.expectedRows();
             if (flushesAfter)
                 baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
             Runnable action = actionAfter;
@@ -633,5 +647,67 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
             JsonFilteredKeys.maxRowsCounted = before;
             NarrowSearches.reset();
         }
+    }
+
+    /**
+     * A node can have sstables with rows of others only. A search on it doesn't look at anything of these.
+     */
+    @Test
+    public void testSSTablesOfOtherNodes() throws Throwable
+    {
+        createTableWithIndexes(FlushedJsonIndex.class);
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        List<String> ids = IntStream.range(0, 30).mapToObj(i -> "k" + i).sorted(Comparator.comparing(id -> table.getPartitioner().getToken(UTF8Type.instance.decompose(id)))).collect(Collectors.toList());
+        List<Token> ends = new ArrayList<>();
+        for (int i = 0; i < ids.size(); i++)
+        {
+            execute("INSERT INTO %s (id, doc, embedding) VALUES (?, ?, ?)", ids.get(i), "{\"kind\": 1, \"name\": \"red\"}", cqlVector(randomVector()));
+            if (i % 10 == 9)
+            {
+                flush();
+                ends.add(table.getPartitioner().getToken(UTF8Type.instance.decompose(ids.get(i))));
+            }
+        }
+        List<String> ofSecond = ids.subList(10, 20);
+        ReplicatedRanges replicated = new ReplicatedRanges();
+        replicated.add(ends.get(0), ends.get(1));
+
+        JsonIndex json = (JsonIndex) table.indexManager.getIndexByName(index);
+        JsonExpression red = json.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"name\"}}}"));
+        JsonExpression ofKind = json.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes("{\"filter\": {\"kind\": 1}}"));
+        List<AbstractBounds<PartitionPosition>> ring = List.of(DataRange.allData(table.getPartitioner()).keyRange());
+        PartitionRangeReadCommand nearest = (PartitionRangeReadCommand) parseReadCommand(String.format("SELECT id FROM %%s WHERE expr(%s, '{\"filter\": {\"kind\": 1}}') ORDER BY embedding ANN OF %s LIMIT 30", index, Arrays.toString(randomVector())));
+        for (ReplicatedRanges ranges : new ReplicatedRanges[]{ null, replicated })
+        {
+            List<String> expected = ranges == null ? ids : ofSecond;
+            assertThat(idsOf(nearest.withReplicatedRanges(ranges))).containsExactlyInAnyOrderElementsOf(expected);
+            assertThat(FlushedJsonIndex.expectedRows).isEqualTo(expected.size());
+            assertThat(json.statistics(red.query().sort().search(), null, ranges, steps -> {}).documents(0)).isEqualTo(expected.size());
+            try (FilteredKeys keys = json.filteredKeys(ofKind, ring, ranges, steps -> {}))
+            {
+                int rows = 0;
+                while (keys.next() != null)
+                    rows++;
+                assertThat(rows).isEqualTo(expected.size());
+            }
+        }
+    }
+
+    private static List<String> idsOf(ReadCommand command)
+    {
+        List<String> ids = new ArrayList<>();
+        try (ReadExecutionController controller = command.executionController(); UnfilteredPartitionIterator partitions = command.executeLocally(controller))
+        {
+            while (partitions.hasNext())
+            {
+                try (UnfilteredRowIterator partition = partitions.next())
+                {
+                    ids.add(UTF8Type.instance.compose(partition.partitionKey().getKey()));
+                    while (partition.hasNext())
+                        partition.next();
+                }
+            }
+        }
+        return ids;
     }
 }

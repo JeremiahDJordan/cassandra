@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.sai.plan;
 
 import java.util.List;
+import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.PartitionPosition;
@@ -29,6 +30,7 @@ import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.Closeable;
 
 /**
@@ -43,10 +45,11 @@ public interface KeyFilter extends Closeable
     {
         /**
          * @param ranges of the query, sorted and without overlaps
+         * @param isInRanges whether an SSTable in them can have rows that this node is asked for
          * @return {@code null} if the expression lets all rows with the indexed column through
          */
         @Nullable
-        KeyFilter keyFilter(RowFilter.CustomExpression expression, List<AbstractBounds<PartitionPosition>> ranges, PrimaryKey.Factory keys, QueryContext context);
+        KeyFilter keyFilter(RowFilter.CustomExpression expression, List<AbstractBounds<PartitionPosition>> ranges, Predicate<SSTableReader> isInRanges, PrimaryKey.Factory keys, QueryContext context);
 
         /**
          * @return the failure of a query with this filter, as the client gets it

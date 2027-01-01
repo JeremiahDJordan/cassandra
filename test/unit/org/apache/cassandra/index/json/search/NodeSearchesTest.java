@@ -512,7 +512,7 @@ public class NodeSearchesTest extends JsonCQLTester
         PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand("SELECT * FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 10");
         TextQuery query = AbstractJsonIndex.expression(command).query().sort().search();
         AbstractJsonIndex json = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
-        RankedText ranked = RankedText.of(query, json.statistics(query, null, steps -> {}), isNarrow);
+        RankedText ranked = RankedText.of(query, json.statistics(query, null, null, steps -> {}), isNarrow);
         return ReplicaSearch.places(new SearchRequest(command, List.of(command.dataRange().keyRange()), null, hasOtherWords ? ranked.withOtherWords() : ranked, rows, foundWords, 1, 0, new BitSet(), SearchRequest.ALL_ROWS, false, false));
     }
 

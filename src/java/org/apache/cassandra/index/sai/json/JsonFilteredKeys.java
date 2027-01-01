@@ -24,6 +24,7 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
@@ -46,6 +47,7 @@ import org.apache.cassandra.index.sai.disk.json.RowSet;
 import org.apache.cassandra.index.sai.disk.json.RowTests;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.utils.concurrent.OpOrder;
@@ -89,8 +91,8 @@ final class JsonFilteredKeys implements FilteredKeys
     @Nullable
     private Iterator<RowKey> matchingNamed;
 
-    JsonFilteredKeys(ColumnFamilyStore cfs, JsonIndexGroup group, JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work,
-                     Supplier<Prefetches> newPrefetches)
+    JsonFilteredKeys(ColumnFamilyStore cfs, JsonIndexGroup group, JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, Predicate<SSTableReader> isInRanges,
+                     SearchLimit work, Supplier<Prefetches> newPrefetches)
     {
         this.cfs = cfs;
         this.ranges = ranges;
@@ -102,7 +104,7 @@ final class JsonFilteredKeys implements FilteredKeys
         reading = cfs.readOrdering.start();
         try
         {
-            view = group.view(ranges, work, newPrefetches);
+            view = group.view(ranges, isInRanges, work, newPrefetches);
             work.countSSTables(view.segments().size());
         }
         catch (Throwable t)

@@ -148,7 +148,7 @@ public final class ReplicatedRanges
     /**
      * @return the ranges in a form that doesn't depend on the version of the receiver, as the sender doesn't know it
      */
-    byte[] serialize(IPartitioner partitioner)
+    public byte[] serialize(IPartitioner partitioner)
     {
         Token.TokenFactory factory = partitioner.getTokenFactory();
         int size = boundSize(factory);
@@ -170,7 +170,7 @@ public final class ReplicatedRanges
         }
     }
 
-    static ReplicatedRanges deserialize(byte[] bytes, IPartitioner partitioner)
+    public static ReplicatedRanges deserialize(byte[] bytes, IPartitioner partitioner)
     {
         Token.TokenFactory factory = partitioner.getTokenFactory();
         try (DataInputBuffer in = new DataInputBuffer(bytes))

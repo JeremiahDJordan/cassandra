@@ -431,7 +431,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         AbstractJsonIndex json = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
         JsonExpression search = json.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes(expression));
         TextQuery query = search.query().sort().search();
-        search = search.withRankedText(RankedText.of(query, json.statistics(query, null, steps -> {}), true));
+        search = search.withRankedText(RankedText.of(query, json.statistics(query, null, null, steps -> {}), true));
         Map<String, Double> scores = new LinkedHashMap<>();
         PartitionRangeReadCommand all = PartitionRangeReadCommand.allDataRead(currentTableMetadata(), FBUtilities.nowInSeconds());
         try (ReadExecutionController controller = all.executionController();
@@ -1622,14 +1622,14 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         for (String other : new String[]{ expression.replace("title", "brand"), expression.replace("red", ""), expression.replace("\"path\"", "\"matchCriteria\": \"all\", \"path\"") })
         {
             TextQuery query = json.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes(other)).query().sort().search();
-            RankedText weights = RankedText.of(query, json.statistics(query, null, steps -> {}), true);
+            RankedText weights = RankedText.of(query, json.statistics(query, null, null, steps -> {}), true);
             assertThatThrownBy(() -> search.withRankedText(weights)).as(other).isInstanceOf(InvalidRequestException.class);
         }
 
         // larger than any that the path has here
         String light = "{\"sort\": {\"$search\": {\"query\": \"nowhere\", \"path\": {\"title\": 0.01}}}}";
         TextQuery heavy = json.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes(light.replace("0.01", "100"))).query().sort().search();
-        RankedText weights = RankedText.of(heavy, json.statistics(heavy, null, steps -> {}), true);
+        RankedText weights = RankedText.of(heavy, json.statistics(heavy, null, null, steps -> {}), true);
         assertThatThrownBy(() -> json.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes(light)).withRankedText(weights))
         .isInstanceOf(InvalidRequestException.class);
     }

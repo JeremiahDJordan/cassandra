@@ -28,6 +28,7 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -66,16 +67,17 @@ final class NamedKeys implements RowKey.Source
 
     /**
      * @param ranges sorted and without overlaps
+     * @param replicated as for {@link AbstractJsonIndex#statistics}
      * @return the keys of the rows on this node that the filter may keep. One that the filter names is there only if its row matches, or if the rest of the
      * filter finds it
      */
     static RowKey.Source filteredKeys(AbstractJsonIndex index, PartitionRangeReadCommand command, JsonExpression expression,
-                                     List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work)
+                                     List<AbstractBounds<PartitionPosition>> ranges, @Nullable ReplicatedRanges replicated, SearchLimit work)
     {
         Set<ByteBuffer> ids = new LinkedHashSet<>();
         JsonExpression rest = expression.withoutNamedKeys(ids);
         if (rest == expression)
-            return index.filteredKeys(expression, ranges, work);
+            return index.filteredKeys(expression, ranges, replicated, work);
 
         List<RowKey> named = new ArrayList<>(ids.size());
         for (ByteBuffer id : ids)
@@ -85,7 +87,7 @@ final class NamedKeys implements RowKey.Source
                 named.add(RowKey.of(key));
         }
         Collections.sort(named);
-        return new NamedKeys(command, expression, work, index.filteredKeys(rest, ranges, work), named);
+        return new NamedKeys(command, expression, work, index.filteredKeys(rest, ranges, replicated, work), named);
     }
 
     /**
