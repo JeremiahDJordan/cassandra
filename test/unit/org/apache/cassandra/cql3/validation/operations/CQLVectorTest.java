@@ -572,4 +572,19 @@ public class CQLVectorTest extends CQLTester.InMemory
         // make sure the function referencing the UDT is dropped before dropping the UDT at cleanup
         execute("DROP FUNCTION " + f);
     }
+
+    @Test
+    public void testClusteringWithEmptyElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c vector<varint, 2>, v int, PRIMARY KEY (k, c)) WITH memtable = 'trie'");
+        execute("INSERT INTO %s (k, c, v) VALUES (0, [1, 2], 1)");
+        // [1, empty], which is refused as a literal
+        ByteBuffer vector = ByteBufferUtil.hexToBytes("010100");
+        execute("INSERT INTO %s (k, c, v) VALUES (0, ?, 2)", vector);
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT v FROM %s WHERE k = 0"), row(2), row(1));
+            assertRows(execute("SELECT v FROM %s WHERE k = 0 AND c = ?", vector), row(2));
+        });
+    }
 }
