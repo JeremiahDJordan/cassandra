@@ -230,7 +230,7 @@ final class JsonIndexSearcher implements Index.Searcher
         {
             super(cfs, command, executionController);
             this.view = view;
-            filterConditions = group.index.conditions(filter, view, null, Collections.emptyList(), ConditionChoice.Read.IN_NO_ORDER, 0, work);
+            filterConditions = group.index.conditions(filter, view, null, Collections.emptyList(), ConditionChoice.Read.IN_NO_ORDER, 0, command.nowInSec(), work);
             conditions = new ConditionChoice(view, lookedFor.apply(filterConditions), command.limits().count(), ConditionChoice.Read.IN_NO_ORDER, work);
             this.ranges = ranges;
             this.limit = limit;

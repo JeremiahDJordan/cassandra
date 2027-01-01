@@ -145,13 +145,11 @@ public final class PreparedDocument
     }
 
     /**
-     * For a column with a cell that isn't there any more at some time.
-     *
-     * @param path the name of the column
+     * @param path the name of a column of which something isn't there any more at a time, or an empty one if nothing of the row is
      */
-    public void addExpiring(String path)
+    public void addExpiry(String path, long localDeletionTime)
     {
-        byte[] key = SegmentKeys.key(SegmentKeys.prefix(path, SegmentKeys.DELETION), SegmentKeys.CAN_EXPIRE);
+        byte[] key = SegmentKeys.key(SegmentKeys.prefix(path, SegmentKeys.DELETION), SegmentKeys.expiry(localDeletionTime));
         add(key, key.length);
     }
 

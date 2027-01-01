@@ -22,10 +22,12 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.OptionalLong;
 import java.util.PriorityQueue;
 import java.util.Queue;
+import java.util.Set;
 
 import javax.annotation.Nullable;
 
@@ -48,12 +50,13 @@ import org.apache.cassandra.index.json.UnorderedSearch;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.search.PageLimit;
+import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
+import org.apache.cassandra.index.sai.disk.json.RowSearch;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
 /**
@@ -70,6 +73,7 @@ abstract class BatchedEntries implements SortedEntries
     final List<AbstractBounds<PartitionPosition>> ranges;
     final Comparator<SortedPlace> order;
     final SearchLimit work;
+    private final long nowInSec;
     /** The place that the next entries come after, that of the last one that was given or left out. */
     @Nullable
     SortedPlace after;
@@ -91,6 +95,9 @@ abstract class BatchedEntries implements SortedEntries
     /** The number of all that match, as {@link JsonMatches} takes it. */
     @Nullable
     private OptionalLong count;
+    /** The rows that were read at the start because a value has expired, which can be that of their place. */
+    private final Set<RowKey> expired = new HashSet<>();
+    private long bytesOfExpired;
 
     /**
      * An entry with the document that it is of.
@@ -122,7 +129,7 @@ abstract class BatchedEntries implements SortedEntries
      * @param read how the row of each entry is read
      */
     BatchedEntries(ColumnFamilyStore cfs, JsonIndexGroup group, JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges,
-                   Comparator<SortedPlace> order, @Nullable SortedPlace after, int limit, ConditionChoice.Read read, SearchLimit work)
+                   Comparator<SortedPlace> order, @Nullable SortedPlace after, int limit, ConditionChoice.Read read, long nowInSec, SearchLimit work)
     {
         this.cfs = cfs;
         this.group = group;
@@ -131,6 +138,7 @@ abstract class BatchedEntries implements SortedEntries
         this.ranges = ranges;
         this.order = order;
         this.after = after;
+        this.nowInSec = nowInSec;
         this.work = work;
         this.isOver = expression.query().filter().kind() == Filter.Kind.NOTHING;
 
@@ -147,7 +155,7 @@ abstract class BatchedEntries implements SortedEntries
         }
         try
         {
-            filter = group.index.conditions(expression.query().filter(), view, group.index.pathOfPlace(expression.query().sort()), group.index.columnsOfPlace(expression.query().sort(), view), read, limit, work);
+            filter = group.index.conditions(expression.query().filter(), view, group.index.pathOfPlace(expression.query().sort()), group.index.columnsOfPlace(expression.query().sort(), view), read, limit, nowInSec, work);
             conditions = new ConditionChoice(view, filter.conditions, limit, read, work);
         }
         catch (IOException e)
@@ -173,6 +181,7 @@ abstract class BatchedEntries implements SortedEntries
         this.expression = expression;
         this.ranges = others.ranges;
         this.order = expression.order();
+        this.nowInSec = others.nowInSec;
         this.work = others.work;
         this.isOver = others.isOver;
         this.reading = others.reading;
@@ -206,6 +215,8 @@ abstract class BatchedEntries implements SortedEntries
         if (notWhole == null)
         {
             List<Found> all = isOver ? new ArrayList<>() : readNotWhole();
+            if (!isOver)
+                readExpired(all);
             if (!isOver && filter.divided() != null)
                 readWithoutPlace(all);
             notWhole = new PriorityQueue<>(Math.max(1, all.size()), (left, right) -> order.compare(left.place, right.place));
@@ -307,7 +318,7 @@ abstract class BatchedEntries implements SortedEntries
      */
     boolean isPlacedByRead(Found entry)
     {
-        return false;
+        return expired.contains(entry.place.key);
     }
 
     /**
@@ -317,6 +328,79 @@ abstract class BatchedEntries implements SortedEntries
     List<String> columnsReadAtStart()
     {
         return columnsOfPlace();
+    }
+
+    /**
+     * @return the time at which a row has its place. A document that expires as a whole has one until the query leaves it out
+     */
+    final long timeOfPlace()
+    {
+        return documents.areMerged() ? nowInSec : 0;
+    }
+
+    /**
+     * Reads the rows with an expired value of the order, whose entries are still at its place. Rows that are gone are left out.
+     */
+    private void readExpired(List<Found> all) throws IOException
+    {
+        if (!documents.areMerged() || !view.canHaveExpired(nowInSec))
+            return;
+        Set<String> columns = group.index.columnsOfPlace(expression.query().sort(), view);
+        if (columns.isEmpty())
+            return;
+        // they were read for another reason
+        for (Found entry : all)
+            expired.add(entry.place.key);
+        DividedRows divided = filter.divided();
+        List<SegmentCondition> wanted = new ArrayList<>(conditions.lookedUp());
+        wanted.add(SegmentCondition.hasExpired(columns, nowInSec, work));
+        wanted.add(SegmentCondition.not(SegmentCondition.isGone(nowInSec, true, work)));
+        if (divided != null)
+        {
+            wanted.add(divided.notCandidates());
+            divided.forEachExpired(columns, nowInSec, (source, row) -> {
+                if (filter.canMatch(source.rowKey(row)))
+                    readExpired(source, row, all);
+            });
+        }
+        int[] batch = new int[1024];
+        for (JsonIndexView.Segment segment : view.segments())
+        {
+            int[] runs = segment.rowsIn(work);
+            if (runs.length == 0)
+                continue;
+            try (RowSearch search = RowSearch.open(segment.reader, segment, wanted, runs, true, work))
+            {
+                for (int size = search.next(batch); size > 0; size = search.next(batch))
+                {
+                    for (int i = 0; i < size; i++)
+                        readExpired(segment, batch[i], all);
+                }
+            }
+        }
+        for (int i = 0; i < view.shards().size(); i++)
+        {
+            JsonIndexView.Shard shard = view.shards().get(i);
+            if (!view.canHaveRowsIn(shard.documents.bounds))
+                continue;
+            shard.documents.waitForMarks();
+            RowIterator rows = view.searchedShard(i).rows(wanted, true, work).iterator();
+            for (int row = rows.next(); row != RowIterator.END; row = rows.next())
+            {
+                if (shard.isLast(row))
+                    readExpired(shard, row, all);
+            }
+        }
+    }
+
+    private void readExpired(JsonIndexView.Source source, int row, List<Found> all) throws IOException
+    {
+        RowKey key = source.rowKey(row);
+        if (!expired.add(key))
+            return;
+        bytesOfExpired += JsonCount.BYTES_OF_A_KEY + key.partitionKey.getKey().remaining();
+        work.hold(this, expired, bytesOfExpired);
+        addByRead(source, row, all);
     }
 
     /**
@@ -395,7 +479,7 @@ abstract class BatchedEntries implements SortedEntries
             return null;
         Row current = row(read(key), key);
         // the caller tests whether it is still alive
-        SortedPlace place = current == null ? null : expression.place(key, current, 0, work);
+        SortedPlace place = current == null ? null : expression.place(key, current, timeOfPlace(), work);
         if (place == null)
             filter.keysInVain += FilterConditions.KEYS_FOR_A_READ;
         return place == null || after != null && order.compare(place, after) <= 0 ? null : new Found(place, source, row, source.timestamp(row));
@@ -440,8 +524,8 @@ abstract class BatchedEntries implements SortedEntries
     {
         ClusteringComparator comparator = cfs.metadata().comparator;
         SinglePartitionReadCommand command = comparator.size() == 0
-                                             ? SinglePartitionReadCommand.fullPartitionRead(cfs.metadata(), FBUtilities.nowInSeconds(), key.partitionKey)
-                                             : SinglePartitionReadCommand.create(cfs.metadata(), FBUtilities.nowInSeconds(), key.partitionKey, key.clustering(comparator));
+                                             ? SinglePartitionReadCommand.fullPartitionRead(cfs.metadata(), nowInSec, key.partitionKey)
+                                             : SinglePartitionReadCommand.create(cfs.metadata(), nowInSec, key.partitionKey, key.clustering(comparator));
         work.spend(SearchSteps.ROW_READ);
         return work.read(command);
     }

@@ -162,7 +162,7 @@ public class ScanningJsonIndex extends AbstractJsonIndex
 
     @Override
     public SortedEntries sortedEntries(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after,
-                                       int limit, SearchLimit work)
+                                       int limit, long nowInSec, SearchLimit work)
     {
         searches.incrementAndGet();
         work.spend(steps);

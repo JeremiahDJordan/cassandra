@@ -37,9 +37,13 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -215,7 +219,7 @@ public class RandomUpdatesTest extends JsonIndexTester
             if (expiresInMemory)
                 waitForExpiry();
             if (random.nextInt(3) == 0 && (part != expiringPart || expiresInMemory))
-                check(random, writes, part >= expiringPart && expiringPart >= 0, seed);
+                check(random, writes, seed);
             if (part < 5 || random.nextBoolean())
             {
                 flush();
@@ -223,12 +227,12 @@ public class RandomUpdatesTest extends JsonIndexTester
             }
             if (part == expiringPart && !expiresInMemory)
                 waitForExpiry();
-            check(random, writes, part >= expiringPart && expiringPart >= 0, seed);
+            check(random, writes, seed);
             if (random.nextInt(12) == 0)
             {
                 compact();
                 writes.add("-- compact");
-                check(random, writes, part >= expiringPart && expiringPart >= 0, seed);
+                check(random, writes, seed);
             }
         }
     }
@@ -238,10 +242,13 @@ public class RandomUpdatesTest extends JsonIndexTester
         Uninterruptibles.sleepUninterruptibly(2, TimeUnit.SECONDS);
     }
 
-    private void check(Random random, List<String> writes, boolean hasExpired, long seed) throws Throwable
+    private void check(Random random, List<String> writes, long seed) throws Throwable
     {
         List<UntypedResultSet.Row> rows = new ArrayList<>();
-        execute("SELECT * FROM %s").forEach(rows::add);
+        // now, or hours after all that expires has
+        long nowInSec = FBUtilities.nowInSeconds() + random.nextInt(2) * 20_000L;
+        QueryState state = new QueryState(ClientState.forInternalCalls(), Long.MIN_VALUE, nowInSec);
+        QueryProcessor.executeInternalWithNowInSec(formatQuery("SELECT * FROM %s"), nowInSec).forEach(rows::add);
         for (Map.Entry<String, Predicate<UntypedResultSet.Row>> filter : filters.entrySet())
         {
             Set<Integer> expected = new TreeSet<>();
@@ -252,16 +259,14 @@ public class RandomUpdatesTest extends JsonIndexTester
             }
             String json = filter.getKey().replace('\'', '"');
             String as = "seed " + seed + ", " + json + " after\n" + String.join(";\n", writes);
-            assertThat(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + json + '}').one().getLong("count")).as(as).isEqualTo(expected.size());
-            List<String> sorts = List.of("", ", \"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"t\"}}", ", \"sort\": {\"a\": 1}", ", \"sort\": {\"b\": -1}", ", \"sort\": {\"b\": 1, \"a\": -1}");
-            // a sort doesn't find the rows whose value has expired
-            String sort = sorts.get(random.nextInt(hasExpired ? 2 : sorts.size()));
+            assertThat(executeLocalSearch(state, "SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + json + '}').one().getLong("count")).as(as).isEqualTo(expected.size());
+            String sort = List.of("", ", \"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"t\"}}", ", \"sort\": {\"a\": 1}", ", \"sort\": {\"b\": -1}", ", \"sort\": {\"b\": 1, \"a\": -1}").get(random.nextInt(5));
             if (sort.contains("$search"))
                 expected.retainAll(ids(rows, row -> hasWord(row, "t", "red")));
             int limit = random.nextInt(2) == 0 ? 100 : 1 + random.nextInt(10);
             as = sort + " LIMIT " + limit + ", " + as;
             List<Integer> found = new ArrayList<>();
-            for (UntypedResultSet.Row row : executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT " + limit, "{\"filter\": " + json + sort + '}'))
+            for (UntypedResultSet.Row row : executeLocalSearch(state, "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT " + limit, "{\"filter\": " + json + sort + '}'))
                 found.add(row.getInt("id"));
             assertThat(found).as(as).hasSize(Math.min(limit, expected.size())).doesNotHaveDuplicates();
             assertThat(expected).as(as).containsAll(found);

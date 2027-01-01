@@ -464,6 +464,44 @@ public class TotalHitsTest extends JsonIndexTester
         });
     }
 
+    /**
+     * The values by which the filter would leave the rows out are gone.
+     */
+    @Test
+    public void testFilterOfValuesThatHaveExpired() throws Throwable
+    {
+        String cheap = "{\"range\": {\"price\": {\"lt\": 5}}}";
+        String search = "\"query\": {\"bool\": {\"filter\": {\"bool\": {\"should\": [" + cheap + ", {\"match\": {\"title\": \"red shoe\"}}]}}, \"must_not\": " + cheap + "}}";
+        for (boolean isInParts : new boolean[]{ false, true })
+        {
+            createRows();
+            for (int i = 0; i < 20; i++)
+                execute("INSERT INTO %s (pk, price, title) VALUES (?, ?, ?)", i, i % 10, i % 4 == 0 ? "red run" : i % 4 == 1 ? "blue shoe" : "blue");
+            if (isInParts)
+                flush();
+            // without a price before, over a price that matches, over one that doesn't, and a row that has nothing else
+            execute("INSERT INTO %s (pk, title) VALUES (20, 'red')");
+            for (int pk : new int[]{ 20, 0, 5, 16, 21 })
+                execute("UPDATE %s USING TTL 1 SET price = 1 WHERE pk = ?", pk);
+            execute("INSERT INTO %s (pk, title, price) VALUES (22, 'shoe', 2) USING TTL 1");
+            execute("UPDATE %s SET title = 'shoe' WHERE pk = 22");
+            sleepUninterruptibly(2, TimeUnit.SECONDS);
+            String message = "in parts: " + isInParts;
+            beforeAndAfterFlush(() -> {
+                long matches = 0;
+                for (UntypedResultSet.Row row : execute("SELECT * FROM %s"))
+                    matches += (hasWord(row, "red") || hasWord(row, "shoe")) && !(row.has("price") && row.getInt("price") < 5) ? 1 : 0;
+                for (String sort : SORTS)
+                {
+                    long count = executeNet(cql("", search + sort, "").replace("*", "count(*)")).one().getLong(0);
+                    Answer answer = search(cql("", search + sort + ", \"track_total_hits\": true", " LIMIT 100"));
+                    int rows = search(cql("", search + sort, " LIMIT 100")).rows.size();
+                    assertThat(List.of(count, answer.total(), (long) answer.rows.size(), (long) rows)).as(message + sort).isEqualTo(List.of(matches, matches, matches, matches));
+                }
+            });
+        }
+    }
+
     @Test
     public void testNumberFromLists() throws Exception
     {

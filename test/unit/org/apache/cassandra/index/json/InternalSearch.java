@@ -92,7 +92,14 @@ public interface InternalSearch
 
     default UntypedResultSet executeLocalSearch(String query, String... values)
     {
-        QueryState state = QueryState.forInternalCalls();
+        return executeLocalSearch(QueryState.forInternalCalls(), query, values);
+    }
+
+    /**
+     * @param state with the time of the search
+     */
+    default UntypedResultSet executeLocalSearch(QueryState state, String query, String... values)
+    {
         SelectStatement select = prepare(formatQuery(query), state.getClientState(), values);
         return UntypedResultSet.create(select.executeLocally(state, QueryOptions.DEFAULT).result);
     }

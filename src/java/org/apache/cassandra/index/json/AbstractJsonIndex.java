@@ -427,11 +427,12 @@ public abstract class AbstractJsonIndex implements Index
      * @param ranges sorted and without overlaps
      * @param after the place of the last row of the page before, {@code null} for the first page
      * @param limit the rows that are wanted. The entries go on after so many, as some of them are rejected
+     * @param nowInSec the time of the query, at which values can have expired
      * @param work of the page on this node, to be checked while entries are looked for
      * @return the entries of this replica, for a query that {@link #validate} has accepted
      */
     public abstract SortedEntries sortedEntries(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after,
-                                                int limit, SearchLimit work);
+                                                int limit, long nowInSec, SearchLimit work);
 
     /**
      * @param query without an order, over all tokens
