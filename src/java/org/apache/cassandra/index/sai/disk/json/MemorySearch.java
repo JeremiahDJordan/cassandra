@@ -780,6 +780,8 @@ public final class MemorySearch
         if (fields != null && fields[0].startsWithKey())
             return byKey(conditions, start, limit, steps);
         byte[] prefix = SegmentKeys.prefix(path, SegmentKeys.VALUE);
+        conditions = new ArrayList<>(conditions);
+        conditions.replaceAll(condition -> withoutElements(condition, steps));
         SortedKeys keys = SortedKeys.of(prefix, conditions);
         if (keys.isEmpty())
             return Collections.emptyList();
@@ -824,6 +826,32 @@ public final class MemorySearch
         }
         List<SortedSearch.Hit> hits = collect(prefix, keys, isDescending, matching, start, limit, steps);
         return hits != null ? hits : walk(prefix, keys, isDescending, matching, start, limit, Long.MAX_VALUE, steps);
+    }
+
+    /**
+     * @return the range of values of a union if no array has an element in the other range, otherwise the union
+     */
+    private SegmentCondition withoutElements(SegmentCondition union, StepCounter steps)
+    {
+        if (union.kind != SegmentCondition.Kind.UNION || union.members.size() != 2)
+            return union;
+        for (int i = 0; i < 2; i++)
+        {
+            SegmentCondition other = union.members.get(1 - i);
+            if (union.members.get(i).kind == SegmentCondition.Kind.ELEMENT_IN_RANGE && other.kind == SegmentCondition.Kind.RANGE && !isAnyIn(union.members.get(i), steps))
+                return other;
+        }
+        return union;
+    }
+
+    private boolean isAnyIn(SegmentCondition range, StepCounter steps)
+    {
+        for (Shard shard : shards)
+        {
+            if (shard.countInRange(range, 0, steps.limit()) > 0)
+                return true;
+        }
+        return false;
     }
 
     /**
