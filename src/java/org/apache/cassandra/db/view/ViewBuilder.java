@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db.view;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -71,9 +72,9 @@ class ViewBuilder
     private final Set<Range<Token>> builtRanges = Sets.newConcurrentHashSet();
     private final Map<Range<Token>, Pair<Token, Long>> pendingRanges = Maps.newConcurrentMap();
     private final Set<ViewBuilderTask> tasks = Sets.newConcurrentHashSet();
+    private final List<ListenableFuture<Long>> taskFutures = new ArrayList<>();
     private volatile long keysBuilt = 0;
     private volatile boolean isStopped = false;
-    private volatile Future<?> future = Futures.immediateFuture(null);
 
     ViewBuilder(ColumnFamilyStore baseCfs, View view)
     {
@@ -172,6 +173,8 @@ class ViewBuilder
                                                             .peek(tasks::add)
                                                             .map(CompactionManager.instance::submitViewBuilder)
                                                             .collect(toList());
+        taskFutures.removeIf(Future::isDone);
+        taskFutures.addAll(futures);
 
         // Add a callback to process any eventual new local range and mark the view as built, doing a delayed retry if
         // the tasks don't succeed
@@ -201,7 +204,6 @@ class ViewBuilder
                 }
             }
         }, MoreExecutors.directExecutor());
-        this.future = future;
     }
 
     private void finish()
@@ -226,14 +228,18 @@ class ViewBuilder
     }
 
     /**
-     * Stops the view building.
+     * Stops the view building and waits for all of its tasks, also if one has failed.
      */
-    synchronized void stop()
+    void stop()
     {
-        boolean wasStopped = isStopped;
-        internalStop(false);
-        if (!wasStopped)
-            FBUtilities.waitOnFuture(future);
+        Future<?> future;
+        synchronized (this)
+        {
+            internalStop(false);
+            future = Futures.successfulAsList(taskFutures);
+        }
+        // wait outside the synchronized block to avoid a deadlock with `build` in the future callback
+        FBUtilities.waitOnFuture(future);
     }
 
     private void internalStop(boolean isCompactionInterrupted)
