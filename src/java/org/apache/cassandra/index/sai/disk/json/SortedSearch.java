@@ -216,7 +216,7 @@ public final class SortedSearch
 
         public void find() throws IOException
         {
-            segment.rowsWithoutPath().find(value, path);
+            RowsWithoutPath.find(segment, value, path);
         }
     }
 
@@ -2097,13 +2097,13 @@ public final class SortedSearch
                 byte[] value = match.key();
                 if (value == null)
                     continue;
-                int[] rows = reader.rowsWithoutPath().get(value, path);
+                int[] rows = RowsWithoutPath.get(reader, value, path);
                 if (rows != null && rows.length <= RowsWithoutPath.MAX_ROWS)
                     return rows;
                 if (rows == null && firstUnknown == null)
                     firstUnknown = match;
             }
-            if (firstUnknown != null)
+            if (firstUnknown != null && RowsWithoutPath.canBeKept())
             {
                 unknown.add(new UnknownRows(position, firstUnknown.count(), reader, firstUnknown.key(), path));
                 rowsWithUnknown += rowsToRead;

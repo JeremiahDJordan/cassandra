@@ -17,53 +17,65 @@
 package org.apache.cassandra.index.sai.disk.json;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.Map;
 import javax.annotation.Nullable;
 
+import com.google.common.hash.HashCode;
+import com.google.common.hash.Hashing;
+
+import org.apache.cassandra.index.json.text.FilterCache;
 import org.apache.cassandra.index.sai.disk.PostingList;
-import org.apache.cassandra.utils.Pair;
 
 /**
- * The rows of a frequent value that lack a path, if they are few. A sort by the path needs them, and it takes long to find them among all rows of the value, so a segment
- * remembers them for the pairs that searches have asked for.
+ * The rows of a frequent value that lack a path, if they are few. A sort by the path needs them, and it takes long to find them among all rows of the value, so the
+ * {@link FilterCache} has them for the pairs that searches have asked for.
  */
-final class RowsWithoutPath
+final class RowsWithoutPath implements FilterCache.Entry
 {
     /** If there are more of them, a page has enough soon. */
     static final int MAX_ROWS = 1024;
-    private static final int MAX_PAIRS = 64;
+    /** Of the key, which those of conditions have the number of their kind for. */
+    private static final int WITHOUT_PATH = -1;
     private static final int[] TOO_MANY = new int[MAX_ROWS + 1];
 
-    private final SegmentReader segment;
-    /** By the key of the value and that of the path. The pair that wasn't used for the longest time goes first. */
-    private final Map<Pair<ByteBuffer, ByteBuffer>, int[]> rows = Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true)
-    {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<Pair<ByteBuffer, ByteBuffer>, int[]> eldest)
-        {
-            return size() > MAX_PAIRS;
-        }
-    });
+    private final int[] rows;
 
-    RowsWithoutPath(SegmentReader segment)
+    private RowsWithoutPath(int[] rows)
     {
-        this.segment = segment;
+        this.rows = rows;
+    }
+
+    @Override
+    public long bytes()
+    {
+        // that one is shared
+        return rows == TOO_MANY ? 0 : (long) rows.length * Integer.BYTES;
+    }
+
+    /**
+     * @return whether {@link #get} can have rows after {@link #find}
+     */
+    static boolean canBeKept()
+    {
+        return FilterCache.instance.canHold(MAX_ROWS * Integer.BYTES);
     }
 
     /**
      * @return the rows, more than {@link #MAX_ROWS} of any if there are too many, or {@code null} if nobody has looked for them
      */
     @Nullable
-    int[] get(byte[] value, byte[] path)
+    static int[] get(SegmentReader segment, byte[] value, byte[] path)
     {
-        return rows.get(Pair.create(ByteBuffer.wrap(value), ByteBuffer.wrap(path)));
+        RowsWithoutPath found = (RowsWithoutPath) FilterCache.instance.get(segment.id(), key(value, path));
+        return found == null ? null : found.rows;
     }
 
-    void find(byte[] value, byte[] path) throws IOException
+    private static HashCode key(byte[] value, byte[] path)
+    {
+        return Hashing.sha256().newHasher().putInt(WITHOUT_PATH).putInt(value.length).putBytes(value).putBytes(path).hash();
+    }
+
+    static void find(SegmentReader segment, byte[] value, byte[] path) throws IOException
     {
         int[] found = new int[MAX_ROWS];
         int size = 0;
@@ -78,7 +90,7 @@ final class RowsWithoutPath
                 size++;
             }
         }
-        rows.put(Pair.create(ByteBuffer.wrap(value), ByteBuffer.wrap(path)), size > MAX_ROWS ? TOO_MANY : Arrays.copyOf(found, size));
+        FilterCache.instance.put(segment.id(), key(value, path), new RowsWithoutPath(size > MAX_ROWS ? TOO_MANY : Arrays.copyOf(found, size)));
     }
 
     private static PostingList postings(SegmentCursor cursor, byte[] key) throws IOException

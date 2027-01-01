@@ -3127,26 +3127,6 @@ public class SegmentTest
         }
     }
 
-    @Test
-    public void testRowsWithoutAPathStayAsLongAsTheyAreUsed() throws Exception
-    {
-        String[] documents = new String[2000];
-        for (int row = 0; row < documents.length; row++)
-            documents[row] = "{\"kind\":0,\"part\":" + row % 200 + (row == 7 ? "" : ",\"a\":" + row) + '}';
-        byte[] path = SegmentKeys.prefix("a", SegmentKeys.PATH);
-        byte[] kind = keyOf("kind", "0");
-        try (SegmentReader segment = segment(documents))
-        {
-            segment.rowsWithoutPath().find(kind, path);
-            for (int part = 0; part < 200; part++)
-            {
-                segment.rowsWithoutPath().find(keyOf("part", "" + part), path);
-                assertArrayEquals(new int[]{ 7 }, segment.rowsWithoutPath().get(kind, path));
-            }
-            assertNull(segment.rowsWithoutPath().get(keyOf("part", "0"), path));
-        }
-    }
-
     /**
      * The rows of a condition are kept by its id, so a field that it lacks would give the rows of another condition.
      */
@@ -3209,7 +3189,7 @@ public class SegmentTest
             Arrays.fill(bytes, start, start + 100, (byte) 0xFF);
             Files.write(keys, bytes);
             long used = BufferPools.forNetworking().usedSizeInBytes();
-            assertThatThrownBy(() -> segment.rowsWithoutPath().find(kind, path)).isInstanceOf(CorruptSSTableException.class);
+            assertThatThrownBy(() -> RowsWithoutPath.find(segment, kind, path)).isInstanceOf(CorruptSSTableException.class);
             assertEquals(files.file(SegmentFiles.Component.KEYS).toString(), segment.damage().file.toString());
             assertEquals(used, BufferPools.forNetworking().usedSizeInBytes());
         }
