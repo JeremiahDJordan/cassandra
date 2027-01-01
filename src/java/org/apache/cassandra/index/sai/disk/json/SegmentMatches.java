@@ -439,14 +439,17 @@ final class SegmentMatches implements Closeable
                 return matches;
             }
             KeyLookups.askForConditions(List.of(segment), conditions, work);
+            // with one of them the dearer ones are left to the rows, too
+            boolean isLeft = false;
             for (SegmentCondition condition : cheapestFirst(conditions))
             {
-                if (!isExact && (runs != null || !matches.isEmpty()) && isLeftToRows(segment, condition, rowsLeft))
+                isLeft = isLeft || !isExact && (runs != null || !matches.isEmpty()) && isLeftToRows(segment, condition, rowsLeft);
+                if (isLeft)
                 {
                     // A count uses the same conditions again after the estimate, this time looking up every key.
                     if (!isEstimate)
                         condition.wasSkipped = true;
-                    break;
+                    continue;
                 }
                 work.spend(SearchSteps.lookedUp(condition.lookupsIn(segment)));
                 SegmentMatches match = new SegmentMatches(segment, condition, cursor, rowsLeft, runs, work).ofOneMember();

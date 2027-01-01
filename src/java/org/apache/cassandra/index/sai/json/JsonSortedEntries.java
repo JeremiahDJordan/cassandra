@@ -35,9 +35,11 @@ import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.RowPurger;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.RowDocument;
@@ -80,6 +82,11 @@ final class JsonSortedEntries extends BatchedEntries
     @Nullable
     private DividedRows.SkippedParts skipped;
     private boolean areListsWanted;
+    /** Leaves out the entries of parts that have expired as a whole, {@code null} if there are none. One that deletes a value of the order still has the place of its row. */
+    @Nullable
+    private final SegmentCondition notGone;
+    /** How many rows were read in vain because they are gone. After a batch of them the search leaves the others out, as to look for all of them can take longer than a page. */
+    private int goneRows;
     private long entriesWithoutValue;
 
     @Nullable
@@ -117,6 +124,8 @@ final class JsonSortedEntries extends BatchedEntries
         this.isDescending = sort.fields().get(0).isDescending;
         this.start = after == null ? null : start(after);
         this.firstStart = null;
+        this.notGone = documents.areMerged() && view.canHaveExpired(nowInSec) ? SegmentCondition.union(List.of(SegmentCondition.not(SegmentCondition.isGone(nowInSec, true, work)),
+                                                                                                                SegmentCondition.hasDeletion(group.index.columnsOfPlace(sort, view)))) : null;
         int wanted = Math.min(limit, firstBatch);
         long reads = conditions.reads(wanted);
         // another search takes longer than to find a few rows more, and every other estimate is too low
@@ -156,6 +165,7 @@ final class JsonSortedEntries extends BatchedEntries
         this.fields = sort.isCompound() ? sort : null;
         this.isDescending = others.isDescending;
         this.inSeveral = others.columnsOfPlace();
+        this.notGone = others.notGone;
         this.isFoundByFirst = false;
         byte[] first = others.after == null ? null : others.firstValue(others.after);
         if (first == null)
@@ -697,13 +707,29 @@ final class JsonSortedEntries extends BatchedEntries
         return document != null && !document.isDeletion() ? expression.sortKey(key, document) : null;
     }
 
+    @Override
+    public void rejected(Entry entry, DeletionTime partitionDeletion, @Nullable Row row)
+    {
+        super.rejected(entry, partitionDeletion, row);
+        if (notGone != null && goneRows < firstBatch && (row == null || !row.hasLiveData(timeOfPlace(), RowPurger.PURGE_EMPTY_ROWS)) && ++goneRows == firstBatch)
+        {
+            // the next pages have it, too
+            notGone.use();
+            conditions.changed();
+        }
+    }
+
     private List<SegmentCondition> conditions() throws IOException
     {
-        if (inSeveral == null)
+        boolean leavesOutGone = notGone != null && goneRows >= firstBatch;
+        if (inSeveral == null && !leavesOutGone)
             return conditions.lookedUp();
         List<SegmentCondition> all = new ArrayList<>(conditions.lookedUp());
         // a condition that is only a list of rows stands for the ranges themselves
-        all.add(SegmentCondition.union(List.of(filter.divided().asCondition())));
+        if (inSeveral != null)
+            all.add(SegmentCondition.union(List.of(filter.divided().asCondition())));
+        if (leavesOutGone)
+            all.add(notGone);
         return all;
     }
 
