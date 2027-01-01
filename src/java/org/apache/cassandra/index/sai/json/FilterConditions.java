@@ -94,6 +94,17 @@ final class FilterConditions
     }
 
     /**
+     * @return as {@link SegmentCondition#canBeCounted}
+     */
+    boolean canBeCounted()
+    {
+        boolean canBeCounted = isComplete;
+        for (SegmentCondition condition : conditions)
+            canBeCounted &= condition.canBeCounted();
+        return canBeCounted;
+    }
+
+    /**
      * @param patternPaths those that have the keys for patterns
      * @param work of the search
      * @return the conditions, none when the filter says nothing that the keys know

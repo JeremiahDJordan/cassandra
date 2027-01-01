@@ -28,7 +28,9 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.index.json.pattern.StringPattern;
+import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.postings.IntArrayPostingList;
@@ -79,6 +81,9 @@ final class PatternMatches implements Closeable
     private long count;
     /** How many rows were looked up. */
     private long tested;
+    /** Of the rows that were looked up, {@code null} if nobody asks for them. */
+    @Nullable
+    private IntArrayList doubtful;
 
     /**
      * What the walk has found.
@@ -95,18 +100,21 @@ final class PatternMatches implements Closeable
         private final long count;
         /** Of the walk. */
         private final long steps;
+        /** Those about which only the documents decide. */
+        private final RowSet doubtful;
 
-        private Found(@Nullable int[] rows, @Nullable FixedBitSet ranks, long count, long steps)
+        private Found(@Nullable int[] rows, @Nullable FixedBitSet ranks, RowSet doubtful, long count, long steps)
         {
             this.rows = rows;
             this.ranks = ranks;
+            this.doubtful = doubtful;
             this.count = count;
             this.steps = steps;
         }
 
         long bytes()
         {
-            return rows == null ? ranks.ramBytesUsed() : (long) rows.length * Integer.BYTES;
+            return doubtful.bytes() + (rows == null ? ranks.ramBytesUsed() : (long) rows.length * Integer.BYTES);
         }
     }
 
@@ -158,7 +166,7 @@ final class PatternMatches implements Closeable
         {
             blocks = 0;
             lookup = null;
-            found = new Found(new int[0], null, 0, 0);
+            found = new Found(new int[0], null, RowSet.empty(), 0, 0);
             return;
         }
 
@@ -360,7 +368,45 @@ final class PatternMatches implements Closeable
     int confirm(int[] rows, int size) throws IOException
     {
         // without these keys the candidates match
-        return grams == null || lookup == null ? size : filterByStrings(rows, size);
+        return grams == null ? size : lookup == null ? withDoubts(rows, size) : filterByStrings(rows, size);
+    }
+
+    /**
+     * Must be called before {@link #addDoubtful}, and before any row is looked up.
+     */
+    void keepDoubtful()
+    {
+        doubtful = new IntArrayList();
+    }
+
+    /**
+     * Adds those of the rows that were found so far whose strings are longer than the keys, so that they may not match, and maybe others.
+     */
+    void addDoubtful(int from, int end, IntArrayList rows) throws IOException
+    {
+        int left = 0;
+        for (int i = 0; i < doubtful.size(); i++)
+        {
+            int row = doubtful.getInt(i);
+            if (row >= end)
+                doubtful.setInt(left++, row);
+            else if (row >= from)
+                rows.addInt(row);
+        }
+        while (doubtful.size() > left)
+            doubtful.popInt();
+        if (found == null || found.doubtful.isEmpty())
+            return;
+        RowIterator ofWalk = found.doubtful.iterator();
+        for (int row = ofWalk.advance(from); row < end; row = ofWalk.next())
+            rows.addInt(row);
+    }
+
+    private int withDoubts(int[] rows, int size)
+    {
+        for (int i = 0; i < size && doubtful != null; i++)
+            doubtful.addInt(rows[i]);
+        return size;
     }
 
     /**
@@ -385,7 +431,7 @@ final class PatternMatches implements Closeable
             steps.add((long) SearchSteps.ROW_TESTED * size);
             size = SegmentMatches.filterByKey(gram, rows, size);
         }
-        return lookup == null ? size : filterByStrings(rows, size);
+        return lookup == null ? withDoubts(rows, size) : filterByStrings(rows, size);
     }
 
     private int filterByStrings(int[] rows, int size) throws IOException
@@ -394,7 +440,7 @@ final class PatternMatches implements Closeable
         int kept = 0;
         for (int i = 0; i < size; i++)
         {
-            if (lookup.matches(ranks == null ? lookup.column.rank(rows[i]) : ranks[i]))
+            if (lookup.matches(rows[i], ranks == null ? lookup.column.rank(rows[i]) : ranks[i]))
                 rows[kept++] = rows[i];
         }
         return kept;
@@ -421,6 +467,7 @@ final class PatternMatches implements Closeable
         private int rankCount;
         private FixedBitSet manyRanks;
         private long count;
+        private final RowSet.Builder undecided = new RowSet.Builder(segment.rowCount(), bytes -> true, 0);
         private final long stepsBefore = steps.total();
 
         private Walk(SegmentCursor cursor)
@@ -435,7 +482,7 @@ final class PatternMatches implements Closeable
             if (hasElements)
                 addElements();
             if (manyRanks != null)
-                return new Found(null, manyRanks, Math.min(count, segment.documents()), steps.total() - stepsBefore);
+                return new Found(null, manyRanks, undecided.build(), Math.min(count, segment.documents()), steps.total() - stepsBefore);
             new LSBRadixSorter().sort(Integer.SIZE - Integer.numberOfLeadingZeros(segment.rowCount()), rows, size);
             int kept = 0;
             for (int i = 0; i < size; i++)
@@ -443,7 +490,7 @@ final class PatternMatches implements Closeable
                 if (kept == 0 || rows[kept - 1] != rows[i])
                     rows[kept++] = rows[i];
             }
-            return new Found(Arrays.copyOf(rows, kept), null, kept, steps.total() - stepsBefore);
+            return new Found(Arrays.copyOf(rows, kept), null, undecided.build(), kept, steps.total() - stepsBefore);
         }
 
         private void addStrings() throws IOException
@@ -454,6 +501,8 @@ final class PatternMatches implements Closeable
                 for (boolean isAtMatch = cursor.firstMatch(keys, blocks); isAtMatch; isAtMatch = cursor.nextMatch(keys, blocks))
                 {
                     count += cursor.count();
+                    if (keys.isDoubtful())
+                        addDoubtfulRows();
                     if (manyRanks != null)
                     {
                         manyRanks.set(rank());
@@ -479,6 +528,8 @@ final class PatternMatches implements Closeable
                 for (boolean isAtMatch = cursor.firstMatch(keys, blocks); isAtMatch; isAtMatch = cursor.nextMatch(keys, blocks))
                 {
                     count += cursor.count();
+                    if (keys.isDoubtful())
+                        addDoubtfulRows();
                     if (manyRanks == null && addRows())
                         continue;
                     // which arrays have the elements isn't kept, so the documents of all of them have to be looked at. A path through arrays has one entry without a value for all
@@ -488,9 +539,27 @@ final class PatternMatches implements Closeable
                     {
                         manyRanks.set(rank());
                         count += cursor.count();
+                        addDoubtfulRows();
                     }
                     return;
                 }
+            }
+        }
+
+        private void addDoubtfulRows() throws IOException
+        {
+            steps.add(SearchSteps.ENTRY * cursor.count());
+            if (cursor.count() <= SegmentWriter.MAX_ROWS_IN_BLOCK)
+            {
+                int[] some = new int[cursor.count()];
+                cursor.rows(some, 0);
+                undecided.add(some, 0, some.length);
+                return;
+            }
+            try (PostingList list = cursor.postingList())
+            {
+                for (int row = list.nextPosting(); row != PostingList.END_OF_STREAM; row = list.nextPosting())
+                    undecided.add(row);
             }
         }
 
@@ -564,7 +633,7 @@ final class PatternMatches implements Closeable
             return ranks;
         }
 
-        private boolean matches(int rank) throws IOException
+        private boolean matches(int row, int rank) throws IOException
         {
             if (rank == 0)
                 return false;
@@ -582,12 +651,12 @@ final class PatternMatches implements Closeable
                 lastRank = rank;
             }
             // the only value of a path through arrays tells that some element has it
-            if (cursor.length() == prefix.length)
-                return hasElements;
-            byte type = cursor.key()[prefix.length];
-            if (type == SegmentKeys.ARRAY)
-                return hasElements;
-            return type == SegmentKeys.STRING && keys.test(cursor.key(), 0, 0, cursor.length());
+            boolean isArray = cursor.length() == prefix.length || cursor.key()[prefix.length] == SegmentKeys.ARRAY;
+            if (isArray ? !hasElements : cursor.key()[prefix.length] != SegmentKeys.STRING || !keys.test(cursor.key(), 0, 0, cursor.length()))
+                return false;
+            if (doubtful != null && (isArray || keys.isDoubtful()))
+                doubtful.addInt(row);
+            return true;
         }
 
         @Override
@@ -637,7 +706,7 @@ final class PatternMatches implements Closeable
                     askForRows();
                 int rank = ranks == null ? ownLookup.column.rank(next) : ranks[position];
                 next++;
-                if (ownLookup.matches(rank))
+                if (ownLookup.matches(next - 1, rank))
                     return next - 1;
             }
             return END_OF_STREAM;
@@ -759,7 +828,11 @@ final class PatternMatches implements Closeable
                 if (!grams.get(i).contains(row))
                     return false;
             }
-            return ownLookup == null || ownLookup.matches(ownLookup.column.rank(row));
+            if (ownLookup != null)
+                return ownLookup.matches(row, ownLookup.column.rank(row));
+            if (lookup == null && doubtful != null)
+                doubtful.addInt(row);
+            return true;
         }
 
         @Override

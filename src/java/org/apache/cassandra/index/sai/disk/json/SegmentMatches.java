@@ -26,6 +26,7 @@ import javax.annotation.Nullable;
 
 import com.google.common.collect.Iterables;
 
+import org.agrona.collections.IntArrayList;
 import org.apache.lucene.util.FixedBitSet;
 
 import org.apache.cassandra.index.json.search.FilterTooLargeException;
@@ -179,7 +180,8 @@ final class SegmentMatches implements Closeable
         this.wanted = wanted;
         this.runs = runs;
         this.work = work;
-        boolean isRange = wanted.kind == SegmentCondition.Kind.PATTERN && wanted.pattern.isPrefix() && !PatternMatches.hasElements(wanted, cursor);
+        boolean isRange = wanted.kind == SegmentCondition.Kind.PATTERN && wanted.pattern.isPrefix() && wanted.pattern.prefix().length <= SegmentKeys.MAX_STRING_BYTES
+                          && !PatternMatches.hasElements(wanted, cursor);
         this.condition = isRange ? wanted.rangeOfStrings() : wanted;
         try
         {
@@ -955,6 +957,25 @@ final class SegmentMatches implements Closeable
         if (marked == null && needsConfirm() && !isEmpty())
             marked = candidates(true);
         mark(marks, from, end);
+    }
+
+    void keepDoubtful()
+    {
+        if (pattern != null)
+            pattern.keepDoubtful();
+        for (SegmentMatches member : members)
+            member.keepDoubtful();
+    }
+
+    /**
+     * Adds rows that were marked or kept although only their documents tell whether they match, because a string is longer than its key or the matching element is in some array. There can be others.
+     */
+    void addDoubtful(int from, int end, IntArrayList rows) throws IOException
+    {
+        if (pattern != null)
+            pattern.addDoubtful(from, end, rows);
+        for (SegmentMatches member : members)
+            member.addDoubtful(from, end, rows);
     }
 
     private void markRows(long[] marks, int from, int end) throws IOException
