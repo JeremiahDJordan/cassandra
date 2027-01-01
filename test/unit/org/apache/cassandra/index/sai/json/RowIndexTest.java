@@ -1375,7 +1375,7 @@ public class RowIndexTest extends JsonIndexTester
     @Test
     public void testCountsBesideFewOtherRows() throws Throwable
     {
-        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, s text, t set<int>, m map<text, int>)");
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, s text, t set<int>, m map<text, int>, v vector<float, 2>)");
         disableCompaction();
         // the index can't have such a long key, so that these rows aren't in it whole
         for (int id = 5000; id < 5060; id++)
@@ -1406,6 +1406,9 @@ public class RowIndexTest extends JsonIndexTester
 
         for (int id = 0; id < 3000; id++)
             execute("INSERT INTO %s (id, a, b, s, t) VALUES (?, ?, ?, ?, ?)", id, id % 10, id % 3 == 0 ? null : id % 100, "n" + id % 200, Set.of(id % 4, 10 + id % 5));
+        // without a value that the index has, and only some of them are there
+        for (int id = 8000; id < 8060; id++)
+            execute(id % 3 == 0 ? "UPDATE %s SET a = null WHERE id = ?" : id % 3 == 1 ? "UPDATE %s SET v = [1, 1] WHERE id = ?" : "INSERT INTO %s (id) VALUES (?)", id);
         beforeAndAfterFlush(() -> assertCounts(filters));
         // the rows over a limit are in many windows
         RowSearch.rowsOfWindow = 7;
