@@ -65,6 +65,9 @@ public class TermsDistribution
     // this many more digits than the longest of them, plus one.
     private static final int MAX_EXACT_SUBTRACTION_SCALE_GAP = 100;
 
+    // How many bytes of a text count after those that it shares with others, about as many as a double can tell apart.
+    private static final int TEXT_RESOLUTION_BYTES = 12;
+
     private static final int MAGIC = 0xd57a75;  // STATS ;)
 
     public final AbstractType<?> termType;
@@ -197,23 +200,11 @@ public class TermsDistribution
         if (searchResult >= 0 || bucket < 0 || bucket == bucketTerms.size())
             return cumulativeCount(cumulativeRowCounts, bucket);
 
-        BigDecimal bucketMinValue = toBigDecimal(bucketTerms.get(bucket - 1));
-        BigDecimal bucketMaxValue = toBigDecimal(bucketTerms.get(bucket));
-
         // Estimate the fraction of the bucket on the left side of the term.
         // We assume terms are distributed evenly.
-        BigDecimal termValue = toBigDecimal(term).min(bucketMaxValue).max(bucketMinValue);
-        MathContext subtraction = subtractionContext(bucketMinValue, bucketMaxValue, termValue);
-        BigDecimal termDistance = subtract(termValue, bucketMinValue, subtraction);
-        BigDecimal bucketSize = subtract(bucketMaxValue, bucketMinValue, subtraction);
-
-        // Edge case: this can theoretically happen if our big decimals have insufficient resolution
-        // to distinguish terms. If we didn't return early in this case,
-        // the later interpolation logic would divide by 0.
-        if (bucketSize.signum() <= 0)
-            return cumulativeRowCounts[bucket];
-
-        double fraction = divide(termDistance, bucketSize);
+        double fraction = TypeUtil.isLiteral(termType)
+                          ? fractionOfText(bucketTerms.get(bucket - 1), bucketTerms.get(bucket), termBytes)
+                          : fractionOfValues(bucketTerms.get(bucket - 1), bucketTerms.get(bucket), term);
         assert fraction >= 0.0 && fraction <= 1.0: "Invalid fraction value: " + fraction;
 
         // Total number of points and rows in this bucket:
@@ -247,6 +238,72 @@ public class TermsDistribution
         double matchedRowCount = matchedNonMftRowCount + matchedMftRowCount;
 
         return cumulativeRowCounts[bucket - 1] + Math.round(matchedRowCount);
+    }
+
+    /**
+     * Returns where the term is between the terms of a bucket, 1 if they can't be told apart.
+     */
+    private double fractionOfValues(ByteComparable min, ByteComparable max, ByteComparable term)
+    {
+        BigDecimal minValue = toBigDecimal(min);
+        BigDecimal maxValue = toBigDecimal(max);
+        BigDecimal termValue = toBigDecimal(term).min(maxValue).max(minValue);
+        MathContext subtraction = subtractionContext(minValue, maxValue, termValue);
+        BigDecimal size = subtract(maxValue, minValue, subtraction);
+
+        // This can theoretically happen if our big decimals have insufficient resolution to distinguish terms.
+        return size.signum() <= 0 ? 1.0 : divide(subtract(termValue, minValue, subtraction), size);
+    }
+
+    /**
+     * Like {@link #fractionOfValues}, but texts often start alike and only use few of the 256 byte values. So this leaves
+     * out what the terms of the bucket share and takes the rest as the digits of a number. Its base is the range of their
+     * bytes, with all digits, upper or lower case letters if there are some.
+     */
+    private double fractionOfText(ByteComparable min, ByteComparable max, byte[] term)
+    {
+        byte[] minBytes = min.asByteComparableArray(byteComparableVersion);
+        byte[] maxBytes = max.asByteComparableArray(byteComparableVersion);
+        int from = Math.max(0, Arrays.mismatch(minBytes, maxBytes));
+        int lowest = 255;
+        int highest = 0;
+        for (byte[] bytes : new byte[][]{ minBytes, maxBytes })
+        {
+            for (int i = from; i < Math.min(bytes.length, from + TEXT_RESOLUTION_BYTES); i++)
+            {
+                lowest = Math.min(lowest, bytes[i] & 0xff);
+                highest = Math.max(highest, bytes[i] & 0xff);
+            }
+        }
+        for (String characters : new String[]{ "09", "AZ", "az" })
+        {
+            if (lowest <= characters.charAt(1) && highest >= characters.charAt(0))
+            {
+                lowest = Math.min(lowest, characters.charAt(0));
+                highest = Math.max(highest, characters.charAt(1));
+            }
+        }
+        double minValue = textValue(minBytes, from, lowest, highest);
+        double size = textValue(maxBytes, from, lowest, highest) - minValue;
+        return size <= 0 ? 1.0 : Math.max(0.0, Math.min(1.0, (textValue(term, from, lowest, highest) - minValue) / size));
+    }
+
+    private static double textValue(byte[] bytes, int from, int lowest, int highest)
+    {
+        double value = 0;
+        double unit = 1;
+        for (int i = from; i < Math.min(bytes.length, from + TEXT_RESOLUTION_BYTES); i++)
+        {
+            int digit = bytes[i] & 0xff;
+            // a byte outside of the range is before or after all the texts that go on with one of the range
+            if (digit < lowest)
+                return value;
+            if (digit > highest)
+                return value + unit;
+            unit /= highest - lowest + 1;
+            value += (digit - lowest) * unit;
+        }
+        return value;
     }
 
     /**
