@@ -127,6 +127,9 @@ public class SharedWalkTest
         private volatile boolean fails;
         private volatile boolean failsAlone;
         private volatile Thread helper;
+        /** That the search waits for when it has asked for help, so that it can't take all segments before. */
+        @Nullable
+        private CountDownLatch isHelping;
 
         private Limit(BooleanSupplier isWanted)
         {
@@ -164,6 +167,8 @@ public class SharedWalkTest
                     parts.incrementAndGet();
             });
             helper.start();
+            if (isHelping != null)
+                Uninterruptibles.awaitUninterruptibly(isHelping, 1, TimeUnit.MINUTES);
         }
     }
 
@@ -251,6 +256,7 @@ public class SharedWalkTest
             Uninterruptibles.awaitUninterruptibly(goesOn);
             return false;
         });
+        limit.isHelping = isHelping;
         CompletableFuture<byte[]> search = CompletableFuture.supplyAsync(() -> {
             try
             {
