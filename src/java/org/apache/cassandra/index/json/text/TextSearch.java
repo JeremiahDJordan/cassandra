@@ -59,8 +59,6 @@ final class TextSearch implements RankedSegment
      */
     static final int MAX_OPEN_TERMS = 8192;
 
-    /** That begin with some letters, before the rows of a narrow filter are marked for the others. */
-    private static final int WORDS_BEFORE_MARKS = 32;
     /** That a search holds at a time of those that begin with some letters. */
     private static final int MAX_WAITING_WORDS = MAX_ENTRIES_OF_SHORT_LISTS - ENTRIES_OF_SHORT_LIST;
 
@@ -632,8 +630,8 @@ final class TextSearch implements RankedSegment
         private final RowFilter filter;
         private final long costOfRows;
         private final SearchLimit work;
-        /** After so many more words the rows of the filter are marked. */
-        private int wordsBeforeMarks = Integer.MAX_VALUE;
+        /** Whether the rows of the filter are marked before the first word. */
+        private boolean areMarksWanted;
         private final List<TypedStart> starts = new ArrayList<>();
         /** Those that were found and not given. The last one weighs the most. */
         private final List<FoundTerm> waiting = new ArrayList<>();
@@ -658,8 +656,7 @@ final class TextSearch implements RankedSegment
             this.costOfRows = filter == null ? Long.MAX_VALUE : filter.costOfRows();
             this.reader = reader;
             // a short list has less than one of these rows on average
-            if (filter != null && costOfRows <= (end - first) / ENTRIES_OF_SHORT_LIST && filter.isCheapToStartAgain())
-                wordsBeforeMarks = WORDS_BEFORE_MARKS;
+            areMarksWanted = filter != null && costOfRows <= (end - first) / ENTRIES_OF_SHORT_LIST && filter.isCheapToStartAgain();
             ranked.visitStarts((path, start, weights) -> starts.add(new TypedStart(path, start, weights)));
         }
 
@@ -698,8 +695,9 @@ final class TextSearch implements RankedSegment
 
         private boolean keep(@Nullable V10SectionB.Entry entry, LimitedWords.Steps steps, int cost) throws IOException
         {
-            if (candidates == null && wordsBeforeMarks-- == 0)
+            if (candidates == null && areMarksWanted)
                 markCandidates();
+            areMarksWanted = false;
             if (entry == null || candidates != null && !reader.mayMatch(entry, candidates))
             {
                 steps.add(cost);
