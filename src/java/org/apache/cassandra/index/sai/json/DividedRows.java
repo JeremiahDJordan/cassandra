@@ -230,7 +230,7 @@ final class DividedRows
         boolean hasRows = false;
         for (int i = 0; i < sources.size(); i++)
         {
-            inMemory.add(compared.sharedWithMemtables(sources.get(i)));
+            inMemory.add(compared.sharedWithMemtables(sources.get(i), other -> true));
             isShared[i] = i < view.segments().size() && !view.sharedRows().isEmpty(view.segments().get(i).segment);
             hasRows |= hasRows(i);
         }
