@@ -19,8 +19,11 @@ import java.io.Closeable;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
+import com.google.common.primitives.Ints;
+
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.io.util.RebuffererFactory;
 
@@ -46,6 +49,25 @@ final class V10KeyPages implements Closeable
     static V10KeyPages of(@Nullable QueryContext context, FileHandle file)
     {
         return context != null && file.rebuffererFactory().usesChunkCache() ? new V10KeyPages(context) : null;
+    }
+
+    /**
+     * @param file one of the files, whose pages are as large as those of the others
+     * @param pagesOfRow how many a step loads at most for a row
+     * @return for how many rows the query can load the pages at the same time now
+     */
+    int rowsAtOnce(FileHandle file, int pagesOfRow)
+    {
+        long bytesOfRow = (long) pagesOfRow * Math.max(PageAware.PAGE_SIZE, file.rebuffererFactory().chunkSize());
+        return Ints.saturatedCast(Math.max(1, context.prefetches().available() / bytesOfRow));
+    }
+
+    /**
+     * For loops over many rows, which read a page themselves if it couldn't be asked for.
+     */
+    void checkpoint()
+    {
+        context.checkpoint();
     }
 
     /**

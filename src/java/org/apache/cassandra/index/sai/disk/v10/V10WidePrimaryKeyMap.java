@@ -177,8 +177,20 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
         }
 
         @Override
-        @SuppressWarnings({ "resource", "RedundantSuppression" })
         public PrimaryKeyMap newPerSSTablePrimaryKeyMap(@Nullable QueryContext context)
+        {
+            return newPrimaryKeyMap(context, null, null);
+        }
+
+        @Override
+        public PrimaryKeyMap newPerSSTablePrimaryKeyMapForRanking(QueryContext context, PrimaryKey minKey, PrimaryKey maxKey)
+        {
+            // a key that doesn't read its token can't be told from that of the static row
+            return hasStaticColumns ? newPerSSTablePrimaryKeyMap(context) : newPrimaryKeyMap(context, minKey, maxKey);
+        }
+
+        @SuppressWarnings({ "resource", "RedundantSuppression" })
+        private PrimaryKeyMap newPrimaryKeyMap(@Nullable QueryContext context, @Nullable PrimaryKey minKeyOfRanking, @Nullable PrimaryKey maxKeyOfRanking)
         {
             LongArray partitionIdToToken = new LongArray.DeferredLongArray(partitionToTokenReaderFactory::open);
             LongArray rowIdToPartitionId = new LongArray.DeferredLongArray(rowToPartitionReaderFactory::open);
@@ -196,7 +208,9 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
                                             hasStaticColumns,
                                             byteComparableVersion,
                                             V10KeyPages.of(context, rowToPartitionFile),
-                                            this);
+                                            this,
+                                            minKeyOfRanking,
+                                            maxKeyOfRanking);
         }
 
         @Override
@@ -247,6 +261,11 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
     private final V10KeyPages.OfFile partitionOffsetPages;
     private final V10KeyPages.OfFile clusteringOffsetPages;
     private final V10KeyPages.OfFile clusteringPages;
+    private final Factory files;
+    /** Of the segment of the rows if this is for ranking, otherwise {@code null}. */
+    @Nullable
+    private final PrimaryKey minKeyOfRanking;
+    private final PrimaryKey maxKeyOfRanking;
 
     private V10WidePrimaryKeyMap(LongArray partitionIdToTokenArray,
                                  LongArray rowIdToPartitionIdArray,
@@ -260,7 +279,9 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
                                  boolean hasStaticColumns,
                                  ByteComparable.Version byteComparableVersion,
                                  @Nullable V10KeyPages pages,
-                                 Factory files)
+                                 Factory files,
+                                 @Nullable PrimaryKey minKeyOfRanking,
+                                 @Nullable PrimaryKey maxKeyOfRanking)
     {
         this.partitionIdToTokenArray = partitionIdToTokenArray;
         this.rowIdToPartitionIdArray = rowIdToPartitionIdArray;
@@ -274,6 +295,9 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
         this.hasStaticColumns = hasStaticColumns;
         this.byteComparableVersion = byteComparableVersion;
         this.pages = pages;
+        this.files = files;
+        this.minKeyOfRanking = pages == null ? null : minKeyOfRanking;
+        this.maxKeyOfRanking = maxKeyOfRanking;
         this.partitionOffsetPages = pages == null ? null : pages.new OfFile(files.partitionKeyBlockOffsetsFile);
         this.clusteringOffsetPages = pages == null ? null : pages.new OfFile(files.clusteringKeyBlockOffsetsFile);
         this.clusteringPages = pages == null ? null : pages.new OfFile(files.clusteringKeyBlocksFile);
@@ -299,6 +323,13 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
 
     @Override
     public PrimaryKey primaryKeyFromRowId(long sstableRowId)
+    {
+        return minKeyOfRanking == null ? primaryKeyWithTokenFromRowId(sstableRowId)
+                                       : primaryKeyFactory.createWithSource(this, sstableRowId, minKeyOfRanking, maxKeyOfRanking);
+    }
+
+    @Override
+    public PrimaryKey primaryKeyWithTokenFromRowId(long sstableRowId)
     {
         long partitionId = rowIdToPartitionIdArray.get(sstableRowId);
         Token token = partitioner.getTokenFactory().fromLongValue(partitionIdToTokenArray.get(partitionId));
@@ -477,6 +508,74 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
         if (clustering == null)
             clustering = Clustering.EMPTY;
         return clustering;
+    }
+
+    @Override
+    public int rowsAtOnce()
+    {
+        return pages == null ? 1 : pages.rowsAtOnce(files.rowToPartitionFile, 3);
+    }
+
+    @Override
+    public PrimaryKeyMap.KeysOfRows keysOfRows(long[] sstableRowIds)
+    {
+        return new KeysOfRows(sstableRowIds);
+    }
+
+    /**
+     * Loads the same pages in the same three steps as {@link #loadedPrimaryKeyFromRowId}, each for all rows.
+     */
+    private final class KeysOfRows implements PrimaryKeyMap.KeysOfRows
+    {
+        private final long[] rows;
+        private final long[] partitions;
+        private final V10KeyPages.OfFile rowPages = pages.new OfFile(files.rowToPartitionFile);
+        private final V10KeyPages.OfFile tokenPages = pages.new OfFile(files.partitionToTokenFile);
+        private final V10KeyPages.OfFile partitionPages = pages.new OfFile(files.partitionKeyBlocksFile);
+        private int step;
+
+        private KeysOfRows(long[] rows)
+        {
+            this.rows = rows;
+            this.partitions = new long[rows.length];
+        }
+
+        @Override
+        public boolean askForNext()
+        {
+            if (step == 3)
+                return false;
+            for (int i = 0; i < rows.length; i++)
+            {
+                pages.checkpoint();
+                if (step == 0)
+                {
+                    rowPages.ask(rowIdToPartitionIdArray.positionOf(rows[i]));
+                    clusteringOffsetPages.ask(clusteringKeyCursor.positionOfBlockOffset(rows[i]));
+                }
+                else if (step == 1)
+                {
+                    partitions[i] = rowIdToPartitionIdArray.get(rows[i]);
+                    tokenPages.ask(partitionIdToTokenArray.positionOf(partitions[i]));
+                    partitionOffsetPages.ask(partitionKeyCursor.positionOfBlockOffset(partitions[i]));
+                    clusteringPages.ask(clusteringKeyCursor.positionOfBlock(rows[i]));
+                }
+                else
+                {
+                    partitionPages.ask(partitionKeyCursor.positionOfBlock(partitions[i]));
+                }
+            }
+            pages.start();
+            step++;
+            return true;
+        }
+
+        @Override
+        public PrimaryKey key(int index)
+        {
+            Token token = partitioner.getTokenFactory().fromLongValue(partitionIdToTokenArray.get(partitions[index]));
+            return readKey(token, partitions[index], rows[index]);
+        }
     }
 
     private static boolean isPartitionKey(PrimaryKey key)

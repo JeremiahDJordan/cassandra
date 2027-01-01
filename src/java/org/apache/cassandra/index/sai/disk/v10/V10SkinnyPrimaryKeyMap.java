@@ -127,8 +127,20 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
         }
 
         @Override
-        @SuppressWarnings({ "resource", "RedundantSuppression" })
         public PrimaryKeyMap newPerSSTablePrimaryKeyMap(@Nullable QueryContext context)
+        {
+            return newPrimaryKeyMap(context, null, null);
+        }
+
+        @Override
+        public PrimaryKeyMap newPerSSTablePrimaryKeyMapForRanking(QueryContext context, PrimaryKey minKey, PrimaryKey maxKey)
+        {
+            // a key that doesn't read its token can't be told from that of the static row
+            return hasStaticColumns ? newPerSSTablePrimaryKeyMap(context) : newPrimaryKeyMap(context, minKey, maxKey);
+        }
+
+        @SuppressWarnings({ "resource", "RedundantSuppression" })
+        private PrimaryKeyMap newPrimaryKeyMap(@Nullable QueryContext context, @Nullable PrimaryKey minKeyOfRanking, @Nullable PrimaryKey maxKeyOfRanking)
         {
             LongArray rowIdToToken = new LongArray.DeferredLongArray(rowToTokenReaderFactory::open);
             return new V10SkinnyPrimaryKeyMap(rowIdToToken,
@@ -138,7 +150,9 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
                                               sstableId,
                                               hasStaticColumns,
                                               V10KeyPages.of(context, rowToTokenFile),
-                                              partitionKeyBlockOffsetsFile);
+                                              this,
+                                              minKeyOfRanking,
+                                              maxKeyOfRanking);
         }
 
         @Override
@@ -176,6 +190,11 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
     @Nullable
     private final V10KeyPages pages;
     private final V10KeyPages.OfFile offsetPages;
+    private final Factory files;
+    /** Of the segment of the rows if this is for ranking, otherwise {@code null}. */
+    @Nullable
+    private final PrimaryKey minKeyOfRanking;
+    private final PrimaryKey maxKeyOfRanking;
 
     private V10SkinnyPrimaryKeyMap(LongArray rowIdToTokenArray,
                                    KeyLookup.Cursor partitionKeyCursor,
@@ -184,7 +203,9 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
                                    SSTableId<?> sstableId,
                                    boolean hasStaticColumns,
                                    @Nullable V10KeyPages pages,
-                                   FileHandle partitionKeyBlockOffsetsFile)
+                                   Factory files,
+                                   @Nullable PrimaryKey minKeyOfRanking,
+                                   @Nullable PrimaryKey maxKeyOfRanking)
     {
         this.rowIdToTokenArray = rowIdToTokenArray;
         this.partitionKeyCursor = partitionKeyCursor;
@@ -193,7 +214,10 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
         this.sstableId = sstableId;
         this.hasStaticColumns = hasStaticColumns;
         this.pages = pages;
-        this.offsetPages = pages == null ? null : pages.new OfFile(partitionKeyBlockOffsetsFile);
+        this.files = files;
+        this.minKeyOfRanking = pages == null ? null : minKeyOfRanking;
+        this.maxKeyOfRanking = maxKeyOfRanking;
+        this.offsetPages = pages == null ? null : pages.new OfFile(files.partitionKeyBlockOffsetsFile);
     }
 
     @Override
@@ -216,6 +240,13 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
 
     @Override
     public PrimaryKey primaryKeyFromRowId(long sstableRowId)
+    {
+        return minKeyOfRanking == null ? primaryKeyWithTokenFromRowId(sstableRowId)
+                                       : primaryKeyFactory.createWithSource(this, sstableRowId, minKeyOfRanking, maxKeyOfRanking);
+    }
+
+    @Override
+    public PrimaryKey primaryKeyWithTokenFromRowId(long sstableRowId)
     {
         Token token = partitioner.getTokenFactory().fromLongValue(rowIdToTokenArray.get(sstableRowId));
         return primaryKeyFactory.createDeferred(token, () -> supplier(token, sstableRowId));
@@ -349,6 +380,63 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
     private int comparePartitionKey(long sstableRowId, PrimaryKey key)
     {
         return partitionKeyCursor.compareRawPointId(sstableRowId, key.partitionKey().getKey());
+    }
+
+    @Override
+    public int rowsAtOnce()
+    {
+        return pages == null ? 1 : pages.rowsAtOnce(files.rowToTokenFile, 2);
+    }
+
+    @Override
+    public PrimaryKeyMap.KeysOfRows keysOfRows(long[] sstableRowIds)
+    {
+        return new KeysOfRows(sstableRowIds);
+    }
+
+    /**
+     * Loads the pages of the tokens and of the places of the partition keys, and then those of the partition keys.
+     */
+    private final class KeysOfRows implements PrimaryKeyMap.KeysOfRows
+    {
+        private final long[] rows;
+        private final V10KeyPages.OfFile tokenPages = pages.new OfFile(files.rowToTokenFile);
+        private final V10KeyPages.OfFile partitionPages = pages.new OfFile(files.partitionKeyBlocksFile);
+        private int step;
+
+        private KeysOfRows(long[] rows)
+        {
+            this.rows = rows;
+        }
+
+        @Override
+        public boolean askForNext()
+        {
+            if (step == 2)
+                return false;
+            for (long row : rows)
+            {
+                pages.checkpoint();
+                if (step == 0)
+                {
+                    tokenPages.ask(rowIdToTokenArray.positionOf(row));
+                    offsetPages.ask(partitionKeyCursor.positionOfBlockOffset(row));
+                }
+                else
+                {
+                    partitionPages.ask(partitionKeyCursor.positionOfBlock(row));
+                }
+            }
+            pages.start();
+            step++;
+            return true;
+        }
+
+        @Override
+        public PrimaryKey key(int index)
+        {
+            return supplier(partitioner.getTokenFactory().fromLongValue(rowIdToTokenArray.get(rows[index])), rows[index]);
+        }
     }
 
     private PrimaryKey supplier(Token token, long sstableRowId)
