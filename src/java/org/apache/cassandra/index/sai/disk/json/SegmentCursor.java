@@ -374,6 +374,12 @@ public final class SegmentCursor implements KeySource
             if (isJump && readEntry() && Arrays.compareUnsigned(next, 0, next.length, block, restOf[0], restOf[0] + separatorLength()) < 0)
                 throw wrongBlock(following);
             entry = -1;
+            if (entries == 0 && wanted.canBeginWithAny())
+            {
+                readKeys();
+                if (!wanted.canMatchIn(block, blockLength))
+                    entriesEnd = blockLength;
+            }
         }
     }
 
@@ -972,11 +978,8 @@ public final class SegmentCursor implements KeySource
     {
         if (entriesEnd == blockLength)
             return false;
-        if (entries == 0 && chunk != null && !hasKeys)
-        {
-            chunk.readKeys(blockLength, block);
-            hasKeys = true;
-        }
+        if (entries == 0)
+            readKeys();
         // a search goes over hundreds of them, so the fields aren't written for each
         byte[] bytes = block;
         int index = entries;
@@ -1015,6 +1018,14 @@ public final class SegmentCursor implements KeySource
         entriesEnd = place;
         position = place;
         return true;
+    }
+
+    private void readKeys() throws IOException
+    {
+        if (chunk == null || hasKeys)
+            return;
+        chunk.readKeys(blockLength, block);
+        hasKeys = true;
     }
 
     private void readKind(int shared, int rest, int index)

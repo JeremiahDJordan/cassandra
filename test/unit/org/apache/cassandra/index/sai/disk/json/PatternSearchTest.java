@@ -681,6 +681,43 @@ public class PatternSearchTest
         }
     }
 
+    /**
+     * Hardly any block has the part of the pattern, of which a key often has only the last bytes and shares the others with the one before.
+     */
+    @Test
+    public void testRarePartsOfStrings() throws Exception
+    {
+        int rows = 20_000;
+        MemorySegment memory = new MemorySegment(new OpOrder());
+        List<String> strings = new ArrayList<>();
+        for (int row = 0; row < rows; row++)
+        {
+            // some are cut in the index
+            String end = row % 1000 == 7 ? "-" + "long".repeat(SegmentKeys.MAX_STRING_BYTES / 4) : "";
+            strings.add(row / 50 + "-" + row * 7919 % 10_000 + "-" + row % 50 + end);
+            memory.add(ByteBufferUtil.bytes("{\"r\":\"" + row + "\",\"s\":\"" + strings.get(row) + "\",\"t\":[\"" + strings.get(row) + "\"]}"));
+        }
+        try (SegmentReader segment = segment(memory))
+        {
+            for (int row = 0; row < rows; row += 97)
+            {
+                String string = strings.get(row);
+                for (String part : List.of("-" + row * 7919 % 10_000 + "-", string.substring(1, Math.min(7, string.length())), "-" + string.split("-")[1] + "-" + row % 50))
+                {
+                    for (String path : List.of("s", "t.&*"))
+                    {
+                        SegmentCondition condition = SegmentCondition.matching(path, StringPattern.like("%" + part + "%", null), false, NO_LIMIT);
+                        Set<Integer> found = new HashSet<>(rows(segment, List.of(condition), rows));
+                        // those that are cut are left to the document
+                        IntStream.range(0, rows).filter(other -> strings.get(other).contains(part)).forEach(other -> assertThat(found).as(part).contains(other));
+                        found.removeIf(other -> strings.get(other).contains(part) || strings.get(other).length() >= SegmentKeys.MAX_STRING_BYTES);
+                        assertThat(found).as("%s at %s", part, path).isEmpty();
+                    }
+                }
+            }
+        }
+    }
+
     private static SearchLimit limit(long max)
     {
         AtomicLong left = new AtomicLong(max);
