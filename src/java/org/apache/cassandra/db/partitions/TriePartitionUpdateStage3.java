@@ -571,6 +571,7 @@ public class TriePartitionUpdateStage3 extends TrieBackedPartitionStage3 impleme
                 mutator.delete(RangeTrie.branch(ByteComparable.EMPTY,
                                                 BYTE_COMPARABLE_VERSION,
                                                 TrieTombstoneMarker.covering(deletionTime, TrieTombstoneMarker.Kind.PARTITION)));
+                statsCollector.update(deletionTime);
             }
             catch (TrieSpaceExhaustedException e)
             {
