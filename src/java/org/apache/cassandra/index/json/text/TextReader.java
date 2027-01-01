@@ -36,6 +36,7 @@ final class TextReader
     private static final int POSITION_BYTES_OF_A_STEP = 8;
     private static final int MAX_STEPS_AT_ONCE = 1 << 30;
     private static final int ENTRIES_OF_BLOCK = Bp128.BLOCK_SIZE;
+    private static final int BLOCKS_MARKED_AT_ONCE = 32;
 
     private final TextWordsReader words;
     private final TextLengths lengths;
@@ -218,6 +219,22 @@ final class TextReader
         {
             int steps = target - row > rowsOfBlock ? SearchSteps.BLOCK : stepsOfEntry;
             return moved(target < end ? in.advance(target) : END, steps);
+        }
+
+        /**
+         * The rows of a block are decoded and marked together.
+         */
+        @Override
+        public int mark(long[] marks, int first, int endOfMarks, int current) throws IOException
+        {
+            int last = Math.min(endOfMarks, end);
+            while (row < last)
+            {
+                int next = (int) Math.min(last, row + BLOCKS_MARKED_AT_ONCE * Math.max(1L, rowsOfBlock));
+                int steps = 1 + (int) ((long) (next - row) * in.size() / rows);
+                moved(in.markInto(row, next, marks, first, null), steps * SearchSteps.ENTRY);
+            }
+            return row;
         }
 
         @Override

@@ -93,6 +93,17 @@ public final class TextMatches
     }
 
     /**
+     * @return whether {@link #expectedRows} is the number of rows that match, as these are in one list
+     */
+    public boolean isCountExact()
+    {
+        if (query.isAnyWord() || query.phrase() != null || query.pathCount() != 1 || query.words().size() != 1)
+            return false;
+        TextQuery.Word word = query.words().get(0);
+        return word.pattern() == null && word.terms().size() == 1;
+    }
+
+    /**
      * @return all rows that match. Closing them leaves what is known of the patterns
      */
     public RowIterator rows() throws IOException
