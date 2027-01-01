@@ -150,6 +150,27 @@ final class KeyPattern
     }
 
     /**
+     * @return with how many bytes of the last key no other can match, 0 if that isn't known
+     */
+    int deadLength()
+    {
+        return isDead ? read : 0;
+    }
+
+    int stringAt()
+    {
+        return stringAt;
+    }
+
+    /**
+     * @param more the steps of keys that weren't tested as they can't match
+     */
+    void countSkipped(long more)
+    {
+        steps.add(stepsPerByte * more);
+    }
+
+    /**
      * @return whether only the document tells if the string of the last key that was accepted matches
      */
     boolean isDoubtful()
