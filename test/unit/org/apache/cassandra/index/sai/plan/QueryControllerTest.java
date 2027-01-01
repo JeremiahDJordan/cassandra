@@ -46,6 +46,7 @@ import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -61,6 +62,8 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.inject.Injections;
@@ -271,6 +274,112 @@ public class QueryControllerTest extends SAITester
                     controller.finish();
                 }
             }
+        }
+    }
+
+    @Test
+    public void testEstimatesOfInList() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        // 'b' is frequent in one SSTable and rare in the other one
+        int pk = 0;
+        for (int rows : new int[]{ 30, 2 })
+        {
+            for (int value = 0; value < 150; value++)
+            {
+                for (int i = 0; i < 4; i++)
+                    execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk++, "a" + value);
+            }
+            for (int i = 0; i < rows; i++)
+                execute("INSERT INTO %s (pk, v) VALUES (?, 'b')", pk++);
+            for (int i = 0; i < 3; i++)
+                execute("INSERT INTO %s (pk, v) VALUES (?, 'c')", pk++);
+            flush();
+        }
+
+        Injections.Counter lookUps = lookUpCounter("exactCount");
+        Injections.Counter batchedLookUps = lookUpCounter("exactCountMany");
+        for (boolean useTermStatistics : new boolean[]{ false, true })
+        {
+            ReadCommand command = parseReadCommand("SELECT pk FROM %s WHERE v IN ('b', 'c', 'd') WITH optimizer_options = {'use_term_statistics': '" + useTermStatistics + "'}");
+            QueryController controller = new QueryController(getCurrentColumnFamilyStore(), command, null, Version.JA.onDiskFormat().indexFeatureSet(), new QueryContext(), null);
+            try
+            {
+                lookUps.reset();
+                batchedLookUps.reset();
+                List<Long> estimates = new ArrayList<>();
+                for (Plan.IndexScan scan : controller.buildPlan().nodesOfType(Plan.IndexScan.class))
+                    estimates.add(scan.matchingKeysCount);
+                Collections.sort(estimates);
+                assertEquals(List.of(0L, 6L, 32L), estimates);
+                // one look-up for all values in each SSTable
+                assertEquals(0, lookUps.get());
+                assertEquals(2, batchedLookUps.get());
+            }
+            finally
+            {
+                controller.finish();
+            }
+        }
+    }
+
+    private static Injections.Counter lookUpCounter(String method) throws Throwable
+    {
+        Injections.Counter counter = Injections.newCounter(method)
+                                               .add(InvokePointBuilder.newInvokePoint().onClass(V10DictionaryReader.class).onMethod(method))
+                                               .build();
+        Injections.inject(counter);
+        return counter;
+    }
+
+    @Test
+    public void testEstimatesOfInListInPartOfTheSegments()
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text, body text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        List<Integer> keys = keysInTokenOrder(400);
+        for (int i = 0; i < keys.size(); i++)
+            execute("INSERT INTO %s (pk, v, body) VALUES (?, ?, 'word')", keys.get(i), "v" + i % 4);
+        long lastValidSegmentRowId = SegmentBuilder.updateLastValidSegmentRowId(99);
+        try
+        {
+            flush();
+            compact();
+        }
+        finally
+        {
+            SegmentBuilder.updateLastValidSegmentRowId(lastValidSegmentRowId);
+        }
+
+        // the first quarter of the rows, which are in a segment of their own
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        IPartitioner partitioner = cfs.getPartitioner();
+        PartitionPosition end = partitioner.getToken(Int32Type.instance.decompose(keys.get(99))).maxKeyBound();
+        String query = "SELECT pk FROM %s WHERE v IN ('v1', 'v2') ORDER BY body BM25 OF 'word' LIMIT 5 WITH optimizer_options = {'use_term_statistics': 'true'}";
+        PartitionRangeReadCommand command = ((PartitionRangeReadCommand) parseReadCommand(query)).forSubRange(new Range<>(partitioner.getMinimumToken().minKeyBound(), end), true);
+        QueryController controller = new QueryController(cfs, command, Orderer.from(cfs.indexManager, command.rowFilter()), Version.JA.onDiskFormat().indexFeatureSet(), new QueryContext(), null);
+        try
+        {
+            StorageAttachedIndex index = (StorageAttachedIndex) cfs.indexManager.getIndexByName(currentTable() + "_v_idx");
+            QueryView view = controller.getQueryView(index.getIndexContext());
+            assertTrue(Iterables.getOnlyElement(view.sstableIndexes).getSegments().size() > 1);
+
+            Plan.Builder union = controller.planFactory.unionBuilder();
+            List<Expression> values = List.of(new Expression(index.getIndexContext()).add(Operator.EQ, UTF8Type.instance.decompose("v1")),
+                                              new Expression(index.getIndexContext()).add(Operator.EQ, UTF8Type.instance.decompose("v2")));
+            controller.addIndexScansUsingHistograms(union, values, Plan.DataScope.ALL);
+            for (Plan.IndexScan scan : union.build().nodesOfType(Plan.IndexScan.class))
+                assertEquals(25, scan.matchingKeysCount, 5);
+        }
+        finally
+        {
+            controller.finish();
         }
     }
 
