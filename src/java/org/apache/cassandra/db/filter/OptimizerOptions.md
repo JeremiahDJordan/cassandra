@@ -76,7 +76,8 @@ SELECT * FROM products
 Controls how the optimizer estimates the number of rows matched by a predicate.
 
 When `true`, the estimate is computed from term histograms that are read from the index metadata (available
-in index format `EB` and later). This is very cheap, but the estimate is less accurate.  When `false`, the optimizer
+in index format `EB` and later). This is very cheap, but the estimate is less accurate.  In format `JA`, the index counts
+the rows of a value that is not among the most frequent ones.  When `false`, the optimizer
 runs the index search and counts the matching rows, which is exact but more costly.  The search
 results are reused if the index ends up in the final plan, but the work is wasted if the optimizer
 discards the index.

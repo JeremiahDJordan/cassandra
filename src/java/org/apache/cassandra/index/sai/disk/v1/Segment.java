@@ -19,7 +19,10 @@ package org.apache.cassandra.index.sai.disk.v1;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.function.LongSupplier;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Objects;
@@ -34,9 +37,12 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
+import org.apache.cassandra.index.sai.disk.v10.V10CountingSearcher;
+import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v10.V10NumericIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v6.TermsDistribution;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
@@ -55,6 +61,8 @@ import org.apache.cassandra.utils.CloseableIterator;
 public class Segment implements Closeable
 {
     private static final Logger logger = org.slf4j.LoggerFactory.getLogger(Segment.class);
+
+    private static final long UNKNOWN_COUNT = -1;
 
     private final Token.KeyBound minKeyBound;
     private final Token.KeyBound maxKeyBound;
@@ -258,6 +266,45 @@ public class Segment implements Closeable
     {
         if (predicate.getOp() == Expression.Op.GEO)
             return ((V10NumericIndexSearcher) getIndexSearcher()).estimatePlaces(predicate.getGeoPredicate());
-        return metadata.estimateNumRowsMatching(predicate, metadata.readTermsDistribution(indexFiles));
+        LongSupplier indexCount = index instanceof V10CountingSearcher && predicate.phrase() == null ? () -> count(predicate) : null;
+        return metadata.estimateNumRowsMatching(predicate, metadata.readTermsDistribution(indexFiles), indexCount);
+    }
+
+    /**
+     * Estimates like {@link #estimateMatchingRowsCount(Expression)}, but the index counts the rare values together.
+     */
+    public long[] estimateMatchingRowsCounts(List<Expression> values, QueryContext context) throws IOException
+    {
+        TermsDistribution termsDistribution = metadata.readTermsDistribution(indexFiles);
+        long[] counts = new long[values.size()];
+        List<Expression> rareValues = new ArrayList<>();
+        for (int i = 0; i < counts.length; i++)
+        {
+            counts[i] = metadata.estimateNumRowsMatching(values.get(i), termsDistribution, () -> UNKNOWN_COUNT);
+            if (counts[i] == UNKNOWN_COUNT)
+                rareValues.add(values.get(i));
+        }
+
+        long[] rareCounts = ((V10LiteralIndexSearcher) index).countBatch(rareValues, context);
+        int rare = 0;
+        for (int i = 0; i < counts.length; i++)
+        {
+            if (counts[i] == UNKNOWN_COUNT)
+                counts[i] = rareCounts[rare++];
+        }
+        return counts;
+    }
+
+    private long count(Expression predicate)
+    {
+        try
+        {
+            // without the context of the query, as the timeout is checked for each segment
+            return ((V10CountingSearcher) index).count(predicate, null);
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
     }
 }
