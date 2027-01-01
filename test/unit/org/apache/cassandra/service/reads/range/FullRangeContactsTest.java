@@ -278,6 +278,13 @@ public class FullRangeContactsTest
             for (int j = 0; j < tokensOfNode; j++)
                 tokens.put(node, Murmur3Partitioner.instance.getRandomToken(random));
         }
+        if (random.nextInt(3) == 0)
+        {
+            InetAddressAndPort node = nodes.get(random.nextInt(count));
+            if (random.nextBoolean())
+                tokens.removeAll(node);
+            tokens.put(node, Murmur3Partitioner.instance.getMinimumToken());
+        }
         TokenMetadata tokenMetadata = StorageService.instance.getTokenMetadata();
         tokenMetadata.clearUnsafe();
         tokenMetadata.updateNormalTokens(tokens);
