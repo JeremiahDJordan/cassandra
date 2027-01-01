@@ -23,10 +23,13 @@ import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Comparator;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.PriorityQueue;
 import java.util.Queue;
 
 import javax.annotation.Nullable;
+
+import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -35,6 +38,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -48,6 +52,7 @@ import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
+import org.apache.cassandra.index.sai.disk.json.KeyLookups;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
@@ -68,6 +73,10 @@ abstract class BatchedEntries implements SortedEntries
     final List<AbstractBounds<PartitionPosition>> ranges;
     final Comparator<SortedPlace> order;
     final SearchLimit work;
+    /** A filter with so many keys is counted before the page is searched, if the number is wanted. */
+    @VisibleForTesting
+    static volatile int minKeysToCountFirst = KeyLookups.MAX_CHEAP_LOOKUPS + 1;
+
     /** The place that the next entries come after, that of the last one that was given or left out. */
     @Nullable
     SortedPlace after;
@@ -86,6 +95,8 @@ abstract class BatchedEntries implements SortedEntries
     @Nullable
     Queue<Found> notWhole;
     boolean isOver;
+    /** Whether only all rows tell how many match. */
+    private boolean isCountRefused;
 
     /**
      * An entry with the document that it is of.
@@ -469,11 +480,34 @@ abstract class BatchedEntries implements SortedEntries
     @Override
     public UnorderedSearch matches(PartitionRangeReadCommand query, ReadExecutionController controller, PageLimit work)
     {
+        return new JsonMatches(group, query, expressionOfAll(query), ranges, null, view, false, !isCountRefused, controller, work);
+    }
+
+    private JsonExpression expressionOfAll(PartitionRangeReadCommand query)
+    {
         JsonExpression all = AbstractJsonIndex.expression(query);
         // the words of its patterns needn't be looked for again
-        if (expression.rankedText() != null)
-            all = all.withFoundWords(expression.rankedText());
-        return new JsonMatches(group, query, all, ranges, null, view, false, controller, work);
+        return expression.rankedText() == null ? all : all.withFoundWords(expression.rankedText());
+    }
+
+    /**
+     * A long list of values is looked up once for both. The other filters cost less, and a page of them often ends before all rows are found.
+     */
+    @Override
+    public OptionalLong countFirst(PartitionRangeReadCommand query, ReadExecutionController controller, PageLimit ofCount)
+    {
+        // the candidates among the divided rows aren't marked
+        if (isOver || !documents.areMerged() || filter.divided() != null || KeyLookups.count(filter.conditions) < minKeysToCountFirst)
+            return OptionalLong.empty();
+        MarkedMatches marked = new MarkedMatches(work);
+        OptionalLong count = JsonCount.countRanges(group, query.withUpdatedLimit(DataLimits.NONE), expressionOfAll(query), ranges, ofCount, view, marked);
+        isCountRefused = count.isEmpty();
+        SegmentCondition isMarked = isCountRefused ? null : marked.asCondition();
+        if (isMarked == null)
+            marked.release();
+        else
+            conditions.replaceAll(isMarked);
+        return count;
     }
 
     @Override
