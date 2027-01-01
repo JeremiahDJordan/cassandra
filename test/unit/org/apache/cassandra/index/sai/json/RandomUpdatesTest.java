@@ -19,13 +19,18 @@ package org.apache.cassandra.index.sai.json;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
+
+import com.google.common.collect.Iterables;
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.After;
 import org.junit.BeforeClass;
@@ -99,6 +104,8 @@ public class RandomUpdatesTest extends JsonIndexTester
         filters.put("{'s': {'$nin': [1]}}", row -> !numbers(row, "s").contains(1));
         filters.put("{'s': {'$exists': false}}", row -> !row.has("s"));
         filters.put("{'s': 2, 'a': 2}", row -> numbers(row, "s").contains(2) && number(row, "a") == 2);
+        filters.put("{'s': {'$size': 2}}", row -> numbers(row, "s").size() == 2);
+        filters.put("{'s.0': {'$exists': true}}", row -> !numbers(row, "s").isEmpty());
         filters.put("{'f': 1}", row -> numbers(row, "f").contains(1));
         filters.put("{'f': {'$exists': false}}", row -> !row.has("f"));
         filters.put("{'m.x': 1}", row -> map(row).getOrDefault("x", 0) == 1);
@@ -107,6 +114,8 @@ public class RandomUpdatesTest extends JsonIndexTester
         filters.put("{'t': {'$match': 'red'}, 'a': 1}", row -> hasWord(row, "t", "red") && number(row, "a") == 1);
         filters.put("{'t, u': {'$match': {'query': 'red blue', 'matchCriteria': 'all'}}}", row -> (hasWord(row, "t", "red") || hasWord(row, "u", "red")) && (hasWord(row, "t", "blue") || hasWord(row, "u", "blue")));
         filters.put("{'id': {'$gte': 30}}", row -> row.getInt("id") >= 30);
+        filters.put("{'$or': [{'id': {'$gte': 30}}, {'a': 1}]}", row -> row.getInt("id") >= 30 || number(row, "a") == 1);
+        filters.put("{'$or': [{'id': 5}, {'s': 1, 'b': 1}]}", row -> row.getInt("id") == 5 || numbers(row, "s").contains(1) && number(row, "b") == 1);
         filters.put("{'id': {'$gte': 30}, 'a': 1}", row -> row.getInt("id") >= 30 && number(row, "a") == 1);
     }
 
@@ -186,6 +195,7 @@ public class RandomUpdatesTest extends JsonIndexTester
         // in some tables each SSTable is newer than those before, in the others the times are mixed
         boolean isInOrder = random.nextBoolean();
         long time = 1000;
+        int expiringPart = random.nextInt(4) == 0 ? random.nextInt(6) : -1;
         for (int part = 0; part < 6; part++)
         {
             time += isInOrder ? 1 + random.nextInt(2) : 0;
@@ -195,27 +205,40 @@ public class RandomUpdatesTest extends JsonIndexTester
             for (int i = 10 + random.nextInt(ROWS); i > 0; i--)
             {
                 String write = part == 0 && random.nextInt(4) > 0 ? write(random, 13, time) : write(random, (first + random.nextInt(kinds)) % 14, isInOrder ? time : 1000 + random.nextInt(4));
+                if (part == expiringPart && !write.startsWith("DELETE") && random.nextBoolean())
+                    write = write.replace("USING TIMESTAMP", "USING TTL 1 AND TIMESTAMP");
                 writes.add(write);
                 execute(write);
             }
-            if (random.nextInt(3) == 0)
-                check(random, writes, seed);
+            // the cells can expire before the flush or after it
+            boolean expiresInMemory = part == expiringPart && random.nextBoolean();
+            if (expiresInMemory)
+                waitForExpiry();
+            if (random.nextInt(3) == 0 && (part != expiringPart || expiresInMemory))
+                check(random, writes, part >= expiringPart && expiringPart >= 0, seed);
             if (part < 5 || random.nextBoolean())
             {
                 flush();
                 writes.add("-- flush");
             }
-            check(random, writes, seed);
+            if (part == expiringPart && !expiresInMemory)
+                waitForExpiry();
+            check(random, writes, part >= expiringPart && expiringPart >= 0, seed);
             if (random.nextInt(12) == 0)
             {
                 compact();
                 writes.add("-- compact");
-                check(random, writes, seed);
+                check(random, writes, part >= expiringPart && expiringPart >= 0, seed);
             }
         }
     }
 
-    private void check(Random random, List<String> writes, long seed) throws Throwable
+    private static void waitForExpiry()
+    {
+        Uninterruptibles.sleepUninterruptibly(2, TimeUnit.SECONDS);
+    }
+
+    private void check(Random random, List<String> writes, boolean hasExpired, long seed) throws Throwable
     {
         List<UntypedResultSet.Row> rows = new ArrayList<>();
         execute("SELECT * FROM %s").forEach(rows::add);
@@ -230,18 +253,36 @@ public class RandomUpdatesTest extends JsonIndexTester
             String json = filter.getKey().replace('\'', '"');
             String as = "seed " + seed + ", " + json + " after\n" + String.join(";\n", writes);
             assertThat(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + json + '}').one().getLong("count")).as(as).isEqualTo(expected.size());
-            String sort = List.of("", ", \"sort\": {\"a\": 1}", ", \"sort\": {\"b\": -1}", ", \"sort\": {\"b\": 1, \"a\": -1}", ", \"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"t\"}}").get(random.nextInt(5));
+            List<String> sorts = List.of("", ", \"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"t\"}}", ", \"sort\": {\"a\": 1}", ", \"sort\": {\"b\": -1}", ", \"sort\": {\"b\": 1, \"a\": -1}");
+            // a sort doesn't find the rows whose value has expired
+            String sort = sorts.get(random.nextInt(hasExpired ? 2 : sorts.size()));
             if (sort.contains("$search"))
                 expected.retainAll(ids(rows, row -> hasWord(row, "t", "red")));
-            Set<Integer> found = new TreeSet<>();
-            int size = 0;
-            for (UntypedResultSet.Row row : executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100", "{\"filter\": " + json + sort + '}'))
-            {
+            int limit = random.nextInt(2) == 0 ? 100 : 1 + random.nextInt(10);
+            as = sort + " LIMIT " + limit + ", " + as;
+            List<Integer> found = new ArrayList<>();
+            for (UntypedResultSet.Row row : executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT " + limit, "{\"filter\": " + json + sort + '}'))
                 found.add(row.getInt("id"));
-                size++;
+            assertThat(found).as(as).hasSize(Math.min(limit, expected.size())).doesNotHaveDuplicates();
+            assertThat(expected).as(as).containsAll(found);
+            if (sort.contains("$search") || sort.isEmpty())
+                continue;
+            List<UntypedResultSet.Row> matching = new ArrayList<>();
+            for (UntypedResultSet.Row row : rows)
+            {
+                if (expected.contains(row.getInt("id")))
+                    matching.add(row);
             }
-            assertThat(found).as(sort + ", " + as).isEqualTo(expected);
-            assertThat(size).as(sort + ", " + as).isEqualTo(expected.size());
+            Comparator<UntypedResultSet.Row> byB = Comparator.comparingInt(row -> number(row, "b"));
+            Comparator<UntypedResultSet.Row> byA = Comparator.comparingInt(row -> number(row, "a"));
+            Comparator<UntypedResultSet.Row> order = !sort.contains("\"b\"") ? byA : !sort.contains("\"a\"") ? byB.reversed() : byB.thenComparing(byA.reversed());
+            matching.sort(order);
+            for (int i = 0; i < found.size(); i++)
+            {
+                int id = found.get(i);
+                UntypedResultSet.Row row = Iterables.find(matching, other -> other.getInt("id") == id);
+                assertThat(order.compare(row, matching.get(i))).as(as).isZero();
+            }
         }
     }
 

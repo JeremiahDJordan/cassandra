@@ -145,6 +145,17 @@ public final class PreparedDocument
     }
 
     /**
+     * For a column with a cell that isn't there any more at some time.
+     *
+     * @param path the name of the column
+     */
+    public void addExpiring(String path)
+    {
+        byte[] key = SegmentKeys.key(SegmentKeys.prefix(path, SegmentKeys.DELETION), SegmentKeys.CAN_EXPIRE);
+        add(key, key.length);
+    }
+
+    /**
      * Adds a key for patterns unless it is there.
      *
      * @param start of the piece of a string in the key

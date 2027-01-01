@@ -444,6 +444,8 @@ final class RowDocuments implements DocumentSource
                 String name = ofColumn.column().name.toString();
                 if (isIndexed(ofColumn.column()) && hasDeletion(ofColumn, values.get(name)))
                     document.addDeletion(EscapedPaths.join(List.of(name)));
+                if (isIndexed(ofColumn.column()) && canExpire(ofColumn))
+                    document.addExpiring(EscapedPaths.join(List.of(name)));
                 if (columns().withUserTypes.contains(name) && hasUnknownFields(ofColumn))
                     document.setNotWhole();
             }
@@ -470,6 +472,18 @@ final class RowDocuments implements DocumentSource
                     if (!cell.isTombstone())
                         return true;
                 }
+            }
+            return false;
+        }
+
+        private boolean canExpire(ColumnData ofColumn)
+        {
+            if (!(ofColumn instanceof ComplexColumnData))
+                return ((Cell<?>) ofColumn).isExpiring();
+            for (Cell<?> cell : (ComplexColumnData) ofColumn)
+            {
+                if (cell.isExpiring())
+                    return true;
             }
             return false;
         }
