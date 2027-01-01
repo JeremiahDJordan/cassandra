@@ -584,7 +584,8 @@ public abstract class Slices implements Iterable<Slice>
                 // For a given column, there is only 3 cases that CQL currently generates:
                 //   1) every slice are EQ with the same value, it's a simple '=' relation.
                 //   2) every slice are EQ but with different values, it's a IN relation.
-                //   3) every slice aren't EQ but have the same values, we have inequality relations.
+                //   3) every slice aren't EQ but have the same values, we have inequality relations, which can be
+                //      multi-column relations on this column and those after it.
                 // Note that this doesn't cover everything that ReadCommand can express, but
                 // as it's all that CQL support for now, we'll ignore other cases (which would then
                 // display a bogus query but that's not the end of the world).
@@ -631,13 +632,13 @@ public abstract class Slices implements Iterable<Slice>
                         if (needAnd)
                             sb.append(" AND ");
                         needAnd = true;
-                        sb.append(column.name.toCQLString());
+                        appendColumns(sb, metadata, i, first.slice.start().size());
                         if (isReversed)
                             operator = first.startInclusive ? Operator.LTE : Operator.LT;
                         else
                             operator = first.startInclusive ? Operator.GTE : Operator.GT;
-                        sb.append(' ').append(operator.toString()).append(' ')
-                          .append(column.type.toCQLString(first.startValue));
+                        sb.append(' ').append(operator.toString()).append(' ');
+                        appendValues(sb, metadata, i, first.slice.start());
                         rowFilter = rowFilter.without(column, operator, first.startValue);
                     }
                     if (first.endValue != null)
@@ -645,15 +646,17 @@ public abstract class Slices implements Iterable<Slice>
                         if (needAnd)
                             sb.append(" AND ");
                         needAnd = true;
-                        sb.append(column.name.toCQLString());
+                        appendColumns(sb, metadata, i, first.slice.end().size());
                         if (isReversed)
                             operator = first.endInclusive ? Operator.GTE : Operator.GT;
                         else
                             operator = first.endInclusive ? Operator.LTE : Operator.LT;
-                        sb.append(' ').append(operator.toString()).append(' ')
-                          .append(column.type.toCQLString(first.endValue));
+                        sb.append(' ').append(operator.toString()).append(' ');
+                        appendValues(sb, metadata, i, first.slice.end());
                         rowFilter = rowFilter.without(column, operator, first.endValue);
                     }
+                    // the bounds have the restrictions of the columns after this one
+                    break;
                 }
             }
 
@@ -667,6 +670,23 @@ public abstract class Slices implements Iterable<Slice>
             return sb.toString();
         }
 
+        private static void appendColumns(StringBuilder sb, TableMetadata metadata, int from, int to)
+        {
+            boolean isSingleColumn = to - from == 1;
+            sb.append(isSingleColumn ? "" : "(")
+              .append(ColumnMetadata.toCQLString(metadata.clusteringColumns().subList(from, to)))
+              .append(isSingleColumn ? "" : ")");
+        }
+
+        private static void appendValues(StringBuilder sb, TableMetadata metadata, int from, ClusteringBound<?> bound)
+        {
+            boolean isSingleColumn = bound.size() - from == 1;
+            sb.append(isSingleColumn ? "" : "(");
+            for (int i = from; i < bound.size(); i++)
+                sb.append(i == from ? "" : ", ").append(metadata.clusteringColumns().get(i).type.toCQLString(bound.bufferAt(i)));
+            sb.append(isSingleColumn ? "" : ")");
+        }
+
         // An somewhat adhoc utility class only used by nameAsCQLString
         private static class ComponentOfSlice
         {
@@ -674,13 +694,15 @@ public abstract class Slices implements Iterable<Slice>
             public final ByteBuffer startValue;
             public final boolean endInclusive;
             public final ByteBuffer endValue;
+            public final Slice slice;
 
-            private ComponentOfSlice(boolean startInclusive, ByteBuffer startValue, boolean endInclusive, ByteBuffer endValue)
+            private ComponentOfSlice(boolean startInclusive, ByteBuffer startValue, boolean endInclusive, ByteBuffer endValue, Slice slice)
             {
                 this.startInclusive = startInclusive;
                 this.startValue = startValue;
                 this.endInclusive = endInclusive;
                 this.endValue = endValue;
+                this.slice = slice;
             }
 
             public static ComponentOfSlice fromSlice(int component, Slice slice)
@@ -703,7 +725,7 @@ public abstract class Slices implements Iterable<Slice>
                     endInclusive = end.isInclusive();
                     endValue = end.bufferAt(component);
                 }
-                return new ComponentOfSlice(startInclusive, startValue, endInclusive, endValue);
+                return new ComponentOfSlice(startInclusive, startValue, endInclusive, endValue, slice);
             }
 
             public boolean isEQ()
