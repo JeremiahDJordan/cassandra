@@ -244,31 +244,49 @@ public final class SegmentCursor implements KeySource
      */
     private boolean seekInBlock(int from, int same, byte[] target, int targetLength, int keysBeforeSeek) throws IOException
     {
+        int index = findInBlock(from, same, target, targetLength, keysBeforeSeek);
+        return index >= 0 && moveTo(index);
+    }
+
+    /**
+     * @return the position in the block of the first key that isn't less than the target, or the number of the keys. The cursor stays where it is
+     */
+    int entryOf(byte[] target) throws IOException
+    {
+        int index = findInBlock(0, 0, target, target.length, Integer.MAX_VALUE);
+        return index < 0 ? blockEntries : index;
+    }
+
+    /**
+     * @return as {@link #seekInBlock}, the position of the key, or -1
+     */
+    private int findInBlock(int from, int same, byte[] target, int targetLength, int keysBeforeSeek) throws IOException
+    {
         for (int read = from; read < entries || readEntry(); read++)
         {
             if (read - from == keysBeforeSeek)
             {
                 blockOfTarget = segment.blockOf(target, targetLength);
                 if (blockOfTarget != blockStart)
-                    return false;
+                    return -1;
             }
             int shared = sharedOf[read];
             if (read > 0 && shared != same)
             {
                 if (shared > same)
                     continue;
-                return moveTo(read);
+                return read;
             }
             int rest = restOf[read];
             int end = lengthOf[read];
             int mismatch = Arrays.mismatch(block, rest + same - shared0(read), rest + end - shared0(read), target, same, targetLength);
             if (mismatch < 0)
-                return moveTo(read);
+                return read;
             same += mismatch;
             if (same == targetLength || same < end && (block[rest + same - shared0(read)] & 0xFF) > (target[same] & 0xFF))
-                return moveTo(read);
+                return read;
         }
-        return false;
+        return -1;
     }
 
     /**
@@ -633,14 +651,6 @@ public final class SegmentCursor implements KeySource
     }
 
     /**
-     * @return how many keys of the block a walk still has, with the current one
-     */
-    int keysLeft(boolean isBackward)
-    {
-        return isBackward ? entry + 1 : blockEntries - entry;
-    }
-
-    /**
      * Goes to a key of the block.
      */
     void goTo(int index) throws IOException
@@ -648,6 +658,19 @@ public final class SegmentCursor implements KeySource
         readTo(index);
         if (index != entry)
             moveTo(index);
+    }
+
+    /**
+     * Goes to a key of any block.
+     */
+    void goTo(long start, int index) throws IOException
+    {
+        if (start != blockStart)
+        {
+            openBlock(start);
+            entry = -1;
+        }
+        goTo(index);
     }
 
     private void readTo(int index) throws IOException
