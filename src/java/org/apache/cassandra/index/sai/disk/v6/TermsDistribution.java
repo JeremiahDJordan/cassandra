@@ -28,8 +28,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.PriorityQueue;
+import java.util.function.Predicate;
 
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.Immutable;
 import javax.annotation.concurrent.NotThreadSafe;
 import javax.annotation.concurrent.ThreadSafe;
@@ -161,6 +163,52 @@ public class TermsDistribution
         long low = (min != null) ? interpolate(min) : 0;
         long high = (max != null) ? interpolate(max) : numRows;
         return Math.max(0, high - low);
+    }
+
+    /**
+     * Estimates the number of rows with a term in the given range that the filter accepts. The rows of the most frequent
+     * terms are counted. For the others, the terms of the histogram that aren't frequent are a sample, or the frequent
+     * ones if there are no others.
+     *
+     * @param min inclusive minimum bound
+     * @param max exclusive maximum bound
+     */
+    public long estimateNumRowsMatching(@Nullable ByteComparable min, @Nullable ByteComparable max, Predicate<ByteComparable> filter)
+    {
+        long otherRows = estimateNumRowsInRange(min, true, max, false);
+        long acceptedRows = 0;
+        int sampled = 0;
+        int accepted = 0;
+        int firstFrequent = mostFrequentTerms.lowerBound(min, 0);
+        int endFrequent = mostFrequentTerms.lowerBound(max, mostFrequentTerms.size());
+        int acceptedFrequent = 0;
+        for (int i = firstFrequent; i < endFrequent; i++)
+        {
+            otherRows -= mostFrequentRowCounts[i];
+            if (filter.test(mostFrequentTerms.get(i)))
+            {
+                acceptedFrequent++;
+                acceptedRows += mostFrequentRowCounts[i];
+            }
+        }
+
+        int endBucket = bucketTerms.lowerBound(max, bucketTerms.size());
+        for (int i = bucketTerms.lowerBound(min, 0); i < endBucket; i++)
+        {
+            if (mostFrequentTerms.search(bucketTerms.bytes, bucketTerms.starts[i], bucketTerms.ends[i]) >= 0)
+                continue;
+            sampled++;
+            if (filter.test(bucketTerms.get(i)))
+                accepted++;
+        }
+        if (sampled == 0)
+        {
+            sampled = endFrequent - firstFrequent;
+            accepted = acceptedFrequent;
+        }
+        // if the sample has none, the next term could be the first one
+        double share = accepted > 0 ? (double) accepted / sampled : 1.0 / (sampled + 1);
+        return acceptedRows + Math.round(Math.max(0, otherRows) * share);
     }
 
     /**
@@ -880,6 +928,17 @@ public class TermsDistribution
                     high = middle - 1;
             }
             return -(low + 1);
+        }
+
+        /**
+         * @return the index of the first term that is not smaller than the given one, or the default without one
+         */
+        private int lowerBound(@Nullable ByteComparable term, int defaultIndex)
+        {
+            if (term == null)
+                return defaultIndex;
+            int index = search(term.asByteComparableArray(version));
+            return index >= 0 ? index : -(index + 1);
         }
 
         /**
