@@ -30,6 +30,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.datastax.driver.core.PreparedStatement;
@@ -85,6 +86,7 @@ import org.apache.cassandra.index.sai.plan.TopKProcessor;
 import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithMultiColumnScore;
+import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -1088,6 +1090,80 @@ public class MultiColumnBM25Test extends SAITester
         long before = rowsFetched();
         assertThat(execute(query).size()).isEqualTo(3);
         assertThat(rowsFetched() - before).as(query).isLessThan(lessThan);
+    }
+
+    /**
+     * A search that begins before the SSTables are compared waits for that instead of reading all rows that match.
+     */
+    @Test
+    public void testSearchDuringComparisonOfSSTables() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        disableCompaction();
+        createTitleAndBodyIndexes();
+        String query = "SELECT k FROM %s ORDER BY (title, body) BM25 OF 'red blue' LIMIT 2";
+        for (boolean fails : new boolean[]{ false, true })
+        {
+            for (int k = 0; k < 500; k++)
+                execute("INSERT INTO %s (k, title, body) VALUES (?, ?, ?)", k, "red" + " other".repeat(Math.min(k + 1, 250)), "blue" + " other".repeat(Math.min(k + 1, 250)));
+            flush();
+            awaitSharedRows();
+
+            Injections.Hold hold = Injections.newHold("compare").add(InvokePointBuilder.newInvokePoint().onClass(SaiSharedRows.class).onMethod("runBackgroundCompare")).build();
+            Injections.inject(hold);
+            Injection failure = newFailureOnEntry("fail_compare", SharedRows.class, "compareAll", RuntimeException.class);
+            try
+            {
+                execute("INSERT INTO %s (k, title, body) VALUES (1000, 'red', 'blue')");
+                flush();
+                hold.awaitHeld();
+                if (fails)
+                    Injections.inject(failure);
+                long before = rowsFetched();
+                CompletableFuture<UntypedResultSet> search = CompletableFuture.supplyAsync(() -> execute(query));
+                assertThatThrownBy(() -> search.get(300, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                hold.release();
+                assertRows(search.get(1, TimeUnit.MINUTES), row(1000), row(0));
+                if (!fails)
+                    assertThat(rowsFetched() - before).isLessThan(20);
+            }
+            finally
+            {
+                Injections.deleteAll();
+            }
+            execute("TRUNCATE %s");
+        }
+    }
+
+    /**
+     * Searches don't wait so long for the comparison that they time out.
+     */
+    @Test
+    public void testSearchDuringLongComparisonOfSSTables() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        disableCompaction();
+        createTitleAndBodyIndexes();
+        for (int k = 0; k < 10; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'red', 'blue')", k);
+        flush();
+        awaitSharedRows();
+        Injections.Hold hold = Injections.newHold("long_compare").add(InvokePointBuilder.newInvokePoint().onClass(SaiSharedRows.class).onMethod("runBackgroundCompare")).build();
+        Injections.inject(hold);
+        try
+        {
+            for (int k = 10; k < 20; k++)
+                execute("INSERT INTO %s (k, title, body) VALUES (?, 'red', 'blue')", k);
+            flush();
+            hold.awaitHeld();
+            for (int i = 0; i < 2; i++)
+                assertThat(CompletableFuture.supplyAsync(() -> execute("SELECT k FROM %s ORDER BY (title, body) BM25 OF 'red blue' LIMIT 100")).get(30, TimeUnit.SECONDS).size()).isEqualTo(20);
+        }
+        finally
+        {
+            hold.release();
+            Injections.deleteAll();
+        }
     }
 
     @Test
