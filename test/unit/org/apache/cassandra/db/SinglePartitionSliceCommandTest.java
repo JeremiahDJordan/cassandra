@@ -570,4 +570,21 @@ public class SinglePartitionSliceCommandTest
     {
         return unfiltereds.stream().map(u -> u.toString(metadata, true)).collect(Collectors.toList()).toString();
     }
+
+    @Test
+    public void testMultiColumnSliceToCQLString()
+    {
+        ClusteringBound<?> start = BufferClusteringBound.exclusiveStartOf(ByteBufferUtil.bytes(1), ByteBufferUtil.bytes(2));
+        ClusteringBound<?> end = BufferClusteringBound.inclusiveEndOf(ByteBufferUtil.bytes(3), ByteBufferUtil.bytes(4));
+        ClusteringBound<?> endOfFirst = BufferClusteringBound.inclusiveEndOf(ByteBufferUtil.bytes(1));
+
+        assertSliceToCQLString("(c1, c2) > (1, 2)", start, BufferClusteringBound.TOP);
+        assertSliceToCQLString("(c1, c2) > (1, 2) AND (c1, c2) <= (3, 4)", start, end);
+        assertSliceToCQLString("c1 = 1 AND c2 > 2", start, endOfFirst);
+    }
+
+    private static void assertSliceToCQLString(String expected, ClusteringBound<?> start, ClusteringBound<?> end)
+    {
+        Assert.assertEquals(expected, Slices.with(CFM_SLICES.comparator, Slice.make(start, end)).toCQLString(CFM_SLICES));
+    }
 }
