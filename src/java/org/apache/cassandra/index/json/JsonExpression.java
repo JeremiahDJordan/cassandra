@@ -396,15 +396,6 @@ public final class JsonExpression extends RowFilter.CustomExpression
         return query().tracksTotal();
     }
 
-    /**
-     * Replicas can have different parts of a row, so their orders can't be put together.
-     */
-    @Override
-    public boolean readsOneReplica()
-    {
-        return documents.areMerged() && isOrdered();
-    }
-
     @Override
     public boolean supportsSerialReads()
     {

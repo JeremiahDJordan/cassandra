@@ -3545,10 +3545,10 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
-     * The Java driver can't read a response with facets and a warning.
+     * The Java driver can't read a response with facets and a warning, as that of a search by a vector above ONE would be.
      */
     @Test
-    public void testFacetsOfLoweredSearches()
+    public void testFacetsAtQuorum()
     {
         createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, v vector<float, 2>)");
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
@@ -3558,7 +3558,11 @@ public class RowIndexTest extends JsonIndexTester
         for (String search : new String[]{ "WHERE expr(" + index + ", '{\"filter\": {\"a\": 1}, \"sort\": {\"b\": -1}}') LIMIT 3", "ORDER BY v ANN OF [1, 1] LIMIT 3" })
         {
             Statement query = new SimpleStatement(formatQuery("SELECT id FROM %s " + search)).setConsistencyLevel(ConsistencyLevel.QUORUM);
-            assertThat(sessionNet().execute(query).getExecutionInfo().getWarnings()).anyMatch(warning -> warning.contains("QUORUM"));
+            List<String> warnings = sessionNet().execute(query).getExecutionInfo().getWarnings();
+            if (search.startsWith("ORDER BY"))
+                assertThat(warnings).anyMatch(warning -> warning.contains("QUORUM"));
+            else
+                assertThat(warnings).isEmpty();
             query = new SimpleStatement(formatQuery("SELECT id FROM %s " + search + " FACET BY a")).setConsistencyLevel(ConsistencyLevel.QUORUM);
             ResultSet result = sessionNet().execute(query);
             assertThat(result.all()).hasSize(3);

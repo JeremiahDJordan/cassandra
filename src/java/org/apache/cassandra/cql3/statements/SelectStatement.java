@@ -894,7 +894,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         Objects.requireNonNull(query, "query");
         checkNotNull(options.getConsistency(), "Invalid empty consistency level");
         // Top-K needs the specific validation/CL-downgrade handling in getQuery, which this entry point bypasses.
-        checkFalse(query.isTopK() || readsOneReplica(query.rowFilter()), "Top-K queries are not supported by executeWithReadQuery");
+        checkFalse(query.isTopK(), "Top-K queries are not supported by executeWithReadQuery");
         checkSerialReads(query.rowFilter(), options.getConsistency());
         checkTrue(facetStatement == null, "FACET BY is not supported by executeWithReadQuery");
         checkFalse(tracksTotal(query.rowFilter()), "track_total_hits is not supported by executeWithReadQuery");
@@ -1047,8 +1047,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         checkSerialReads(rowFilter, options.getConsistency());
 
-        // Top-K queries and sorted searches of an index that can't reconcile the answers of several replicas
-        if (hasIndexBasedOrdering || readsOneReplica(rowFilter))
+        if (hasIndexBasedOrdering)
         {
             // We aren't going to allow SERIAL at all, so we can error out on those.
             checkFalse(options.getConsistency() == ConsistencyLevel.LOCAL_SERIAL ||
@@ -1268,11 +1267,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     private static boolean isOrderedByValues(RowFilter filter)
     {
         return filter.customExpression != null && filter.customExpression.isOrderedByValues();
-    }
-
-    private static boolean readsOneReplica(RowFilter filter)
-    {
-        return filter.customExpression != null && filter.customExpression.readsOneReplica();
     }
 
     private static void checkSerialReads(RowFilter filter, ConsistencyLevel consistency)

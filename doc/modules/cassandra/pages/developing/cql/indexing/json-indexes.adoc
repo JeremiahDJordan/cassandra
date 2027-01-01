@@ -1071,7 +1071,7 @@ Rules for whole-row indexes:
 * The table cannot have clustering columns or static columns.
 * A column named `_id` must be the sole partition key and cannot be `float` or `double`.
 * The `sources.<path>` option is refused.
-* Sorted searches read one replica and warn when lowering consistency to `ONE` or `LOCAL_ONE`. All searches reject `SERIAL` and `LOCAL_SERIAL`.
+* Sorted searches read at the requested consistency level, except those sorted by a vector. The columns of a row can be written separately, so a page can lack a row if each of the replicas that were asked has missed a different write to the columns that the search and its sort use. All searches reject `SERIAL` and `LOCAL_SERIAL`.
 * Masked columns that a query does not name need no masking permission.
 * After a node gets other token ranges, the first searches there can be refused for a short time, until the node has compared the SSTables that it already had.
 
