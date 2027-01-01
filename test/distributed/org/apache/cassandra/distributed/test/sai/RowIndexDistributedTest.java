@@ -16,7 +16,7 @@
 
 package org.apache.cassandra.distributed.test.sai;
 
-import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.Callable;
@@ -273,6 +273,7 @@ public class RowIndexDistributedTest extends JsonIndexTestBase
     {
         int rows = 60;
         String[] columns = { "a", "b", "title", "note" };
+        String[] titles = { "'red'", "'blue'", "'red shoe'", "'a blue shoe and a red one'", "'red red hat'" };
         String[] searches = { "{\"sort\": [{\"a\": \"asc\"}]}",
                               "{\"query\": {\"range\": {\"b\": {\"gte\": 2}}}, \"sort\": [{\"a\": \"desc\"}]}",
                               "{\"query\": {\"bool\": {\"must_not\": {\"term\": {\"title\": \"red\"}}}}, \"sort\": [{\"b\": \"asc\"}, {\"a\": \"asc\"}]}",
@@ -295,7 +296,7 @@ public class RowIndexDistributedTest extends JsonIndexTestBase
             {
                 int id = random.nextInt(rows);
                 String column = columns[random.nextInt(columns.length)];
-                String value = random.nextInt(5) == 0 ? "null" : column.equals("a") ? "" + random.nextInt(20) : column.equals("b") ? "" + random.nextInt(4) : random.nextBoolean() ? "'red'" : "'blue'";
+                String value = random.nextInt(5) == 0 ? "null" : column.equals("a") ? "" + random.nextInt(20) : column.equals("b") ? "" + random.nextInt(4) : titles[random.nextInt(titles.length)];
                 boolean isMissed = random.nextInt(3) == 0;
                 for (int node = 1; node <= 3; node++)
                 {
@@ -310,7 +311,9 @@ public class RowIndexDistributedTest extends JsonIndexTestBase
             }
             for (String search : searches)
             {
-                String query = "SELECT id, a, b, title, note FROM " + KEYSPACE + ".%s WHERE expr(%1$s_idx, '" + search + "') LIMIT 100";
+                // the replicas also compare the columns that aren't selected
+                String selected = search.contains("sort") ? "id" : "id, score()";
+                String query = "SELECT " + selected + " FROM " + KEYSPACE + ".%s WHERE expr(%1$s_idx, '" + search + "') LIMIT 100";
                 Object[][] expected = cluster.coordinator(1).execute(String.format(query, "complete"), ConsistencyLevel.ALL);
                 assertThat(expected.length).as(search).isPositive();
                 for (int coordinator = 1; coordinator <= 3; coordinator++)
@@ -321,12 +324,14 @@ public class RowIndexDistributedTest extends JsonIndexTestBase
                         {
                             List<Object[]> found = ImmutableList.copyOf(cluster.coordinator(coordinator).executeWithPaging(String.format(query, "t"), level, pageSize));
                             String as = search + " at " + level + ", coordinator " + coordinator + ", pages of " + pageSize;
-                            // the scores depend on what the nodes have
                             if (search.contains("sort"))
+                            {
                                 assertThat(found.toArray(new Object[0][])).as(as).isEqualTo(expected);
-                            else
-                                assertThat(found.stream().map(Arrays::asList).collect(Collectors.toList())).as(as)
-                                .containsExactlyInAnyOrderElementsOf(Stream.of(expected).map(Arrays::asList).collect(Collectors.toList()));
+                                continue;
+                            }
+                            // the weights of the words depend on what the nodes have
+                            assertThat(found).as(as).extracting(row -> row[0]).containsExactlyInAnyOrderElementsOf(Stream.of(expected).map(row -> row[0]).collect(Collectors.toList()));
+                            assertThat(found).as(as).extracting(row -> (Float) row[1]).isSortedAccordingTo(Comparator.reverseOrder());
                         }
                     }
                 }
