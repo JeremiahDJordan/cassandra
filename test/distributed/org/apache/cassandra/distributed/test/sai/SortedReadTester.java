@@ -59,6 +59,7 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.service.reads.sorted.SortedRead;
+import org.apache.cassandra.service.reads.sorted.SortedReadPlan;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -210,11 +211,10 @@ public abstract class SortedReadTester extends TestBaseImpl
             for (int before = -1; before < rows.size();)
             {
                 before = rows.size();
-                long ringVersion = StorageService.instance.getTokenMetadata().getRingVersion();
-                List<ReplicaPlan.ForRangeRead> plans = replicaPlans(command, ofRead);
+                SortedReadPlan plan = sortedReadPlan(command, ofRead);
                 try (NonThrowingCloseable restore = changeRing(ringChange))
                 {
-                    new SortedRead(command, plans, ringVersion, last[0], pageSize, ofRead,
+                    new SortedRead(command, plan, last[0], pageSize, ofRead,
                                    Dispatcher.RequestTime.forImmediateExecution(), QueryInfoTracker.ReadTracker.NOOP).read((place, row) -> {
                         last[0] = place;
                         var note = row.lastRow().getCell(command.metadata().getColumn(ByteBufferUtil.bytes("note")));
@@ -226,12 +226,14 @@ public abstract class SortedReadTester extends TestBaseImpl
         });
     }
 
-    private static List<ReplicaPlan.ForRangeRead> replicaPlans(ReadCommand command, ConsistencyLevel consistency)
+    private static SortedReadPlan sortedReadPlan(ReadCommand command, ConsistencyLevel consistency)
     {
         if (command instanceof PartitionRangeReadCommand)
-            return RangeCommands.allReplicaPlans((PartitionRangeReadCommand) command, consistency);
+            return RangeCommands.sortedReadPlan((PartitionRangeReadCommand) command, consistency);
+        long ringVersion = StorageService.instance.getTokenMetadata().getRingVersion();
         DecoratedKey key = ((SinglePartitionReadCommand) command).partitionKey();
-        return Collections.singletonList(ReplicaPlans.forRangeRead(Keyspace.open(KEYSPACE), command.indexQueryPlan(), consistency, new Bounds<>(key, key), 1));
+        ReplicaPlan.ForRangeRead plan = ReplicaPlans.forRangeRead(Keyspace.open(KEYSPACE), command.indexQueryPlan(), consistency, new Bounds<>(key, key), 1);
+        return SortedReadPlan.of(Collections.singletonList(plan), ringVersion);
     }
 
     private static NonThrowingCloseable changeRing(String change)
