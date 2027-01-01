@@ -52,6 +52,14 @@ final class PackedNumbers
         return input.readLong() >>> (bit & 7) & (1L << bits) - 1;
     }
 
+    /**
+     * @param place of the byte that has the first bit of the number
+     */
+    static long read(byte[] bytes, int place, long index, int bits)
+    {
+        return (long) LONG.get(bytes, place) >>> (index * bits & 7) & (1L << bits) - 1;
+    }
+
     static final class Writer
     {
         private final IndexOutput output;
