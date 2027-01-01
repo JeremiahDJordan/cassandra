@@ -323,6 +323,24 @@ public class OrderByDeepPagingTest extends SAITester
         }
     }
 
+    /**
+     * A partition and its static cells count once, although its rows aren't next to each other.
+     */
+    @Test
+    public void testMetricsOfReturnedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, price int, name text static, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s(price) USING 'sai'");
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (pk, ck, price, name) VALUES (?, ?, ?, 'a')", i % 2, i, i);
+        TableQueryMetrics.PerTable metrics = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore()).queryMetrics().perTableMetrics.get(TableQueryMetrics.QueryKind.ALL);
+        assertThat(executeNet("SELECT * FROM %s ORDER BY price LIMIT 10").all()).hasSize(10);
+        waitForAssert(() -> assertThat(metrics.totalRowsReturned.getCount()).isEqualTo(10));
+        assertThat(metrics.totalPartitionsReturned.getCount()).isEqualTo(2);
+        // ten prices and two names
+        assertThat(metrics.totalCellsReturned.getCount()).isEqualTo(12);
+    }
+
     @Test
     public void testLongValueAtTheEndOfAPage() throws Throwable
     {
