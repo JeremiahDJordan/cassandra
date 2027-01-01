@@ -3604,7 +3604,8 @@ public class SegmentTest
     }
 
     /**
-     * A page would walk along the rows, but only few of them are in both ranges. When the walk ends, the rows of both are collected, and not tested one by one.
+     * A page would walk along the rows, but only few of them are in both ranges. When the walk ends, the rows of the first one are collected. The other one has five times as
+     * many, so these are tested by their ranks.
      */
     @Test
     public void testWalkThroughTwoRangesWithFewCommonRows() throws Exception
@@ -3619,7 +3620,7 @@ public class SegmentTest
             SegmentCondition both = SegmentCondition.intersection(List.of(SegmentCondition.range("a", number(0), true, number(100_000), false, limit),
                                                                           SegmentCondition.range("b", number(0), true, number(100_000), false, limit)), limit);
             assertArrayEquals(IntStream.range(0, 20).map(i -> 1000 * i).toArray(), foundRows(segment, rows(documents.length), List.of(both), 0, documents.length, limit));
-            assertThat(collected).hasSize(2);
+            assertThat(collected).hasSize(1);
         }
     }
 
@@ -3634,9 +3635,9 @@ public class SegmentTest
         Arrays.setAll(documents, row -> "{\"a\":" + row + ",\"b\":" + row + '}');
         try (SegmentReader segment = open(new SegmentFiles(write(1024, documents))))
         {
-            assertThat(stepsOfPage(segment, 5160, 64)).isGreaterThanOrEqualTo(5160);
             // Two passes over candidates and one over ranks. The last batch can go past the end of the page.
             long perRow = 3L * SearchSteps.ENTRY_OF_SEVERAL;
+            assertThat(stepsOfPage(segment, 5160, 64)).isLessThan(2 * 64 * perRow);
             assertThat(stepsOfPage(segment, 5161, 64)).isBetween(64 * perRow, 2 * 64 * perRow);
             // The first range is still walked beyond an eighth of its rows.
             assertThat(stepsOfPage(segment, 5161, 700)).isBetween(700 * perRow, 2 * 700 * perRow);
