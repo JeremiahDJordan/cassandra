@@ -1602,6 +1602,87 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * The keys tell which rows have an element that matches, also if these are many.
+     */
+    @Test
+    public void testCountsOfPatternsOnElements() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, t text, s set<text>, n set<int>, l list<frozen<tuple<int, int>>>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 3000; id++)
+        {
+            Set<String> tags = id % 7 == 0 ? null : id % 2 == 0 ? Set.of("java", "tag" + id % 40) : id % 3 == 0 ? Set.of("javascript", "java-8") : Set.of("tag" + id % 40);
+            execute("INSERT INTO %s (id, a, t, s, n) VALUES (?, ?, ?, ?, ?)", id, id % 3, id % 9 == 0 ? null : "t" + id, tags, id % 5 == 0 ? null : Set.of(id % 4));
+        }
+        Map<String, Predicate<UntypedResultSet.Row>> filters = new LinkedHashMap<>();
+        filters.put("{\"s\": {\"$like\": \"java%\"}}", row -> hasTag(row, tag -> tag.startsWith("java")));
+        filters.put("{\"s\": {\"$like\": \"%java\"}}", row -> hasTag(row, "java"::equals));
+        filters.put("{\"s\": {\"$like\": \"jav_%\"}}", row -> hasTag(row, tag -> tag.startsWith("jav")));
+        filters.put("{\"s\": {\"$fuzzy\": {\"value\": \"jaba\", \"maxEdits\": 1}}}", row -> hasTag(row, "java"::equals));
+        filters.put("{\"s\": {\"$regexp\": \"(java|tag3).*\"}}", row -> hasTag(row, tag -> tag.startsWith("java") || tag.startsWith("tag3")));
+        filters.put("{\"a\": 1, \"s\": {\"$like\": \"java%\"}}", row -> row.getInt("a") == 1 && hasTag(row, tag -> tag.startsWith("java")));
+        filters.put("{\"$or\": [{\"a\": 1}, {\"s\": {\"$like\": \"java%\"}}]}", row -> row.getInt("a") == 1 || hasTag(row, tag -> tag.startsWith("java")));
+        filters.put("{\"s\": {\"$hasValue\": true}}", row -> row.has("s"));
+        filters.put("{\"s\": {\"$hasValue\": false}}", row -> !row.has("s"));
+        filters.put("{\"n\": {\"$hasValue\": true}}", row -> row.has("n"));
+        filters.put("{\"t\": {\"$hasValue\": true}}", row -> row.has("t"));
+        assertCounts(filters);
+        flush();
+        long read = rowsRead();
+        assertCounts(filters);
+        assertThat(rowsRead()).isEqualTo(read);
+        for (Map.Entry<String, Predicate<UntypedResultSet.Row>> filter : filters.entrySet())
+        {
+            Set<Integer> expected = new HashSet<>();
+            for (UntypedResultSet.Row row : execute("SELECT * FROM %s"))
+            {
+                if (filter.getValue().test(row))
+                    expected.add(row.getInt("id"));
+            }
+            Set<Integer> found = new HashSet<>();
+            for (UntypedResultSet.Row row : executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter.getKey() + '}'))
+                found.add(row.getInt("id"));
+            assertThat(found).as(filter.getKey()).isEqualTo(expected);
+        }
+
+        // only the row tells whether such an element has a value
+        execute("UPDATE %s SET l = [(1, null)] WHERE id = 1");
+        execute("UPDATE %s SET l = [(null, null)] WHERE id = 2");
+        beforeAndAfterFlush(() -> {
+            assertCount(1, false, "{\"l\": {\"$hasValue\": true}}");
+            assertCount(2999, false, "{\"l\": {\"$hasValue\": false}}");
+        });
+    }
+
+    /**
+     * None of the rows of one SSTable are in the range.
+     */
+    @Test
+    public void testCountOfValuesInRange() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, s set<text>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, a, s) VALUES (7, 1, {'x'})");
+        flush();
+        for (int id = 10; id < 60; id++)
+            execute("INSERT INTO %s (id, a, s) VALUES (?, 1, {'x'})", id);
+        flush();
+        Range<PartitionPosition> range = Range.makeRowRange(getCurrentColumnFamilyStore().getPartitioner().getToken(Int32Type.instance.decompose(7)),
+                                                            getCurrentColumnFamilyStore().getPartitioner().getMinimumToken());
+        int expected = execute("SELECT id FROM %s WHERE token(id) > token(7)").size();
+        assertThat(expected).isPositive();
+        for (String column : List.of("a", "s"))
+            assertThat(countIn(range, "{\"filter\": {\"" + column + "\": {\"$hasValue\": true}}}")).as(column).hasValue(expected);
+    }
+
+    private static boolean hasTag(UntypedResultSet.Row row, Predicate<String> isWanted)
+    {
+        return row.has("s") && row.getSet("s", UTF8Type.instance).stream().anyMatch(isWanted);
+    }
+
+    /**
      * The ranks of strings that few rows have aren't kept, so their keys are walked over in any case, here by several threads.
      */
     @Test
