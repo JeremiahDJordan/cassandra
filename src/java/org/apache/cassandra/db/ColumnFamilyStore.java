@@ -960,11 +960,19 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
      */
     private void switchMemtableOrNotify(FlushReason reason, Consumer<Memtable> elseNotify)
     {
-        Memtable currentMemtable = data.getView().getCurrentMemtable();
-        if (currentMemtable.shouldSwitch(reason))
-            switchMemtableIfCurrent(currentMemtable, reason);
-        else
-            elseNotify.accept(currentMemtable);
+        Memtable currentMemtable;
+        // The current memtable is only final under the lock. A concurrent switch may be about to install one that it
+        // created before the change.
+        synchronized (data)
+        {
+            currentMemtable = data.getView().getCurrentMemtable();
+            if (currentMemtable.shouldSwitch(reason))
+            {
+                switchMemtable(reason);
+                return;
+            }
+        }
+        elseNotify.accept(currentMemtable);
     }
 
     /**
