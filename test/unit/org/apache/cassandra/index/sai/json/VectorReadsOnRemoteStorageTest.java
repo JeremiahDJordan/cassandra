@@ -216,7 +216,9 @@ public class VectorReadsOnRemoteStorageTest
                 }
                 finally
                 {
-                    assertThat(waits(fileSystem().reads.stop())).isZero();
+                    // the threads that read ahead can come after the search and load a chunk again
+                    StorageReads.Recording cached = fileSystem().reads.stop();
+                    assertThat(cached.unusedBytes()).as(cached.toString()).isEqualTo(cached.loadedBytes());
                 }
                 return serialWaits - waits(reads);
             }
