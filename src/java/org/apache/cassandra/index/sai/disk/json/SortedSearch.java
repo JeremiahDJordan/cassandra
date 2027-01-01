@@ -1590,6 +1590,7 @@ public final class SortedSearch
         private int bestCount;
         private SegmentReader.RankColumn column;
         private List<Hit> bestWithoutColumn;
+        private List<SortedFields.Rows.Place> bestByFields;
         /** No row that matches has a better value, {@code null} for the documents without the path. */
         @Nullable
         private byte[] bound;
@@ -2178,8 +2179,8 @@ public final class SortedSearch
         {
             if (fields != null)
             {
-                bestWithoutColumn = fields().take();
-                bestCount = bestWithoutColumn.size();
+                bestByFields = fields().takePlaces();
+                bestCount = bestByFields.size();
                 return;
             }
             if (bestPlaces == null)
@@ -2312,9 +2313,10 @@ public final class SortedSearch
             if (bestCount == 0)
                 return false;
             bestCount--;
-            if (bestWithoutColumn != null)
+            if (bestWithoutColumn != null || bestByFields != null)
             {
-                Hit hit = bestWithoutColumn.get(bestWithoutColumn.size() - 1 - bestCount);
+                // the page needs few of the rows that are the best of one segment
+                Hit hit = bestByFields != null ? bestByFields.get(bestCount).hit() : bestWithoutColumn.get(bestWithoutColumn.size() - 1 - bestCount);
                 bestRow = hit.row;
                 bestValue = hit.value;
                 bestKey = hit.sortKey;

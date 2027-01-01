@@ -208,8 +208,14 @@ public final class SortedFields
             int ties = 0;
             for (int i = 0; i < count; i++)
             {
-                // Leave ties with the boundary or the worst row for one read of the second column.
                 int rank = ranks[i];
+                if (best.size() == limit)
+                {
+                    int c = first.compare(rank, best.peek().rank(0));
+                    if (first.field.isDescending ? c < 0 : c > 0)
+                        continue;
+                }
+                // Leave ties with the boundary or the worst row for one read of the second column.
                 if (prefixes.length > 1 && (!best.isEmpty() && first.compare(rank, best.peek().rank(0)) == 0 ||
                                             start != null && start.fields != null && first.compareToStart(rank, start.fields[0]) == 0))
                 {
@@ -335,6 +341,17 @@ public final class SortedFields
         void clear()
         {
             best.clear();
+        }
+
+        /**
+         * @return the best rows, from the last to the first
+         */
+        List<Place> takePlaces()
+        {
+            List<Place> places = new ArrayList<>(best.size());
+            while (!best.isEmpty())
+                places.add(best.poll());
+            return places;
         }
 
         List<SortedSearch.Hit> take() throws IOException
@@ -559,20 +576,26 @@ public final class SortedFields
                     return true;
                 if (missingRanks == null)
                 {
-                    missingRanks = new int[SortedKeys.UNORDERED.length];
-                    for (int i = 0; i < missingRanks.length; i++)
+                    int[] ranks = new int[SortedKeys.UNORDERED.length];
+                    int found = 0;
+                    for (int i = 0; i < ranks.length; i++)
                     {
                         byte[] value = SortedKeys.UNORDERED[i];
                         if (column == null)
-                            missingRanks[i] = Collections.binarySearch(values, value, Arrays::compareUnsigned) + 1;
+                        {
+                            int index = Collections.binarySearch(values, value, Arrays::compareUnsigned);
+                            if (index >= 0)
+                                ranks[found++] = index + 1;
+                        }
                         else
                         {
                             lastRank = 0;
                             steps.add(i == 0 ? SearchSteps.LOOKUP : SearchSteps.LOOKUP_IN_ORDER);
                             if (cursor.findNext(SegmentKeys.key(prefix, value), i == 0))
-                                missingRanks[i] = cursor.rank();
+                                ranks[found++] = cursor.rank();
                         }
                     }
+                    missingRanks = Arrays.copyOf(ranks, found);
                 }
                 for (int missing : missingRanks)
                     if (rank == missing)
