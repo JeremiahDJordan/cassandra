@@ -45,6 +45,8 @@ public final class SegmentKeys
     static final byte EMPTY = 4;
     /** Only for a part of a row, at the name of a column or for the document itself: it deletes a value of the column or older values of the row, which another part can have. */
     static final byte DELETION = 5;
+    /** After {@link #DELETION}, for a column of which the part has a cell that can expire. */
+    static final byte[] CAN_EXPIRE = { 1 };
     /** The rows that have the path. The writer of a segment makes it from the values. */
     public static final byte PATH = 6;
     /** The rows with a document that lacks the path, if they aren't more than those that have it. The writer makes it. */
