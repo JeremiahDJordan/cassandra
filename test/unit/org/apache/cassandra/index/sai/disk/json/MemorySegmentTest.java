@@ -22,6 +22,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -51,7 +52,6 @@ import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.CompressionParams;
-import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.lucene.util.StringHelper;
@@ -217,10 +217,10 @@ public class MemorySegmentTest
     @Test
     public void testRepeatedPiecesTakeNoMemory()
     {
-        long once = new PreparedDocument(ByteBufferUtil.bytes("{\"s\": [\"abcabcabc\"]}"), Set.of("s"), null).size;
+        int once = keys("{\"s\": [\"abcabcabc\"]}").size();
         String repeated = "abc".repeat(100_000);
         // the string itself is a key as well, whose length has a limit
-        assertThat(new PreparedDocument(ByteBufferUtil.bytes("{\"s\": [\"" + repeated + "\", \"" + repeated + "\"]}"), Set.of("s"), null).size).isLessThan((int) once + 2000);
+        assertThat(keys("{\"s\": [\"" + repeated + "\", \"" + repeated + "\"]}").size()).isLessThan(once + 10);
     }
 
     @Test
@@ -237,11 +237,39 @@ public class MemorySegmentTest
             if (other != null)
                 same = new String[]{ other, piece };
         }
-        PreparedDocument document = new PreparedDocument(ByteBufferUtil.bytes("{\"s\": [\"" + same[0] + "\", \"" + same[1] + "\"]}"), Set.of("s"), null);
+        assertThat(keys("{\"s\": [\"" + same[0] + "\", \"" + same[1] + "\"]}")).contains(ByteBuffer.wrap(key(prefix, same[0])), ByteBuffer.wrap(key(prefix, same[1])));
+    }
+
+    /**
+     * Their keys take more than an array has.
+     */
+    @Test
+    public void testDocumentWithManyKeys()
+    {
+        StringBuilder values = new StringBuilder();
+        for (int i = 0; i < 30_000; i++)
+            values.append(i == 0 ? "\"" : ", \"").append("piece ").append(i % 20_000).append('"');
+        List<ByteBuffer> keys = keys("{\"s\": [" + values + "]}");
+        byte[] pieces = SegmentKeys.prefix("s", SegmentKeys.GRAM);
+        Set<ByteBuffer> different = new HashSet<>();
+        for (ByteBuffer key : keys)
+        {
+            if (ByteBufferUtil.startsWith(key, ByteBuffer.wrap(pieces)))
+                assertTrue(different.add(key));
+        }
+        for (int i = 0; i < 20_000; i++)
+        {
+            String value = "piece " + i;
+            for (int j = 0; j + 3 <= value.length(); j++)
+                assertTrue(value, different.contains(ByteBuffer.wrap(key(pieces, value.substring(j, j + 3)))));
+        }
+    }
+
+    private static List<ByteBuffer> keys(String json)
+    {
         List<ByteBuffer> keys = new ArrayList<>();
-        for (int start = 0; start < document.size; start += Short.BYTES + ByteArrayUtil.getUnsignedShort(document.keys, start))
-            keys.add(ByteBuffer.wrap(document.keys, start + Short.BYTES, ByteArrayUtil.getUnsignedShort(document.keys, start)));
-        assertThat(keys).contains(ByteBuffer.wrap(key(prefix, same[0])), ByteBuffer.wrap(key(prefix, same[1])));
+        new PreparedDocument(ByteBufferUtil.bytes(json), Set.of("s"), null).forEachKey((bytes, start, end) -> keys.add(ByteBuffer.wrap(bytes, start, end - start)));
+        return keys;
     }
 
     private static byte[] key(byte[] prefix, String piece)

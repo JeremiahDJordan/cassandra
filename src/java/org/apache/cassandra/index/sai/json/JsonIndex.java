@@ -901,8 +901,8 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             {
                 if (isStarted)
                     shard.finishUpdate();
-                if (firstPrepared != null)
-                    firstPrepared.document.release();
+                for (PreparedRow row = firstPrepared; row != null; row = row.next)
+                    row.document.release();
                 // searches leave out older rows then, so the newer ones of the update have to be there
                 if (!partitionDeletion.isLive() && comparator.size() > 0 && !hasFailed && isDeleted())
                     ofMemtable.addDeletedPartition(key, partitionDeletion.markedForDeleteAt());

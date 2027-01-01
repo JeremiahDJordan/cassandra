@@ -17,7 +17,9 @@
 package org.apache.cassandra.index.sai.disk.json;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Set;
 import javax.annotation.Nullable;
 
@@ -40,6 +42,10 @@ public final class PreparedDocument
     private static final FastThreadLocal<int[]> ONCE = new FastThreadLocal<>();
     /** Few, as the table is cleared for each document, and most strings for patterns are short. */
     private static final int MAX_KEPT_PLACES = 2048;
+    private static final byte[] NOTHING = new byte[0];
+    private static final int CHUNK_SHIFT = 17;
+    /** More than the longest key takes. */
+    private static final int CHUNK_BYTES = 1 << CHUNK_SHIFT;
 
     @Nullable
     private final KeyCount count;
@@ -50,10 +56,13 @@ public final class PreparedDocument
     private boolean hasLongWord;
     private final boolean isDocument;
     private boolean isWhole;
-    /** Each key starts with its length in two bytes. */
-    byte[] keys;
-    int size;
-    /** 1 more than the starts of the keys that {@link #addOnce} has added, by their hashes, or 0. At most half of the places are used. */
+    /** The last keys. Each one starts with its length in two bytes. */
+    private byte[] chunk;
+    private int chunkSize;
+    /** The keys before those, or {@code null}. */
+    @Nullable
+    private List<ByteBuffer> fullChunks;
+    /** 1 more than the {@link #place} of the keys that {@link #addOnce} has added, by their hashes, or 0. At most half of the places are used. */
     @Nullable
     private int[] once;
     private int onceCount;
@@ -77,9 +86,9 @@ public final class PreparedDocument
                             @Nullable ParsedDocument parsed, @Nullable KeyCount count)
     {
         this.count = count;
-        keys = BUFFER.get();
-        if (keys == null)
-            keys = new byte[2048];
+        chunk = BUFFER.get();
+        if (chunk == null)
+            chunk = new byte[2048];
         else
             BUFFER.set(null);
         this.textPaths = textPaths;
@@ -125,12 +134,59 @@ public final class PreparedDocument
     void add(byte[] key, int length)
     {
         assert length <= 0xffff;
-        int end = size + Short.BYTES + length;
-        if (end > keys.length)
-            keys = Arrays.copyOf(keys, Math.max(end, 2 * keys.length));
-        ByteArrayUtil.putShort(keys, size, (short) length);
-        System.arraycopy(key, 0, keys, size + Short.BYTES, length);
-        size = end;
+        int end = chunkSize + Short.BYTES + length;
+        if (end > CHUNK_BYTES)
+        {
+            if (fullChunks == null)
+                fullChunks = new ArrayList<>();
+            fullChunks.add(ByteBuffer.wrap(chunk, 0, chunkSize));
+            chunk = new byte[CHUNK_BYTES];
+            chunkSize = 0;
+            end = Short.BYTES + length;
+        }
+        else if (end > chunk.length)
+        {
+            chunk = Arrays.copyOf(chunk, Math.min(CHUNK_BYTES, Math.max(end, 2 * chunk.length)));
+        }
+        ByteArrayUtil.putShort(chunk, chunkSize, (short) length);
+        System.arraycopy(key, 0, chunk, chunkSize + Short.BYTES, length);
+        chunkSize = end;
+    }
+
+    /**
+     * @return the number of the chunk and the end of its keys
+     */
+    private int place()
+    {
+        return (fullChunks == null ? 0 : fullChunks.size() << CHUNK_SHIFT) + chunkSize;
+    }
+
+    private byte[] chunk(int place)
+    {
+        int i = place >>> CHUNK_SHIFT;
+        return fullChunks == null || i == fullChunks.size() ? chunk : fullChunks.get(i).array();
+    }
+
+    interface KeyConsumer
+    {
+        void accept(byte[] bytes, int start, int end);
+    }
+
+    void forEachKey(KeyConsumer consumer)
+    {
+        for (int i = 0; fullChunks != null && i < fullChunks.size(); i++)
+            forEachKey(fullChunks.get(i).array(), fullChunks.get(i).limit(), consumer);
+        forEachKey(chunk, chunkSize, consumer);
+    }
+
+    private static void forEachKey(byte[] chunk, int size, KeyConsumer consumer)
+    {
+        for (int start = 0; start < size; )
+        {
+            int end = start + Short.BYTES + ByteArrayUtil.getUnsignedShort(chunk, start);
+            consumer.accept(chunk, start + Short.BYTES, end);
+            start = end;
+        }
     }
 
     /**
@@ -171,14 +227,15 @@ public final class PreparedDocument
         int place = StringHelper.murmurhash3_x86_32(key, 0, length, 0) & once.length - 1;
         for (; once[place] != 0; place = place + 1 & once.length - 1)
         {
-            int other = once[place] - 1;
-            if (ByteArrayUtil.getUnsignedShort(keys, other) == length && Arrays.equals(keys, other + Short.BYTES, other + Short.BYTES + length, key, 0, length))
+            byte[] chunk = chunk(once[place] - 1);
+            int other = once[place] - 1 & CHUNK_BYTES - 1;
+            if (ByteArrayUtil.getUnsignedShort(chunk, other) == length && Arrays.equals(chunk, other + Short.BYTES, other + Short.BYTES + length, key, 0, length))
                 return;
         }
         if (count != null)
             count.add(path, length - start);
-        once[place] = size + 1;
         add(key, length);
+        once[place] = place() - length - Short.BYTES + 1;
         if (2 * ++onceCount > once.length)
             growOnce();
     }
@@ -191,19 +248,25 @@ public final class PreparedDocument
         {
             if (start == 0)
                 continue;
-            int length = ByteArrayUtil.getUnsignedShort(keys, start - 1);
-            int place = StringHelper.murmurhash3_x86_32(keys, start - 1 + Short.BYTES, length, 0) & once.length - 1;
+            byte[] chunk = chunk(start - 1);
+            int key = start - 1 & CHUNK_BYTES - 1;
+            int length = ByteArrayUtil.getUnsignedShort(chunk, key);
+            int place = StringHelper.murmurhash3_x86_32(chunk, key + Short.BYTES, length, 0) & once.length - 1;
             while (once[place] != 0)
                 place = place + 1 & once.length - 1;
             once[place] = start;
         }
     }
 
-    /** After the last use of the prepared rows of an update. */
+    /** After the last use of the document, as whoever has it can keep it for longer. */
     public void release()
     {
-        if (keys.length <= 65536)
-            BUFFER.set(keys);
+        if (chunk.length > 0 && chunk.length <= 65536)
+            BUFFER.set(chunk);
+        chunk = NOTHING;
+        chunkSize = 0;
+        fullChunks = null;
+        texts = null;
     }
 
     /**
@@ -241,6 +304,6 @@ public final class PreparedDocument
      */
     public long bytes()
     {
-        return (long) keys.length + (texts == null ? 0 : texts.bytes());
+        return (fullChunks == null ? 0 : (long) fullChunks.size() * CHUNK_BYTES) + chunk.length + (texts == null ? 0 : texts.bytes());
     }
 }

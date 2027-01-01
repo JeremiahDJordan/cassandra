@@ -37,7 +37,6 @@ import org.apache.cassandra.index.json.text.MemoryText;
 import org.apache.cassandra.index.json.text.TextDocument;
 import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.io.compress.BufferType;
-import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
@@ -138,13 +137,7 @@ public final class MemorySegment
         adder.row = row;
         if (textPaths != null)
             texts.accept(document.texts(), row);
-        for (int start = 0; start < document.size; )
-        {
-            int length = ByteArrayUtil.getUnsignedShort(document.keys, start);
-            start += Short.BYTES;
-            add(document.keys, start, start + length);
-            start += length;
-        }
+        document.forEachKey(this::add);
         int[] allFailed = failed;
         int before = rows;
         if (row > before)
