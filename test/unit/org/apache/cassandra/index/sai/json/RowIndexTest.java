@@ -68,6 +68,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -1370,6 +1371,45 @@ public class RowIndexTest extends JsonIndexTester
             assertCount(0, true, "{\"id\": {\"$gt\": 150}, \"a\": {\"$gte\": 0}}");
             assertCount(93, true, "{\"a\": {\"$ne\": 3}}");
         });
+    }
+
+    /**
+     * The index has no values of the vector, and a compaction can take over what the index has of the other part.
+     */
+    @Test
+    public void testRowThatAVectorKeeps() throws Throwable
+    {
+        for (boolean isDropped : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, v vector<float, 2>)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            execute("UPDATE %s USING TTL 10000 AND TIMESTAMP 20 SET a = 1 WHERE id = 1");
+            execute("UPDATE %s USING TIMESTAMP 10 SET a = 2 WHERE id = 2");
+            flush();
+            execute("UPDATE %s USING TIMESTAMP 10 SET v = [1, 2] WHERE id = 1");
+            flush();
+            if (isDropped)
+                alterTable("ALTER TABLE %s DROP v");
+            long later = FBUtilities.nowInSeconds() + 20_000;
+            int left = isDropped ? 0 : 1;
+            for (int time = 0; time < 2; time++)
+            {
+                assertThat(QueryProcessor.executeInternalWithNowInSec(formatQuery("SELECT id FROM %s"), later).size()).isEqualTo(1 + left);
+                assertThat(countAt(later, "{}")).isEqualTo(1 + left);
+                assertThat(countAt(later, "{\"id\": 1}")).isEqualTo(left);
+                assertThat(countAt(later, "{\"a\": {\"$exists\": false}}")).isEqualTo(left);
+                assertThat(countAt(later, "{\"a\": 1}")).isZero();
+                assertThat(executeLocalSearch(new QueryState(ClientState.forInternalCalls(), Long.MIN_VALUE, later), "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 5", "{\"sort\": {\"a\": 1}}").size()).isEqualTo(1 + left);
+                compact();
+            }
+        }
+    }
+
+    private long countAt(long nowInSec, String filter)
+    {
+        QueryState state = new QueryState(ClientState.forInternalCalls(), Long.MIN_VALUE, nowInSec);
+        return executeLocalSearch(state, "SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}').one().getLong("count");
     }
 
     /**
