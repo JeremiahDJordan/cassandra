@@ -1607,6 +1607,97 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * A value that has expired is missing, before and after a compaction.
+     */
+    @Test
+    public void testFiltersForMissingValuesAfterExpiry() throws Throwable
+    {
+        for (boolean isDivided : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, s set<int>, t text)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 't'}");
+            execute("INSERT INTO %s (id, a, b, s, t) VALUES (1, 1, 1, {1}, 'red')");
+            execute("INSERT INTO %s (id, b) VALUES (2, 1)");
+            execute("INSERT INTO %s (id, a, b, s, t) VALUES (3, 2, 1, {2}, 'blue')");
+            if (isDivided)
+                flush();
+            execute("UPDATE %s USING TTL 1 SET a = 1, s = {1}, t = 'red' WHERE id = 3");
+            Thread.sleep(2500);
+            Runnable check = () -> {
+                for (String filter : new String[]{ "{\"a\": {\"$exists\": false}}", "{\"a\": {\"$ne\": 1}}", "{\"a\": {\"$nin\": [1, 2]}}", "{\"$nor\": [{\"a\": 1}]}", "{\"s\": {\"$exists\": false}}",
+                                                   "{\"$nor\": [{\"t\": {\"$match\": \"red\"}}]}", "{\"b\": 1, \"a\": {\"$exists\": false}}", "{\"$or\": [{\"b\": 7}, {\"a\": {\"$ne\": 1}}]}" })
+                {
+                    assertRowsIgnoringOrder(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}'), row(2), row(3));
+                    assertRows(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}'), row(2L));
+                    assertRows(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 10", "{\"filter\": " + filter + ", \"sort\": {\"id\": 1}}"), row(2), row(3));
+                }
+                assertRows(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": {\"a\": 1}}"), row(1));
+            };
+            check.run();
+            flush();
+            check.run();
+            compact();
+            check.run();
+        }
+    }
+
+    @Test
+    public void testSizeAfterExpiryOfAnElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, s set<int>, l list<int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, a, s, l) VALUES (1, 1, {2}, [2])");
+        execute("UPDATE %s USING TTL 1 SET s = s + {1}, l = [1] + l WHERE id = 1");
+        Thread.sleep(2500);
+        beforeAndAfterFlush(() -> {
+            for (String filter : new String[]{ "{\"s\": {\"$size\": 1}}", "{\"l\": {\"$size\": 1}}", "{\"l.0\": 2}" })
+            {
+                assertRows(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}'), row(1));
+                assertRows(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}'), row(1L));
+            }
+        });
+    }
+
+    @Test
+    public void testSizeAfterDeletionOfSomeElements() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, s set<int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("UPDATE %s USING TIMESTAMP 1 SET s = s + {1} WHERE id = 1");
+        execute("UPDATE %s USING TIMESTAMP 3 SET s = s + {2} WHERE id = 1");
+        flush();
+        execute("DELETE FROM %s USING TIMESTAMP 2 WHERE id = 1");
+        beforeAndAfterFlush(() -> {
+            assertRows(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": {\"s\": {\"$size\": 1}}}"), row(1L));
+            assertRows(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": {\"s\": {\"$size\": 2}}}"), row(0L));
+        });
+    }
+
+    /**
+     * A part without a value matches by its key.
+     */
+    @Test
+    public void testCountOfKeyOrValueInDividedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, b) VALUES (40, 1)");
+        execute("INSERT INTO %s (id, a) VALUES (41, 1)");
+        flush();
+        execute("UPDATE %s SET c = 2 WHERE id = 40");
+        beforeAndAfterFlush(() -> {
+            String search = "{\"filter\": {\"$or\": [{\"id\": {\"$gte\": 40}}, {\"a\": 1}]}";
+            assertRows(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", search + '}'), row(2L));
+            assertRowsIgnoringOrder(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?)", search + '}'), row(40), row(41));
+            assertRows(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 5", search + ", \"sort\": {\"a\": 1}}"), row(40), row(41));
+        });
+    }
+
+    /**
      * Filters that a row without any value matches, too.
      */
     @Test

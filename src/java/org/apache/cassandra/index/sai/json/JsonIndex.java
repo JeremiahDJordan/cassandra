@@ -317,9 +317,13 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     {
         filter = withWays(filter, view, work);
         FilterConditions conditions = new FilterConditions(filter, setOfPatternPaths, documents.areMerged() ? this : null, work);
+        boolean canBeExpired = documents.areMerged() && view.canHaveExpired();
+        if (canBeExpired)
+            conditions.conditions.replaceAll(condition -> condition.orExpiring(textPaths()));
         if (view.dividedRows() != null)
         {
-            List<String> missing = missingPaths(filter);
+            // another part can have a value there that has expired
+            List<String> missing = canBeExpired ? List.of() : missingPaths(filter);
             // which of the divided rows have a value there is looked up for those that can match
             ConditionChoice.Read ofParts = read == ConditionChoice.Read.IN_NO_ORDER && !missing.isEmpty() ? null : read;
             conditions.addDividedRows(new DividedRows(view, conditions.conditions, columnsOfPlace, ofParts, wanted, work), place, missing);
