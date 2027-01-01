@@ -97,7 +97,7 @@ final class SegmentTextFiles implements TextFiles, Closeable
     }
 
     /**
-     * Asks for what is needed to open the words: their parts of the last file, and the first and the last page of each other one.
+     * Opens the files of the words, and asks for what is needed of them: their parts of the last file.
      *
      * @param prefetches for files that aren't mapped, which are read as they are needed without it
      */
@@ -110,19 +110,12 @@ final class SegmentTextFiles implements TextFiles, Closeable
         askFor(prefetches, meta, metaEntry.place, metaEntry.place + metaEntry.length);
         if (treeEntry.length > 0 && treeEntry.length <= MAX_BYTES_AT_ONCE)
             askFor(prefetches, meta, treeEntry.place, treeEntry.place + treeEntry.length);
-        for (SegmentFiles.Component component : files.components())
+        synchronized (opened)
         {
-            if (!component.isOfText)
-                continue;
-            FileHandle file = openFile(component.name, component);
-            synchronized (opened)
+            for (SegmentFiles.Component component : files.components())
             {
-                opened.put(component.name, isForMerge ? TextInput.openForMerge(component.name, file) : TextInput.open(component.name, file));
-            }
-            if (file.dataLength() > 0)
-            {
-                askFor(prefetches, file, 0, 1);
-                askFor(prefetches, file, file.dataLength() - 1, file.dataLength());
+                if (component.isOfText)
+                    file(component.name, component);
             }
         }
     }

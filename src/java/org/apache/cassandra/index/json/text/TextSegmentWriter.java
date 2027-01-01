@@ -33,9 +33,6 @@ import org.apache.lucene.util.BytesRef;
  */
 public final class TextSegmentWriter
 {
-    static final int META_MAGIC = 0x54584A41;
-    static final int META_VERSION = 1;
-
     private static final int STEPS_BETWEEN_CHECKS = 1 << 16;
 
     private final TextPaths paths;
@@ -175,7 +172,6 @@ public final class TextSegmentWriter
             try (IndexOutput tree = files.create(TextFiles.TREE))
             {
                 words.finish(tree);
-                TextWordsWriter.writeDataFooter(lengthsOut);
                 starts.finish();
                 fileLengths = new long[]{ words.rowsLength(), words.wordsLength(), tree.getFilePointer(), lengthsOut.getFilePointer(), startsOut.getFilePointer() };
                 fileChecksums = new long[]{ words.rowsChecksum(), words.wordsChecksum(), tree.getChecksum(), lengthsOut.getChecksum(), startsOut.getChecksum() };
@@ -250,8 +246,6 @@ public final class TextSegmentWriter
     {
         try (IndexOutput out = files.create(TextFiles.META))
         {
-            out.writeInt(META_MAGIC);
-            out.writeInt(META_VERSION);
             byte[] hash = paths.hash();
             out.writeBytes(hash, hash.length);
             out.writeVInt(rows);

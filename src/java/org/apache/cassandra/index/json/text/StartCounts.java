@@ -176,7 +176,6 @@ final class StartCounts implements Closeable
         Writer(IndexOutput output) throws IOException
         {
             this.output = output;
-            TextWordsWriter.writeDataHeader(output);
             for (int characters = MIN_CHARACTERS; characters <= MAX_CHARACTERS; characters++)
                 starts[characters] = new StoredStart();
         }
@@ -251,8 +250,7 @@ final class StartCounts implements Closeable
             boolean isFull = used > 0 && bytes.length > PAGE - used;
             for (int i = used; isFull && i < PAGE; i++)
                 output.writeByte((byte) END);
-            // the header is in the first page
-            if (isFull || used == 0 || firstKeys.isEmpty())
+            if (isFull || used == 0)
                 firstKeys.add(key);
             output.writeBytes(bytes, 0, bytes.length);
         }
@@ -261,7 +259,6 @@ final class StartCounts implements Closeable
         {
             endStarts(MIN_CHARACTERS);
             output.writeByte((byte) END);
-            TextWordsWriter.writeDataFooter(output);
         }
 
         /**
@@ -395,11 +392,11 @@ final class StartCounts implements Closeable
 
         IndexInput reader = input.clone();
         long from = (long) page * PAGE;
-        long end = Math.min(from + PAGE, reader.length() - TextWordsWriter.DATA_FOOTER_BYTES);
+        long end = Math.min(from + PAGE, reader.length());
         byte[] bytes = new byte[(int) (end - from)];
         reader.seek(from);
         reader.readBytes(bytes, 0, bytes.length);
-        int place = page == 0 ? TextWordsWriter.DATA_HEADER_BYTES : 0;
+        int place = 0;
         while (place + 2 < bytes.length && bytes[place] != END)
         {
             int size = (bytes[place] & 0x7F) << 8 | bytes[place + 1] & 0xFF;

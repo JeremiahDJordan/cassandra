@@ -254,8 +254,9 @@ public class DamagedSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
                 startIndex(stopped);
                 for (int i = 0; i < searches.size(); i++)
                     assertAnswerInTheEnd(message, searches.get(i), expected.get(i));
-                // no search needs a page that only has the end of the checksum
-                if (damage != Damage.WITHOUT_THE_END)
+                // no search needs a page that only has the end of the checksum, nor the lengths of texts or the counts of starts, whose length is only compared if they are mapped
+                boolean isNeeded = mode != Mode.READ_TEXT || file.equals("TextRows.db") || file.equals("TextWords.db");
+                if (damage != Damage.WITHOUT_THE_END && isNeeded)
                     waitForAssert(() -> assertThat(files("JsonMeta.db")).as(message).hasSize(2).doesNotContainAnyElementsOf(before));
                 assertThat(sorted()).as(message).isEqualTo(expected());
             }
@@ -337,17 +338,22 @@ public class DamagedSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
      * The log names the file, and the client's error doesn't.
      */
     @Test
-    public void testDamagedCountsOfWords() throws Exception
+    public void testDamagedFilesOfWords() throws Exception
     {
         Assume.assumeTrue(mode == Mode.TEXT || mode == Mode.READ_TEXT);
+        for (String file : damagedFiles())
+            assertDamagedFileOfWords(file, file.equals("TextStarts.db") ? "{\"query\":{\"match_bool_prefix\":{\"text\":\"sho\"}}}" : "{\"query\":{\"match\":{\"text\":\"red\"}}}");
+    }
+
+    private void assertDamagedFileOfWords(String name, String search) throws Exception
+    {
         createTableWithSegments(0);
         for (int i = 0; i < 2500; i++)
-            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"text\": \"shoe" + i % 40 + "\"}");
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"text\": \"shoe" + i % 40 + (i % 2 == 0 ? " red" : "") + "\"}");
         flush();
-        String search = "{\"query\":{\"match_bool_prefix\":{\"text\":\"sho\"}}}";
-        File file = files("TextStarts.db").get(0);
+        File file = files(name).get(0);
         byte[] bytes = Files.readAllBytes(file.toPath());
-        bytes[bytes.length / 2] ^= 1;
+        bytes[0] ^= 1;
         Files.write(file.toPath(), bytes);
 
         ListAppender<ILoggingEvent> log = new ListAppender<>();
@@ -357,7 +363,7 @@ public class DamagedSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
         try
         {
             assertThatThrownBy(() -> executeNet("SELECT id FROM %s WHERE expr(" + index + ", '" + search + "') LIMIT 10"))
-            .isInstanceOf(DriverException.class).hasMessageNotContaining("TextStarts").hasMessageNotContaining(file.parentPath());
+            .isInstanceOf(DriverException.class).hasMessageNotContaining(name).hasMessageNotContaining(file.parentPath());
             assertThat(log.list).extracting(ILoggingEvent::getFormattedMessage).anyMatch(message -> message.contains(file.name()) && message.contains("is damaged"));
         }
         finally
