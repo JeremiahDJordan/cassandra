@@ -41,6 +41,21 @@ public class VectorColumnPositionsTest extends VectorTester.Versioned
     }
 
     @Test
+    public void testPartitionKeyComponentWithEmptyClustering()
+    {
+        createTable("CREATE TABLE %s (k int, v vector<float, 2>, c text, s int static, PRIMARY KEY ((k, v), c)) WITH CLUSTERING ORDER BY (c DESC)");
+        disableCompaction();
+        createVectorIndex("%s", "v");
+
+        // the index can have a key without clustering for the static row
+        execute("INSERT INTO %s (k, v, s) VALUES (1, [1, 0], 1)");
+        flush();
+        execute("INSERT INTO %s (k, v, c) VALUES (1, [1, 0], 'a')");
+        execute("INSERT INTO %s (k, v, c) VALUES (1, [1, 0], '')");
+        assertRowsIgnoringOrder(execute("SELECT c FROM %s ORDER BY v ANN OF [1, 0] LIMIT 10"), row("a"), row(""));
+    }
+
+    @Test
     public void testPartitionKeyComponentWithColumns() throws Throwable
     {
         createTable("CREATE TABLE %s (k1 int, k2 vector<float, 2>, v int, PRIMARY KEY((k1, k2)))");
