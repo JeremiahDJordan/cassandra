@@ -64,6 +64,7 @@ import org.apache.cassandra.index.IndexStatusManager;
 import org.apache.cassandra.index.sai.AttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.json.OtherVersionException;
 import org.apache.cassandra.index.sai.disk.json.SegmentFiles;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.FSError;
@@ -115,6 +116,8 @@ final class SSTableSegments
     private final Map<Descriptor, SSTableSegment> atClose = new HashMap<>();
     /** Those whose segment is damaged, until another one is built. */
     private final Set<Descriptor> damaged = new HashSet<>();
+    /** Whether some had files of another version, which are as if they were damaged. */
+    private boolean hasOtherVersion;
     /** Those with a row that a segment can't have, until they are gone or a rebuild has made one. Another build would read all of the sstable again to fail. */
     private final Set<Descriptor> refused = ConcurrentHashMap.newKeySet();
     /** The segments of these that were open. Some searches can still use them, so their files stay until then. */
@@ -1256,9 +1259,25 @@ final class SSTableSegments
 
     private synchronized void addDamaged(Descriptor descriptor, CorruptSSTableException damage)
     {
-        logger.error("{} of the JSON index {} of {}.{} is damaged. This node can't answer searches that need this SSTable until {}", damage.file, name, cfs.getKeyspaceName(),
-                     cfs.name, JsonIndexGroup.buildsMissingSegments() ? "it has built the segment again, which it does by itself" : "others have built the segment again", damage);
+        if (!isOfOtherVersion(damage))
+            logger.error("{} of the JSON index {} of {}.{} is damaged. This node can't answer searches that need this SSTable until {}", damage.file, name, cfs.getKeyspaceName(),
+                         cfs.name, howToBuildAgain(), damage);
+        else if (!hasOtherVersion || damaged.isEmpty())
+            logger.info("The JSON index {} of {}.{} has files of another version: {}. Searches can't use their SSTables until {}", name, cfs.getKeyspaceName(), cfs.name,
+                        damage.getCause().getMessage(), howToBuildAgain());
+        // once for all SSTables that are found together
+        hasOtherVersion = isOfOtherVersion(damage) || hasOtherVersion && !damaged.isEmpty();
         damaged.add(descriptor);
+    }
+
+    private static boolean isOfOtherVersion(Throwable failure)
+    {
+        return failure.getCause() instanceof OtherVersionException;
+    }
+
+    private static String howToBuildAgain()
+    {
+        return JsonIndexGroup.buildsMissingSegments() ? "it has built the segment again, which it does by itself" : "others have built the segment again";
     }
 
     /**
@@ -1503,7 +1522,9 @@ final class SSTableSegments
             {
                 if (changes(sstable) != before)
                     continue;
-                logger.error("Can't change over to another segment of {} for the JSON index {}", sstable.descriptor, name, e);
+                // the files are still those that couldn't be opened before
+                if (!isOfOtherVersion(e))
+                    logger.error("Can't change over to another segment of {} for the JSON index {}", sstable.descriptor, name, e);
                 return;
             }
             SSTableSegment replaced;
