@@ -383,6 +383,73 @@ public class QueryControllerTest extends SAITester
         }
     }
 
+    @Test
+    public void testTermStatisticsByDefault()
+    {
+        CassandraRelevantProperties property = CassandraRelevantProperties.SAI_QUERY_OPTIMIZATION_USE_TERM_STATISTICS;
+        property.reset();
+
+        SAIUtil.setCurrentVersion(Version.GA);
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, v) VALUES (1, 1)");
+        assertTermStatistics(false);
+        flush();
+        assertTermStatistics(false);
+
+        // an index of each format
+        SAIUtil.setCurrentVersion(Version.JA);
+        assertTermStatistics(false);
+        execute("INSERT INTO %s (pk, v) VALUES (2, 2)");
+        flush();
+        assertTermStatistics(false);
+
+        upgradeSSTables();
+        assertTermStatistics(true);
+
+        // the table writes the old format again
+        SAIUtil.setCurrentVersion(Version.GA);
+        assertTermStatistics(false);
+    }
+
+    private void assertTermStatistics(boolean expectedDefault)
+    {
+        CassandraRelevantProperties property = CassandraRelevantProperties.SAI_QUERY_OPTIMIZATION_USE_TERM_STATISTICS;
+        assertEquals(expectedDefault, usesTermStatistics(""));
+        try
+        {
+            for (boolean ofNode : new boolean[]{ false, true })
+            {
+                property.setBoolean(ofNode);
+                assertEquals(ofNode, usesTermStatistics(""));
+                for (boolean ofQuery : new boolean[]{ false, true })
+                    assertEquals(ofQuery, usesTermStatistics(" WITH optimizer_options = {'use_term_statistics': '" + ofQuery + "'}"));
+            }
+        }
+        finally
+        {
+            property.reset();
+        }
+        for (boolean ofQuery : new boolean[]{ false, true })
+            assertEquals(ofQuery, usesTermStatistics(" WITH optimizer_options = {'use_term_statistics': '" + ofQuery + "'}"));
+    }
+
+    private boolean usesTermStatistics(String options)
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        StorageAttachedIndex index = (StorageAttachedIndex) Iterables.getOnlyElement(cfs.indexManager.listIndexes());
+        QueryController controller = new QueryController(cfs, parseReadCommand("SELECT pk FROM %s WHERE v = 1" + options), null, index.getIndexContext().indexFeatureSet(), new QueryContext(), null);
+        try
+        {
+            return controller.usesTermsHistograms();
+        }
+        finally
+        {
+            controller.finish();
+        }
+    }
+
     private List<Integer> keysInTokenOrder(int count)
     {
         IPartitioner partitioner = getCurrentColumnFamilyStore().getPartitioner();

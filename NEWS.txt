@@ -391,6 +391,10 @@ New features
       continue to use the existing memtable index. Dense terms with a small LIMIT walk memtable keys in
       order without decoding the full posting list, and two-clause intersections probe keys from the more
       selective branch directly when all matching sources of the text predicate are in-memory.
+    - On SAI format JA, the query optimizer estimates the matching rows of a predicate with the term statistics of the
+      indexes by default, instead of searching the indexes. Queries that read an index of an earlier format, or of a
+      table that still writes one, search the indexes as before. The optimizer option use_term_statistics of a query and
+      -Dcassandra.sai.query_optimization.use_term_statistics override this for all formats.
     - SAI ORDER BY queries (ANN, BM25 and generic ORDER BY) without a restricted partition key ask another replica when
       one fails, e.g. because its index isn't queryable. They fail only when a token range has no other replica, on a
       timeout, or when a replica has reached one of its limits for reads.

@@ -251,11 +251,12 @@ public class OptimizerOptions
 
     /**
      * Returns the effective term-statistics flag: the per-query override if set, otherwise the value of the
-     * {@code cassandra.sai.query_optimization.use_term_statistics} system property (dynamically updatable at runtime).
+     * {@code cassandra.sai.query_optimization.use_term_statistics} system property (dynamically updatable at runtime)
+     * if set, otherwise the given default of the index formats that the query reads.
      */
-    public boolean useTermStatistics()
+    public boolean useTermStatistics(boolean defaultOfFormats)
     {
-        return useTermStatistics != null ? useTermStatistics : CassandraRelevantProperties.SAI_QUERY_OPTIMIZATION_USE_TERM_STATISTICS.getBoolean();
+        return useTermStatistics != null ? useTermStatistics : CassandraRelevantProperties.SAI_QUERY_OPTIMIZATION_USE_TERM_STATISTICS.getBoolean(defaultOfFormats);
     }
 
     /**
