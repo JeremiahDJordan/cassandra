@@ -43,6 +43,7 @@ import java.util.function.IntPredicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
+import javax.annotation.Nullable;
 
 import com.google.common.primitives.Ints;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
@@ -1934,6 +1935,131 @@ public class SegmentTest
                 SortedSearch.testsOfWalk = -1;
                 for (SortedSearch.Input input : inputs)
                     input.segment().close();
+            }
+        }
+    }
+
+    /**
+     * The value at the path of the sort is in a range or one of some values, or an element of an array is. Some segments have no arrays, others none that match, and rows lack the path.
+     */
+    @Test
+    public void testSortedPagesOfValuesOrElementsAtThePath() throws Exception
+    {
+        int values = 60;
+        for (int round = 0; round < 12; round++)
+        {
+            List<SortedSearch.Input> inputs = new ArrayList<>();
+            List<MemorySearch.Shard> shards = new ArrayList<>();
+            // for each input and row the value, or the element of the array, {@code null} if it lacks the path
+            List<Integer[]> valuesOfRows = new ArrayList<>();
+            try
+            {
+                int segments = 1 + random.nextInt(4);
+                for (int input = 0; input < segments; input++)
+                {
+                    int arrays = random.nextInt(3);
+                    String[] documents = new String[1 + random.nextInt(random.nextBoolean() ? 30 : 900)];
+                    Integer[] ofRows = new Integer[documents.length];
+                    long[] tokens = new long[documents.length];
+                    MemorySegment memory = new MemorySegment(new OpOrder());
+                    for (int row = 0; row < documents.length; row++)
+                    {
+                        tokens[row] = (long) row * segments + input;
+                        boolean isArray = arrays > 0 && random.nextInt(4) == 0;
+                        // the elements of some segments are behind all ranges
+                        ofRows[row] = random.nextInt(10) == 0 ? null : random.nextInt(values) + (isArray && arrays == 1 ? 1000 : 0);
+                        documents[row] = "{\"b\":1" + (ofRows[row] == null ? "" : ",\"a\":" + (isArray ? "[" + ofRows[row] + ']' : ofRows[row])) + '}';
+                        memory.add(ByteBufferUtil.bytes(documents[row]));
+                    }
+                    valuesOfRows.add(ofRows);
+                    inputs.add(new SortedSearch.Input(open(new SegmentFiles(write(256, documents))), rows(tokens), 0));
+                    shards.add(new MemorySearch.Shard(memory, rows(tokens)));
+                }
+                for (int i = 0; i < 6; i++)
+                {
+                    int from = random.nextInt(values);
+                    int to = i % 2 == 0 ? from + 1 + random.nextInt(values) : from + 1;
+                    SegmentCondition condition = i % 2 == 0 ? SegmentCondition.union(List.of(SegmentCondition.range("a", number(from), true, number(to), false),
+                                                                                             SegmentCondition.elementInRange("a", number(from), true, number(to), false, null)))
+                                                            : SegmentCondition.anyOf("a", number(from));
+                    for (String order : new String[]{ null, "{\"order\":\"asc\",\"missing\":\"_last\"}", "{\"order\":\"desc\",\"missing\":\"_last\"}", "{\"order\":\"desc\",\"missing\":\"_first\"}" })
+                    {
+                        boolean isDescending = order == null ? random.nextBoolean() : order.contains("desc");
+                        int all = valuesOfRows.stream().mapToInt(ofRows -> ofRows.length).sum();
+                        // the order of all rows, of which the filter keeps some
+                        List<String> expected = sorted(inputs, List.of(), isDescending, order, all + 1, SortedSearch.Way.WALK).stream().filter(hit -> {
+                            Integer value = valuesOfRows.get(hit.input)[hit.row];
+                            return value != null && value >= from && value < to;
+                        }).map(hit -> hit.input + ", " + hit.row).collect(Collectors.toList());
+                        for (SortedSearch.Way way : SortedSearch.Way.values())
+                        {
+                            for (int limit : new int[]{ 1 + random.nextInt(20), all + 1 })
+                            {
+                                SortedSearch.testsOfWalk = way == SortedSearch.Way.CHOOSE && random.nextBoolean() ? random.nextInt(50) : -1;
+                                assertThat(sorted(inputs, List.of(condition), isDescending, order, limit, way)).as("round %d, %s, %s, %d to %d", round, way, order, from, to)
+                                    .extracting(hit -> hit.input + ", " + hit.row).isEqualTo(expected.subList(0, Math.min(limit, expected.size())));
+                                if (order == null)
+                                    assertThat(new MemorySearch(shards).page("a", isDescending, List.of(condition), null, limit, way, steps -> {})).as("in memory, round %d, %s", round, way)
+                                        .extracting(hit -> hit.input + ", " + hit.row).isEqualTo(expected.subList(0, Math.min(limit, expected.size())));
+                            }
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                SortedSearch.testsOfWalk = -1;
+                for (SortedSearch.Input input : inputs)
+                    input.segment().close();
+            }
+        }
+    }
+
+    /**
+     * Rows that are listed are a condition like others as long as they are in a union, also if no other member has rows in the segment.
+     */
+    @Test
+    public void testSortedPageOfListedRows() throws Exception
+    {
+        String[] documents = IntStream.range(0, 300).mapToObj(row -> "{\"a\":" + row + '}').toArray(String[]::new);
+        try (SegmentReader segment = segment(documents))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(documents.length), 0));
+            SegmentCondition listed = SegmentCondition.rows(Map.of(segment, () -> ListedRows.ofRuns(new int[]{ 1, 2, 3, 4, 250, 251 }, documents.length)), Map.of());
+            for (SegmentCondition other : new SegmentCondition[]{ null, SegmentCondition.range("a", number(1000), true, null, false), SegmentCondition.anyOf("a", number(7)) })
+            {
+                SegmentCondition union = SegmentCondition.union(other == null ? List.of(listed) : List.of(other, listed));
+                for (SortedSearch.Way way : SortedSearch.Way.values())
+                    assertThat(rowsOf(new SortedSearch(inputs, "a", false, List.of(union), null, 10, way).search())).as("%s", way)
+                        .containsExactlyElementsOf(other != null && other.kind == SegmentCondition.Kind.ANY_OF ? List.of(1, 3, 7, 250) : List.of(1, 3, 250));
+            }
+        }
+    }
+
+    private static List<SortedSearch.Hit> sorted(List<SortedSearch.Input> inputs, List<SegmentCondition> conditions, boolean isDescending, @Nullable String order, int limit,
+                                                 SortedSearch.Way way) throws IOException
+    {
+        SortedFields fields = order == null ? null : new SortedFields(JsonTableModel.byFields("\"a\":" + order), (input, row) -> null, steps -> {});
+        return new SortedSearch(inputs, "a", isDescending, conditions, null, limit, way).search(fields);
+    }
+
+    /**
+     * Without arrays the walk begins where the range does, and its rows aren't tested one by one from the end of the order on.
+     */
+    @Test
+    public void testWalkBeginsAtTheRangeOfValuesOrElements() throws Exception
+    {
+        String[] documents = IntStream.range(0, 50_000).mapToObj(row -> "{\"a\":" + row + '}').toArray(String[]::new);
+        try (SegmentReader segment = open(new SegmentFiles(write(1024, documents))))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(documents.length), 0));
+            SegmentCondition range = SegmentCondition.union(List.of(SegmentCondition.range("a", null, false, number(20_000), false),
+                                                                    SegmentCondition.elementInRange("a", null, false, number(20_000), false, null)));
+            for (SegmentCondition condition : List.of(range, SegmentCondition.anyOf("a", number(19_999))))
+            {
+                SortedSearch search = new SortedSearch(inputs, "a", true, List.of(condition), null, 1);
+                assertThat(rowsOf(search.search())).containsExactly(19_999);
+                assertThat(search.tested() + search.collected()).isLessThan(100);
             }
         }
     }
