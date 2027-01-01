@@ -39,6 +39,7 @@ import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
 import com.google.common.collect.Iterables;
+import org.apache.cassandra.index.json.text.SharedWalk;
 import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Ignore;
@@ -125,6 +126,8 @@ public class RandomRowIndexTest extends JsonIndexTester
         CassandraRelevantProperties.JSON_INDEX_ROWS.setBoolean(true);
     }
 
+    private final long nanosAlone = SharedWalk.nanosAlone;
+
     @Test
     public void testWholeRows() throws Throwable
     {
@@ -152,6 +155,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
         SharedRows.rowsOfAPart = 1 << 18;
         RowSearch.rowsOfWindow = 1 << 20;
+        SharedWalk.nanosAlone = nanosAlone;
         setBatches(false);
     }
 
@@ -192,6 +196,8 @@ public class RandomRowIndexTest extends JsonIndexTester
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[random.nextInt(3)];
         SharedRows.rowsOfAPart = random.nextBoolean() ? 2 : 1 << 18;
         RowSearch.rowsOfWindow = random.nextBoolean() ? 1 + random.nextInt(5) : 1 << 20;
+        // other threads help with each pattern
+        SharedWalk.nanosAlone = random.nextBoolean() ? 0 : nanosAlone;
         setBatches(random.nextBoolean());
         create();
         int keys = 1 + random.nextInt(20);

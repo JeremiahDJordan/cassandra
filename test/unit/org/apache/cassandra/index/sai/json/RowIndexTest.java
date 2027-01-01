@@ -56,6 +56,7 @@ import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
+import org.apache.cassandra.index.json.text.SharedWalk;
 import org.apache.cassandra.index.sai.disk.json.RowSearch;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.inject.Injections;
@@ -1595,6 +1596,41 @@ public class RowIndexTest extends JsonIndexTester
                 assertCounts(Map.of("{\"$and\": [{\"a\": 1}, " + condition + "]}", row -> row.getInt("a") == 1 && matches.test(row),
                                     "{\"$or\": [{\"a\": 1}, " + condition + "]}", row -> row.getInt("a") == 1 || matches.test(row)));
             }
+        }
+    }
+
+    /**
+     * The ranks of strings that few rows have aren't kept, so their keys are walked over in any case, here by several threads.
+     */
+    @Test
+    public void testPatternsOnFewStringsInManySegments() throws Throwable
+    {
+        long nanosAlone = SharedWalk.nanosAlone;
+        SharedWalk.nanosAlone = 0;
+        try
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, s text, t text)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            for (int id = 0; id < 1200; id++)
+            {
+                execute("INSERT INTO %s (id, a, s, t) VALUES (?, ?, ?, ?)", id, id % 3, id % 100 == 7 ? "x" + id + "ab" : null, "y" + id % 11);
+                if (id % 200 == 199)
+                    flush();
+            }
+            for (String operator : List.of("\"$like\": \"%ab%\"", "\"$fuzzy\": {\"value\": \"x07ab\", \"maxEdits\": 2, \"prefixLength\": 0}"))
+            {
+                String expression = "{\"filter\": {\"s\": {" + operator.replace("%", "%%") + "}}}";
+                int expected = operator.contains("like") ? 12 : idsInPages(expression, 1000).size();
+                assertThat(expected).isPositive();
+                assertThat(idsInPages(expression, 5)).hasSize(expected);
+                assertCount(expected, true, "{\"s\": {" + operator + "}}");
+            }
+            assertCount(1200 / 11 + 1, true, "{\"t\": {\"$like\": \"%y0%\"}}");
+        }
+        finally
+        {
+            SharedWalk.nanosAlone = nanosAlone;
         }
     }
 
