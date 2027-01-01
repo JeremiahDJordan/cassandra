@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.apache.cassandra.index.json.search;
+package org.apache.cassandra.service.reads;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -43,11 +43,15 @@ import org.apache.cassandra.concurrent.SharedExecutorPool;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.MessageParams;
+import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.index.json.search.JsonSearchMetrics;
+import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.util.ThreadWaits;
 import org.apache.cassandra.net.ParamType;
@@ -134,7 +138,10 @@ public class RowReadsTest extends CQLTester
     private static ImmutableBTreePartition read(SinglePartitionReadCommand command, Function<Integer, Integer> read)
     {
         read.apply(id(command));
-        return new PageLimit(Long.MAX_VALUE, 0).read(command);
+        try (ReadExecutionController controller = command.executionController())
+        {
+            return command.readMerged(Keyspace.openAndGetStore(command.metadata()), controller);
+        }
     }
 
     private static int id(SinglePartitionReadCommand command)

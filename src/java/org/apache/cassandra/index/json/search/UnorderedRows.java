@@ -41,12 +41,13 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.AbstractUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.AbstractUnfilteredRowIterator;
-import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.reads.CountedRows;
+import org.apache.cassandra.service.reads.RowReads;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.btree.BTreeSet;
 
@@ -226,7 +227,7 @@ public abstract class UnorderedRows extends AbstractUnfilteredPartitionIterator
             returned++;
             if (hasClusterings())
             {
-                nextRow = rowOf(next, current.key.clustering(command.metadata().comparator));
+                nextRow = CountedRows.rowOf(next, current.key.clustering(command.metadata().comparator));
                 if (nextRow == null)
                     next = null;
             }
@@ -263,18 +264,6 @@ public abstract class UnorderedRows extends AbstractUnfilteredPartitionIterator
         UnfilteredRowIterator partition = next.unfilteredIterator();
         next = null;
         return partition;
-    }
-
-    /**
-     * @return a deletion for a row that is gone, which counts for the query. The filter leaves it out, and the coordinator asks for it by the name of the row if another replica
-     * returns the row. {@code null} if the deletion is gone, too, which can be purged after the index has given the row
-     */
-    @Nullable
-    static Row rowOf(ImmutableBTreePartition partition, Clustering<?> clustering)
-    {
-        Row row = partition.getRow(clustering);
-        DeletionTime deletion = partition.partitionLevelDeletion();
-        return row == null && !deletion.isLive() ? BTreeRow.emptyDeletedRow(clustering, Row.Deletion.regular(deletion)) : row;
     }
 
     private final class Partition extends AbstractUnfilteredRowIterator
