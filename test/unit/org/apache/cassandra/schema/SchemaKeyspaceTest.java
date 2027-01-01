@@ -20,6 +20,7 @@ package org.apache.cassandra.schema;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -63,6 +64,8 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.net.MessagingService;
@@ -734,6 +737,36 @@ public class SchemaKeyspaceTest
         String query = String.format("DELETE FROM %s.%s WHERE keyspace_name=? and table_name=?", SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.COLUMNS);
         executeOnceInternal(query, testKS, testTable);
         SchemaKeyspace.fetchNonSystemKeyspaces();
+    }
+
+    /**
+     * DataStax 5.0 sends its rows of a table this release doesn't have, such as the deletions of a dropped view's.
+     */
+    @Test
+    public void testHiddenColumnsFromPeer() throws Exception
+    {
+        TableMetadata types = Schema.instance.getTableMetadata(SchemaConstants.SCHEMA_KEYSPACE_NAME, SchemaKeyspaceTables.TYPES);
+        PartitionUpdate.SimpleBuilder type = PartitionUpdate.simpleBuilder(types, "ks1");
+        type.row("t").add("field_names", List.of("f")).add("field_types", List.of("int"));
+        PartitionUpdate.SimpleBuilder hidden = PartitionUpdate.simpleBuilder(SchemaKeyspace.HiddenColumns, "ks1");
+        hidden.row("mv", "v1").delete();
+        PartitionUpdate.SimpleBuilder onlyHidden = PartitionUpdate.simpleBuilder(SchemaKeyspace.HiddenColumns, "ks2");
+        onlyHidden.row("mv", "v1").add("kind", "regular").add("position", -1).add("type", "int");
+
+        PartitionUpdate expected = type.build();
+        Mutation.PartitionUpdateCollector both = new Mutation.PartitionUpdateCollector(SchemaConstants.SCHEMA_KEYSPACE_NAME, expected.partitionKey());
+        both.add(expected);
+        both.add(hidden.build());
+        int version = MessagingService.VERSION_DS_20;
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            SchemaMutationsSerializer.instance.serialize(List.of(both.build(), new Mutation(onlyHidden.build())), out, version);
+            Collection<Mutation> mutations = SchemaMutationsSerializer.instance.deserialize(new DataInputBuffer(out.toByteArray()), version);
+            assertEquals(1, mutations.size());
+            Mutation mutation = mutations.iterator().next();
+            assertEquals(1, mutation.getPartitionUpdates().size());
+            assertEquals(expected, mutation.getPartitionUpdate(types));
+        }
     }
 
     @Test

@@ -324,6 +324,26 @@ public final class SchemaKeyspace
               + "required_for_liveness boolean,"
               + "PRIMARY KEY ((keyspace_name), table_name, column_name))");
 
+    /**
+     * The table in which DataStax 5.0 keeps the hidden columns of the views in DSE's format. This release doesn't have it,
+     * and only needs the definition to read past its rows in the schema of a DataStax 5.0 node. These are deletions once
+     * the views are dropped there.
+     */
+    static final TableMetadata HiddenColumns =
+        parse("hidden_columns",
+              "hidden column definitions",
+              "CREATE TABLE %s ("
+              + "keyspace_name text,"
+              + "table_name text,"
+              + "column_name text,"
+              + "clustering_order text,"
+              + "column_name_bytes blob,"
+              + "kind text,"
+              + "position int,"
+              + "type text,"
+              + "required_for_liveness boolean,"
+              + "PRIMARY KEY ((keyspace_name), table_name, column_name))");
+
     private static final TableMetadata ColumnMasks =
     parse(COLUMN_MASKS,
           "column dynamic data masks",

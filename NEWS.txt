@@ -709,8 +709,7 @@ Upgrading
       A cluster that ran DSE can have materialized views in the format of DSE 6.7 and later, with hidden columns, which
       DataStax 5.0 maintains and this release doesn't support. A node that has one is refused in every mode ("These
       materialized views are in the format of DSE 6.7 and later ..."): keep the cluster on DataStax 5.0, or drop the
-      views it names there before the upgrade. After such a drop, add new nodes only once every node runs this
-      release, because a new node can fail to read the schema it gets from a node of DataStax 5.0.
+      views it names there before the upgrade.
       After step 4, until its restart in step 6, a node's system_schema tables, which the drivers read, lack the table
       options that the earlier release's layout lacks, such as fast_path, or auto_repair when the earlier release ran
       without -Dcassandra.autorepair.enable=true, although the cluster metadata holds them. A node whose layout lacks

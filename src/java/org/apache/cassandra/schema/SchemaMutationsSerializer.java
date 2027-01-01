@@ -24,6 +24,8 @@ import java.util.Collection;
 
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.exceptions.UnknownTableException;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -31,6 +33,15 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 public class SchemaMutationsSerializer implements IVersionedSerializer<Collection<Mutation>>
 {
     public static final SchemaMutationsSerializer instance = new SchemaMutationsSerializer();
+
+    private static final Mutation.MutationSerializer deserializer =
+        new Mutation.MutationSerializer(new PartitionUpdate.PartitionUpdateSerializer(SchemaMutationsSerializer::getTable));
+
+    private static TableMetadata getTable(TableId id) throws UnknownTableException
+    {
+        return id.equals(SchemaKeyspace.HiddenColumns.id) ? SchemaKeyspace.HiddenColumns
+                                                          : Schema.instance.getExistingTableMetadata(id);
+    }
 
     @Override
     public void serialize(Collection<Mutation> schema, DataOutputPlus out, int version) throws IOException
@@ -47,7 +58,11 @@ public class SchemaMutationsSerializer implements IVersionedSerializer<Collectio
         Collection<Mutation> schema = new ArrayList<>(count);
 
         for (int i = 0; i < count; i++)
-            schema.add(Mutation.serializer.deserialize(in, version));
+        {
+            Mutation mutation = deserializer.deserialize(in, version).without(SchemaKeyspace.HiddenColumns.id);
+            if (mutation != null)
+                schema.add(mutation);
+        }
 
         return schema;
     }
