@@ -841,7 +841,7 @@ public final class SortedRead
 
     private SortedReadCommand withOrder(NodeList list, SortedReadCommand command)
     {
-        SortedReadCommand ordered = order.slots() == 0 ? command : command.withOrder(order, mayRefuse(list));
+        SortedReadCommand ordered = order.slots() == 0 ? command : command.withOrder(order.forReplica(list.node, list.bounds), mayRefuse(list));
         return wantsTotal && list.passed == null ? ordered.withTotal() : ordered;
     }
 

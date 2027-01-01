@@ -17,11 +17,15 @@ package org.apache.cassandra.service.reads.sorted;
 
 import java.io.IOException;
 import java.util.Comparator;
+import java.util.List;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.IndexMetadata;
 
 /**
@@ -48,6 +52,15 @@ public interface SortedOrder
     default Comparator<SortedPlace> comparator()
     {
         return SortedPlace.comparator(false);
+    }
+
+    /**
+     * @param ranges of the rows that the node is asked for
+     * @return the order for the request to this node, which can have more of what the index has found out on the node
+     */
+    default SortedOrder forReplica(InetAddressAndPort node, List<AbstractBounds<PartitionPosition>> ranges)
+    {
+        return this;
     }
 
     /**
