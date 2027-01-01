@@ -78,9 +78,9 @@ final class JsonScoredEntries extends BatchedEntries
      * @param limit how many entries are wanted, about
      */
     JsonScoredEntries(ColumnFamilyStore cfs, JsonIndexGroup group, JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges,
-                      @Nullable SortedPlace after, int limit, RepeatableWork work)
+                      @Nullable SortedPlace after, int limit, long nowInSec, RepeatableWork work)
     {
-        super(cfs, group, expression, ranges, SortedPlace.comparator(false), after, limit, ConditionChoice.Read.RANKED, work);
+        super(cfs, group, expression, ranges, SortedPlace.comparator(false), after, limit, ConditionChoice.Read.RANKED, nowInSec, work);
         this.ranked = expression.rankedText();
         this.columnsOfPlace = group.index.columnsOfTexts(expression.query().sort().search());
         this.repeatable = work;
@@ -156,7 +156,7 @@ final class JsonScoredEntries extends BatchedEntries
         if (!hasDocument)
             return;
         // a document that has expired since the query began counts, as it does for all entries
-        SortedPlace place = expression.place(key, current, 0, work);
+        SortedPlace place = expression.place(key, current, timeOfPlace(), work);
         if (place != null && (after == null || order.compare(place, after) > 0))
             all.add(new Found(place, source, row, timestamp));
     }

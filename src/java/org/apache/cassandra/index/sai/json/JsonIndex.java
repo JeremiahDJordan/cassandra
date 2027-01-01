@@ -110,6 +110,7 @@ import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
@@ -309,7 +310,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
      */
     FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable String place, SearchLimit work) throws IOException
     {
-        return conditions(filter, view, place, Collections.emptyList(), null, 0, work);
+        return conditions(filter, view, place, Collections.emptyList(), null, 0, FBUtilities.nowInSeconds(), work);
     }
 
     /**
@@ -317,13 +318,13 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
      * @param read as for {@link DividedRows}
      * @param wanted as for {@link DividedRows}
      */
-    FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable String place, Collection<String> columnsOfPlace, @Nullable ConditionChoice.Read read, int wanted, SearchLimit work) throws IOException
+    FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable String place, Collection<String> columnsOfPlace, @Nullable ConditionChoice.Read read, int wanted, long nowInSec, SearchLimit work) throws IOException
     {
         filter = withWays(filter, view, work);
         FilterConditions conditions = new FilterConditions(filter, setOfPatternPaths, documents.areMerged() ? this : null, work);
-        boolean canBeExpired = documents.areMerged() && view.canHaveExpired();
+        boolean canBeExpired = documents.areMerged() && view.canHaveExpired(nowInSec);
         if (canBeExpired)
-            conditions.conditions.replaceAll(condition -> condition.orExpiring(textPaths()));
+            conditions.conditions.replaceAll(condition -> condition.orExpired(textPaths(), nowInSec, work));
         if (view.dividedRows() != null)
         {
             // another part can have a value there that has expired
@@ -895,11 +896,11 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     }
 
     @Override
-    public SortedEntries sortedEntries(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after, int limit, SearchLimit work)
+    public SortedEntries sortedEntries(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after, int limit, long nowInSec, SearchLimit work)
     {
         if (expression.query().sort().search() != null)
-            return new JsonScoredEntries(baseCfs, group, expression, ranges, after, limit, new RepeatableWork(work));
-        return new JsonSortedEntries(baseCfs, group, expression, ranges, after, limit, work);
+            return new JsonScoredEntries(baseCfs, group, expression, ranges, after, limit, nowInSec, new RepeatableWork(work));
+        return new JsonSortedEntries(baseCfs, group, expression, ranges, after, limit, nowInSec, work);
     }
 
     @Override

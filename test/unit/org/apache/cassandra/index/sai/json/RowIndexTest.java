@@ -117,6 +117,8 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.CollectionSerializer;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TimeUUID;
@@ -1745,6 +1747,126 @@ public class RowIndexTest extends JsonIndexTester
         try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 1_500_000))
         {
             assertThat(search("{\"sort\": {\"$search\": {\"query\": \"other5\", \"path\": [\"title\", \"body\"]}}}").size()).isEqualTo(1);
+        }
+    }
+
+    /**
+     * The rows have another place in the order than the value that has expired, and some are gone.
+     */
+    @Test
+    public void testSortsByExpiredValues() throws Throwable
+    {
+        for (boolean isDivided : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int, t text, u text)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 't, u'}");
+            execute("INSERT INTO %s (id, a, b, t) VALUES (1, 1, 1, 'red')");
+            execute("INSERT INTO %s (id, a, b, t) VALUES (2, 3, 1, 'red')");
+            execute("INSERT INTO %s (id, b, t) VALUES (3, 1, 'red red')");
+            execute("INSERT INTO %s (id, b, t) VALUES (4, 2, 'red')");
+            if (isDivided)
+                flush();
+            execute("UPDATE %s USING TTL 1 SET a = 2, u = 'red' WHERE id = 3");
+            execute("UPDATE %s USING TTL 1 SET a = 0 WHERE id = 4");
+            execute("INSERT INTO %s (id, a, b, t) VALUES (5, 2, 1, 'red') USING TTL 1");
+            execute("INSERT INTO %s (id, a, b, t) VALUES (6, 2, 1, 'red') USING TTL 1");
+            if (isDivided)
+                flush();
+            execute("UPDATE %s SET c = 1 WHERE id = 6");
+            Thread.sleep(2500);
+            beforeAndAfterFlush(() -> {
+                assertSorted("{\"sort\": {\"a\": 1}}", Set.of(3, 4, 6), Set.of(1), Set.of(2));
+                assertSorted("{\"sort\": {\"a\": -1}}", Set.of(2), Set.of(1), Set.of(3, 4, 6));
+                assertSorted("{\"filter\": {\"b\": 1}, \"sort\": {\"a\": 1}}", Set.of(3), Set.of(1), Set.of(2));
+                assertSorted("{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"a\": 1}}", Set.of(3, 4, 6));
+                assertSorted("{\"sort\": {\"b\": -1, \"a\": 1}}", Set.of(4), Set.of(3), Set.of(1), Set.of(2), Set.of(6));
+                assertSorted("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": [\"t\", \"u\"]}}, \"filter\": {\"b\": 1, \"a\": {\"$exists\": false}}}", Set.of(3));
+            });
+        }
+    }
+
+    /**
+     * @param groups the rows with each place, which are in no order among themselves
+     */
+    private void assertSorted(String search, Set<?>... groups) throws Throwable
+    {
+        long now = FBUtilities.nowInSeconds();
+        assertSorted(now, search, groups);
+        // some hours after the values have expired
+        assertSorted(now + 20_000, search, groups);
+    }
+
+    private void assertSorted(long nowInSec, String search, Set<?>... groups) throws Throwable
+    {
+        for (int limit : new int[]{ 1, 3, 100 })
+        {
+            List<Integer> found = new ArrayList<>();
+            for (UntypedResultSet.Row row : executeLocalSearch(new QueryState(ClientState.forInternalCalls(), Long.MIN_VALUE, nowInSec), "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT " + limit, search))
+                found.add(row.getInt("id"));
+            int next = 0;
+            for (Set<?> group : groups)
+            {
+                int end = Math.min(limit, next + group.size());
+                assertThat(found.size()).as(search).isGreaterThanOrEqualTo(end);
+                assertThat(group.containsAll(found.subList(next, end))).as("%s: %s", search, found).isTrue();
+                next = end;
+            }
+            assertThat(found).as(search).hasSize(next).doesNotHaveDuplicates();
+        }
+    }
+
+    @Test
+    public void testSortsWithDefaultTtl() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int) WITH default_time_to_live = 3");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 500; id++)
+            execute("INSERT INTO %s (id, a) VALUES (?, ?)", id, id);
+        flush();
+        execute("UPDATE %s USING TTL 0 SET b = 1 WHERE id = 7");
+        for (int id = 500; id < 520; id++)
+            execute("INSERT INTO %s (id, a) VALUES (?, ?) USING TTL 1000", id, id);
+        Thread.sleep(4500);
+        beforeAndAfterFlush(() -> {
+            assertRows(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 2", "{\"sort\": {\"a\": 1}}"), row(7), row(500));
+            assertRows(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 2", "{\"sort\": {\"a\": -1}}"), row(519), row(518));
+            assertSorted(FBUtilities.nowInSeconds() + 20_000, "{\"sort\": {\"a\": 1}}", Set.of(7));
+        });
+    }
+
+    /**
+     * The others are found, and that one at most where it is.
+     */
+    @Test
+    public void testExpiryBetweenTwoPages() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int direction : new int[]{ 1, -1 })
+        {
+            for (int id = 0; id < 20; id++)
+                execute("INSERT INTO %s (id, a, b) VALUES (?, ?, 1)", id, id);
+            execute("UPDATE %s USING TTL 5 SET a = 10 WHERE id = 10");
+            List<Integer> found = new ArrayList<>();
+            for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '{\"sort\": {\"a\": " + direction + "}}') LIMIT 100", 3))
+            {
+                if (found.size() == 3)
+                    Thread.sleep(6500);
+                found.add(row.getInt("id"));
+            }
+            List<Integer> expected = new ArrayList<>();
+            for (int id = 0; id < 20; id++)
+            {
+                if (id != 10)
+                    expected.add(direction > 0 ? expected.size() : 0, id);
+            }
+            // without a value it comes after the others in descending order, and before the first page in ascending order
+            if (direction < 0)
+                expected.add(10);
+            assertThat(found).isEqualTo(expected);
         }
     }
 

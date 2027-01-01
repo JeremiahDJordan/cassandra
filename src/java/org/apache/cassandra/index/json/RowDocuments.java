@@ -321,6 +321,8 @@ final class RowDocuments implements DocumentSource
 
     private final class Document implements RowDocument
     {
+        private static final long NEVER = Long.MAX_VALUE;
+
         private final DecoratedKey key;
         private final Row row;
         private final List<ColumnData> data;
@@ -440,13 +442,17 @@ final class RowDocuments implements DocumentSource
                 document.addDeletion("");
             if (row.primaryKeyLivenessInfo().isEmpty() && !hasValue())
                 document.setNoValue();
+            long ofRow = expiry();
+            if (ofRow != NEVER)
+                document.addExpiry("", ofRow);
             for (ColumnData ofColumn : data)
             {
                 String name = ofColumn.column().name.toString();
                 if (isIndexed(ofColumn.column()) && hasDeletion(ofColumn, values.get(name)))
                     document.addDeletion(EscapedPaths.join(List.of(name)));
-                if (isIndexed(ofColumn.column()) && canExpire(ofColumn))
-                    document.addExpiring(EscapedPaths.join(List.of(name)));
+                long expiry = isIndexed(ofColumn.column()) ? firstExpiry(ofColumn) : NEVER;
+                if (expiry < ofRow)
+                    document.addExpiry(EscapedPaths.join(List.of(name)), expiry);
                 if (columns().withUserTypes.contains(name) && hasUnknownFields(ofColumn))
                     document.setNotWhole();
             }
@@ -477,16 +483,40 @@ final class RowDocuments implements DocumentSource
             return false;
         }
 
-        private boolean canExpire(ColumnData ofColumn)
+        /**
+         * @return when nothing of it is there any more
+         */
+        private long expiry()
         {
-            if (!(ofColumn instanceof ComplexColumnData))
-                return ((Cell<?>) ofColumn).isExpiring();
-            for (Cell<?> cell : (ComplexColumnData) ofColumn)
+            LivenessInfo liveness = row.primaryKeyLivenessInfo();
+            long last = liveness.isEmpty() ? 0 : liveness.isExpiring() ? liveness.localExpirationTime() : NEVER;
+            for (ColumnData ofColumn : data)
             {
-                if (cell.isExpiring())
-                    return true;
+                for (Cell<?> cell : cells(ofColumn))
+                    last = Math.max(last, cell.isTombstone() ? 0 : expiry(cell));
             }
-            return false;
+            return last == 0 ? NEVER : last;
+        }
+
+        /**
+         * @return when the first cell isn't there any more
+         */
+        private long firstExpiry(ColumnData ofColumn)
+        {
+            long first = NEVER;
+            for (Cell<?> cell : cells(ofColumn))
+                first = Math.min(first, expiry(cell));
+            return first;
+        }
+
+        private long expiry(Cell<?> cell)
+        {
+            return cell.isExpiring() ? cell.localDeletionTime() : NEVER;
+        }
+
+        private Iterable<Cell<?>> cells(ColumnData ofColumn)
+        {
+            return ofColumn instanceof ComplexColumnData ? (ComplexColumnData) ofColumn : List.of((Cell<?>) ofColumn);
         }
 
         /**

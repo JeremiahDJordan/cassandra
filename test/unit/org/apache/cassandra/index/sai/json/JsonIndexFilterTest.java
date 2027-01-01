@@ -64,6 +64,7 @@ import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.TextDocument;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -473,7 +474,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
     private Set<String> entries(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, Set<String> accepted) throws Exception
     {
         Set<String> ids = new TreeSet<>();
-        try (SortedEntries entries = index().sortedEntries(expression, ranges, null, MAX_ROWS, steps -> {}))
+        try (SortedEntries entries = index().sortedEntries(expression, ranges, null, MAX_ROWS, FBUtilities.nowInSeconds(), steps -> {}))
         {
             for (SortedEntries.Entry entry = entries.next(); entry != null; entry = entries.next())
             {

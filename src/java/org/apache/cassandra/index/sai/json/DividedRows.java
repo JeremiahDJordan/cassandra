@@ -1359,6 +1359,55 @@ final class DividedRows
     }
 
     /**
+     * Gives one document of each row that may match and has a part with an expired value, unless all of its parts have expired as a whole.
+     *
+     * @param columns with the values that give the place
+     */
+    void forEachExpired(Collection<String> columns, long nowInSec, RowConsumer consumer) throws IOException
+    {
+        // other parts can be left of a row whose part with the value is gone
+        SegmentCondition isGoneSoon = SegmentCondition.intersection(List.of(hasValue(columns), SegmentCondition.isGone(nowInSec, false, work)), work);
+        SegmentCondition expired = SegmentCondition.union(List.of(SegmentCondition.hasExpired(columns, nowInSec, work), isGoneSoon));
+        List<SegmentCondition> gone = List.of(SegmentCondition.isGone(nowInSec, true, work));
+        try
+        {
+            for (int source = 0; source < sources.size(); source++)
+            {
+                IntArrayList rows = candidates != null ? matching(source, expired, candidates[source]) : matching(source, expired, 0);
+                if (rows == null)
+                    throw new FilterTooLargeException("The rows with expired values take too much memory");
+                int[] all = rows.toArray();
+                for (int start = 0; start < all.length; start += LOOKUPS_AT_ONCE)
+                    acceptUnlessGone(source, Arrays.copyOfRange(all, start, Math.min(all.length, start + LOOKUPS_AT_ONCE)), gone, consumer);
+            }
+        }
+        finally
+        {
+            work.release(temporary);
+        }
+    }
+
+    private void acceptUnlessGone(int source, int[] rows, List<SegmentCondition> gone, RowConsumer consumer) throws IOException
+    {
+        // a shard can have several versions of a row
+        Map<RowKey, Integer> keys = new LinkedHashMap<>();
+        for (int row : rows)
+            keys.put(sources.get(source).rowKey(row), row);
+        int[][] parts = locate(new ArrayList<>(keys.keySet()), new BitSet(), new BitSet());
+        BitSet[] gonePart = matchingParts(parts, gone)[0];
+        int key = 0;
+        for (int row : keys.values())
+        {
+            boolean isLeft = false;
+            for (int other = 0; other < parts.length; other++)
+                isLeft |= parts[other][key] >= 0 && !gonePart[other].get(key);
+            if (isLeft)
+                acceptOnce(source, row, consumer);
+            key++;
+        }
+    }
+
+    /**
      * @return {@code null} for all candidates, if nobody knows which of them
      */
     @Nullable

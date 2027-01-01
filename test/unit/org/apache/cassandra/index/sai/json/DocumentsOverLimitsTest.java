@@ -50,6 +50,7 @@ import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -196,7 +197,7 @@ public class DocumentsOverLimitsTest extends JsonSAITester
             expression = expression.withRankedText(RankedText.of(query, ofTable.statistics(query, null, null, new PageLimit(Long.MAX_VALUE, 0)), false));
             for (boolean isWhole : new boolean[]{ false, true })
             {
-                try (SortedEntries entries = ofTable.sortedEntries(expression, List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), null, 100, new PageLimit(Long.MAX_VALUE, 0)))
+                try (SortedEntries entries = ofTable.sortedEntries(expression, List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), null, 100, FBUtilities.nowInSeconds(), new PageLimit(Long.MAX_VALUE, 0)))
                 {
                     writeUnchecked("k3", isWhole ? "{\"title\": \"red\", \"n\": 1}" : overLimit("\"title\": \"red\", \"n\": 1"));
                     List<String> ids = new ArrayList<>();
@@ -223,7 +224,7 @@ public class DocumentsOverLimitsTest extends JsonSAITester
         TextQuery query = expression.query().sort().search();
         expression = expression.withRankedText(RankedText.of(query, ofTable.statistics(query, null, null, new PageLimit(Long.MAX_VALUE, 0)), false));
         AtomicLong steps = new AtomicLong();
-        try (SortedEntries entries = ofTable.sortedEntries(expression, List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), null, 100, steps::addAndGet))
+        try (SortedEntries entries = ofTable.sortedEntries(expression, List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), null, 100, FBUtilities.nowInSeconds(), steps::addAndGet))
         {
             assertThat(entries.next()).isNotNull();
         }
@@ -390,7 +391,7 @@ public class DocumentsOverLimitsTest extends JsonSAITester
     {
         JsonIndex ofTable = (JsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
         return ofTable.sortedEntries(ofTable.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes(expression)),
-                                     List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), null, 100, work);
+                                     List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), null, 100, FBUtilities.nowInSeconds(), work);
     }
 
     @Test
