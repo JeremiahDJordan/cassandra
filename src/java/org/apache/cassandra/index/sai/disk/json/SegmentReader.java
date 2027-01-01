@@ -1058,6 +1058,7 @@ public final class SegmentReader implements Closeable
         private final int bits;
         private final int bitsOfPlace;
         private int[] found = new int[0];
+        private byte[] bytes = new byte[0];
         /** The rows with the path and their ranks, or {@code null} if there is a number for each row, or all rows have the same value. */
         @Nullable
         private final RowList list;
@@ -1170,6 +1171,11 @@ public final class SegmentReader implements Closeable
                 rank = list == null ? 1 : list.contains(row, readAhead) ? 1 + list.number() : 0;
             else
                 rank = (int) PackedNumbers.read(input, entry.column, row, bits);
+            return checked(row, rank);
+        }
+
+        private int checked(int row, int rank)
+        {
             if (rank > values)
                 throw damaged(list == null ? ranks : SegmentReader.this.rows, "Row " + row + " has the value " + rank + " of " + values);
             return rank;
@@ -1192,23 +1198,46 @@ public final class SegmentReader implements Closeable
             boolean isInColumn = isInColumn();
             boolean askForList = list != null && size > 1 && isAsking();
             int pages = 0;
-            long lastPage = -1;
-            for (int i = 0; i < size; i++)
+            for (int i = 0; i < size; )
             {
                 if (i >= asked && (isInColumn && isSlow || askForList))
                 {
                     asked = Math.max(i + 1, askForRanks(rows, i, size));
                     startAsked();
                 }
-                long page = PageAware.pageStart(placeOf(rows[i]));
-                boolean isTimed = isInColumn && !isSlow && page != lastPage && pages++ % PAGES_FOR_ONE_TIMED == 0;
-                lastPage = page;
-                long started = isTimed ? nanoTime() : 0;
-                found[i] = rank(rows[i], !askForList);
-                if (isTimed)
-                    isSlow = SegmentReader.isSlow(started);
+                if (!isInColumn)
+                {
+                    found[i] = rank(rows[i], !askForList);
+                    i++;
+                    continue;
+                }
+                long end = PageAware.pageStart(placeOf(rows[i])) + PageAware.PAGE_SIZE;
+                int next = i + 1;
+                while (next < (isSlow ? Math.min(asked, size) : size) && placeOf(rows[next]) < end)
+                    next++;
+                boolean isTimed = !isSlow && pages++ % PAGES_FOR_ONE_TIMED == 0;
+                readRanks(rows, i, next, isTimed);
+                i = next;
             }
             return found;
+        }
+
+        /**
+         * Reads the ranks of rows in one page together, as a seek for each would take longer than the rest of a test.
+         */
+        private void readRanks(int[] rows, int from, int to, boolean isTimed) throws IOException
+        {
+            long start = placeOf(rows[from]);
+            int length = (int) (placeOf(rows[to - 1]) - start) + Long.BYTES;
+            if (bytes.length < length)
+                bytes = new byte[PageAware.PAGE_SIZE + Long.BYTES];
+            long started = isTimed ? nanoTime() : 0;
+            input.seek(start);
+            input.readFully(bytes, 0, length);
+            if (isTimed)
+                isSlow = SegmentReader.isSlow(started);
+            for (int i = from; i < to; i++)
+                found[i] = checked(rows[i], (int) PackedNumbers.read(bytes, (int) (placeOf(rows[i]) - start), rows[i], bits));
         }
 
         private long placeOf(int row)
