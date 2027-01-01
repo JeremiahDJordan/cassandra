@@ -35,8 +35,10 @@ import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
@@ -69,18 +71,23 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.metrics.TableMetrics;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.reads.AlwaysSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.DataResolver;
+import org.apache.cassandra.service.reads.NeverSpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.ReadTrackingTransformation;
+import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
 
+import static java.util.concurrent.TimeUnit.MICROSECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.apache.cassandra.utils.MonotonicClock.Global.preciseTime;
 
@@ -130,6 +137,12 @@ public final class SortedRead
         private int contacted;
         /** One for each contact, in the same order. The first one sends the rows with its hits, as it is the nearest. */
         private final List<NodeList> lists;
+        /** One more than are needed, asked because others are slow. It takes the place of one that hasn't answered when it has. */
+        @Nullable
+        private NodeList extra;
+        /** That of the list, and after an answer that wasn't needed the next one to ask. */
+        @Nullable
+        private Replica extraReplica;
         /** {@code null} until a row was listed, as most of the ranges of a large ring have none in the page. */
         @Nullable
         private Progress progress;
@@ -182,6 +195,10 @@ public final class SortedRead
         private boolean isAsked;
         /** How many hits the last request wanted. */
         private int asked;
+        /** For the rows of the open request, which the page can't use for others. */
+        private long rowBytes;
+        /** Those that it was asked for as one more replica than are needed. They aren't among its ranges. */
+        private final List<TokenRange> extraRanges = new ArrayList<>();
 
         private NodeList(InetAddressAndPort node)
         {
@@ -198,10 +215,18 @@ public final class SortedRead
             return index < 0 ? null : ranges.get(index);
         }
 
+        private boolean hasAnswered()
+        {
+            return passed != null || isComplete;
+        }
+
         private void add(TokenRange range)
         {
-            ranges.add(range);
-            bounds.add(range.bounds());
+            int place = 0;
+            while (place < ranges.size() && ranges.get(place).position < range.position)
+                place++;
+            ranges.add(place, range);
+            bounds.add(place, range.bounds());
         }
 
         private void remove(TokenRange range)
@@ -327,6 +352,9 @@ public final class SortedRead
     private final Dispatcher.RequestTime requestTime;
     private final QueryInfoTracker.ReadTracker readTracker;
     private final SortedReadRequests requests;
+    /** When spare replicas are asked beside the slow ones, {@link Long#MAX_VALUE} for never. */
+    private long retryTime;
+    private boolean hasRetried;
     private final int digestVersion;
     private final int maxDifferences = CassandraRelevantProperties.SORTED_READS_MAX_READS_OF_DIFFERENCES.getInt();
     private final InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
@@ -365,6 +393,7 @@ public final class SortedRead
         this.requestTime = requestTime;
         this.readTracker = readTracker;
         this.requests = new SortedReadRequests(query, requestTime, requestTime.computeDeadline(query.getTimeout(NANOSECONDS)));
+        this.retryTime = areNamed ? retryTime() : Long.MAX_VALUE;
         this.digestVersion = digestVersion(plan);
         for (SortedReadPlan.Range range : plan.ranges)
             ranges.add(new TokenRange(ranges.size(), range));
@@ -389,10 +418,13 @@ public final class SortedRead
                 if (!requestHits() && !waitsForRows())
                     break;
                 runLocal();
-                SortedReadRequests.Request answer = requests.next();
-                if (answer == null)
-                    throw timeout();
-                handle(answer);
+                SortedReadRequests.Request answer = requests.next(retryTime);
+                if (answer != null)
+                    handle(answer);
+                else if (retryTime != Long.MAX_VALUE)
+                    retrySlowLists();
+                else
+                    throw timeoutOfPage();
             }
             checkReplicas();
         }
@@ -647,7 +679,6 @@ public final class SortedRead
 
         boolean isWaiting = false;
         List<NodeList> behind = new ArrayList<>();
-        int senders = 0;
         for (NodeList list : lists)
         {
             if (list.isComplete || list.passed != null && needed != null && PLACES.compare(list.passed, needed) >= 0)
@@ -656,19 +687,28 @@ public final class SortedRead
             if (list.isAsked)
                 continue;
             behind.add(list);
-            senders += sendsRows(list) ? 1 : 0;
         }
+        request(behind);
+        return isWaiting;
+    }
+
+    private void request(List<NodeList> behind)
+    {
         if (behind.isEmpty())
-            return isWaiting;
+            return;
 
         Tracing.trace("Requesting the next hits of a sorted read from {} replicas", behind.size());
+        int senders = 0;
+        for (NodeList list : behind)
+            senders += sendsRows(list) ? 1 : 0;
         long bytesOfList = Math.max(0, rowBytesLeft) / Math.max(1, senders);
         for (NodeList list : behind)
         {
             list.isAsked = true;
-            send(new HitsRequest(list, hitsCommand(list, sendsRows(list) ? bytesOfList : 0)));
+            HitsRequest request = new HitsRequest(list, hitsCommand(list, sendsRows(list) ? bytesOfList : 0));
+            list.rowBytes = list.node.equals(self) ? 0 : request.command.maxRowBytes();
+            send(request);
         }
-        return true;
     }
 
     private int rowsUntil(SortedPlace place)
@@ -685,10 +725,16 @@ public final class SortedRead
     {
         for (TokenRange range : list.ranges)
         {
-            if (range.lists.get(0) == list)
+            if (sendsRows(range, list))
                 return true;
         }
         return false;
+    }
+
+    private static boolean sendsRows(TokenRange range, NodeList list)
+    {
+        NodeList first = range.lists.get(0);
+        return first == list || range.extra == list && !first.hasAnswered();
     }
 
     private SortedReadCommand hitsCommand(NodeList list, long maxRowBytes)
@@ -704,7 +750,7 @@ public final class SortedRead
         {
             TokenRange range = list.ranges.get(i);
             needsDigests |= range.lists.size() > 1;
-            withRows.set(i, range.lists.get(0) == list);
+            withRows.set(i, sendsRows(range, list));
         }
         int digestVersion = needsDigests ? this.digestVersion : 0;
 
@@ -807,14 +853,15 @@ public final class SortedRead
     private void handle(SortedReadRequests.Request answer)
     {
         SortedReadResponse response = answer.response();
-        if (!answer.node.equals(self))
-            rowBytesLeft += answer.command.maxRowBytes();
         if (response != null)
             rowsLeftOut += response.rowsLeftOut;
         if (answer instanceof HitsRequest)
         {
             NodeList list = ((HitsRequest) answer).list;
+            releaseRowBytes(list);
             list.isAsked = false;
+            if (!list.hasAnswered())
+                countFirst(list, response != null && (response.isLast || !response.hits.isEmpty()));
             // all its ranges have other replicas now
             if (!lists.contains(list))
                 return;
@@ -827,10 +874,176 @@ public final class SortedRead
         }
 
         RowsRequest rows = (RowsRequest) answer;
+        if (!rows.node.equals(self))
+            rowBytesLeft += rows.command.maxRowBytes();
         if (response == null || response.rows.isEmpty())
             replace(answer, rangesOf(rows.candidates));
         else
             add(rows, response);
+    }
+
+    private void releaseRowBytes(NodeList list)
+    {
+        rowBytesLeft += list.rowBytes;
+        list.rowBytes = 0;
+    }
+
+    /**
+     * @return when the other reads of the table ask one more replica, by its option {@code speculative_retry}
+     */
+    private long retryTime()
+    {
+        ColumnFamilyStore cfs = Keyspace.openAndGetStore(query.metadata());
+        SpeculativeRetryPolicy policy = query.metadata().params.speculativeRetry;
+        if (policy.equals(NeverSpeculativeRetryPolicy.INSTANCE) || consistency == ConsistencyLevel.EACH_QUORUM)
+            return Long.MAX_VALUE;
+        if (policy.equals(AlwaysSpeculativeRetryPolicy.INSTANCE))
+            return requestTime.startedAtNanos();
+        long latency = MICROSECONDS.toNanos(cfs.sampleReadLatencyMicros);
+        // a request of the client can need several of these reads
+        long time = preciseTime.now() + latency;
+        return latency > query.getTimeout(NANOSECONDS) || time > requestTime.clientDeadline() || time >= requests.deadline ? Long.MAX_VALUE : time;
+    }
+
+    /**
+     * Asks one more replica for each range that lacks the first hits of a node. The first answers count, whichever they are.
+     */
+    private void retrySlowLists()
+    {
+        retryTime = Long.MAX_VALUE;
+        boolean lacksReplicas = false;
+        Map<InetAddressAndPort, NodeList> spares = new LinkedHashMap<>();
+        for (TokenRange range : ranges)
+        {
+            if (slowList(range) == null)
+                continue;
+            Replica spare = nextSpare(range);
+            if (spare == null)
+            {
+                lacksReplicas = true;
+                continue;
+            }
+            Tracing.trace("Reading {} also from {}, as {} is slow", range.bounds(), spare, slowList(range).node);
+            NodeList list = spares.computeIfAbsent(spare.endpoint(), NodeList::new);
+            list.add(range);
+            range.extra = list;
+            range.extraReplica = spare;
+            // the rows of only one of the two are kept
+            if (sendsRows(range, list))
+                releaseRowBytes(range.lists.get(0));
+        }
+
+        requests.letFinish();
+        request(new ArrayList<>(spares.values()));
+        for (NodeList list : spares.values())
+        {
+            list.extraRanges.addAll(list.ranges);
+            list.ranges.clear();
+            list.bounds.clear();
+        }
+        TableMetrics metric = Keyspace.openAndGetStore(query.metadata()).metric;
+        hasRetried = !spares.isEmpty();
+        if (hasRetried)
+            metric.speculativeRetries.inc();
+        else if (lacksReplicas && consistency != ConsistencyLevel.ALL)
+            metric.speculativeInsufficientReplicas.inc();
+    }
+
+    /**
+     * @return the first list of a range that has no hits yet, or {@code null}
+     */
+    @Nullable
+    private static NodeList slowList(TokenRange range)
+    {
+        for (NodeList list : range.lists)
+        {
+            if (!list.hasAnswered())
+                return list;
+        }
+        return null;
+    }
+
+    /**
+     * Gives a list that has sent its first answer a place in the ranges that still lack one. If it has failed, it gives
+     * its places to the extra lists.
+     */
+    private void countFirst(NodeList answered, boolean isUsable)
+    {
+        for (TokenRange range : answered.extraRanges)
+        {
+            if (range.extra != answered)
+                continue;
+            range.extra = null;
+            NodeList slow = isUsable ? slowList(range) : null;
+            if (slow != null)
+            {
+                Replica replica = range.contacts.get(range.lists.indexOf(slow));
+                replaceList(range, slow, answered, range.extraReplica);
+                slow.extraRanges.add(range);
+                range.extra = slow;
+                range.extraReplica = replica;
+            }
+            else if (!isUsable)
+            {
+                range.extraReplica = null;
+            }
+        }
+        answered.extraRanges.clear();
+        if (isUsable)
+            return;
+
+        for (TokenRange range : new ArrayList<>(answered.ranges))
+        {
+            if (range.extra == null)
+                continue;
+            range.extra.extraRanges.remove(range);
+            replaceList(range, answered, range.extra, range.extraReplica);
+            range.extra = null;
+            range.extraReplica = null;
+        }
+    }
+
+    /**
+     * Gives the place of a list, which has no hits yet, to that of another replica.
+     */
+    private void replaceList(TokenRange range, NodeList from, NodeList to, Replica replica)
+    {
+        int position = range.lists.indexOf(from);
+        from.remove(range);
+        if (from.ranges.isEmpty())
+            lists.remove(from);
+        to.add(range);
+        lists.add(to);
+        range.lists.set(position, to);
+        List<Replica> contacts = new ArrayList<>(range.contacts);
+        contacts.set(position, replica);
+        range.contacts = contacts;
+        readTracker.onReplicaPlan(replicaPlan(range));
+    }
+
+    private ReadTimeoutException timeoutOfPage()
+    {
+        if (hasRetried)
+            Keyspace.openAndGetStore(query.metadata()).metric.speculativeFailedRetries.inc();
+        return timeout();
+    }
+
+    /**
+     * @return a replica that hasn't given hits for the range, or {@code null} if there is none
+     */
+    @Nullable
+    private Replica nextSpare(TokenRange range)
+    {
+        if (range.extraReplica != null)
+        {
+            Replica extra = range.extraReplica;
+            range.extra = null;
+            range.extraReplica = null;
+            return extra;
+        }
+        // each datacenter has its own quorum, so a replica of another one can't stand in
+        List<Replica> candidates = range.plan.replicas.candidates;
+        return consistency == ConsistencyLevel.EACH_QUORUM || range.contacted == candidates.size() ? null : candidates.get(range.contacted++);
     }
 
     private static List<TokenRange> rangesOf(List<Candidate> candidates)
@@ -1118,11 +1331,9 @@ public final class SortedRead
      */
     private boolean replace(TokenRange range, InetAddressAndPort node)
     {
-        // each datacenter has its own quorum, so a replica of another one can't stand in
-        List<Replica> all = range.plan.replicas.candidates;
-        if (consistency == ConsistencyLevel.EACH_QUORUM || range.contacted == all.size())
+        Replica spare = nextSpare(range);
+        if (spare == null)
             return false;
-        Replica spare = all.get(range.contacted++);
 
         Tracing.trace("Reading {} from {} instead of {}", range.bounds(), spare, node);
         List<Replica> contacts = new ArrayList<>(range.contacts);

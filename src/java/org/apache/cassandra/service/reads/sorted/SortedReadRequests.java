@@ -194,14 +194,15 @@ final class SortedReadRequests
     }
 
     /**
-     * @return the next answer, or {@code null} if there is none until the deadline
+     * @param end of the wait if that is before the deadline
+     * @return the next answer, or {@code null} if there is none until then
      */
     @Nullable
-    Request next()
+    Request next(long end)
     {
         try
         {
-            Request answer = answers.poll(Math.max(0, deadline - preciseTime.now()), NANOSECONDS);
+            Request answer = answers.poll(Math.max(0, Math.min(deadline, end) - preciseTime.now()), NANOSECONDS);
             open.remove(answer);
             return answer;
         }
@@ -231,6 +232,14 @@ final class SortedReadRequests
             if (nodes.add(request.node))
                 MessagingService.instance().send(Message.out(Verb.SORTED_READ_STOP, new SortedReadStop(page)), request.node);
         }
+        open.clear();
+    }
+
+    /**
+     * The open requests aren't stopped any more, so that the latency of slow nodes counts as in other reads.
+     */
+    void letFinish()
+    {
         open.clear();
     }
 
