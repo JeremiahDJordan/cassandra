@@ -1074,6 +1074,28 @@ public final class SegmentCondition
     }
 
     /**
+     * @param texts the analyzed paths of the index
+     * @return for a condition that a row doesn't have a value, or that depends on all elements of one, that it matches or has something in the columns that can expire; otherwise this one
+     */
+    public SegmentCondition orExpiring(@Nullable TextPaths texts)
+    {
+        return replaced(condition -> {
+            Set<String> columns = condition.kind == Kind.NOT || condition.needsWholeValue ? condition.columns(texts) : null;
+            if (columns == null || columns.isEmpty())
+                return condition;
+            List<SegmentCondition> any = new ArrayList<>(columns.size() + 1);
+            any.add(condition);
+            for (String column : columns)
+            {
+                SegmentCondition canExpire = new SegmentCondition(Kind.ANY_OF, column);
+                canExpire.addKey(column, SegmentKeys.DELETION, SegmentKeys.CAN_EXPIRE);
+                any.add(canExpire);
+            }
+            return union(any).notExact();
+        });
+    }
+
+    /**
      * @param other gives another condition for one without members, or the same
      */
     private SegmentCondition replaced(UnaryOperator<SegmentCondition> other)
