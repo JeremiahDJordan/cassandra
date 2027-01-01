@@ -500,6 +500,10 @@ extends InMemoryBaseTrie<T> implements DeletionAwareTrie<T, D>
                 abortMutation();
                 throw t;
             }
+            finally
+            {
+                releaseCursors();
+            }
         }
 
         /// Modify this trie to apply the given deletion branch. This has the same effect as applying a deletion-aware
@@ -530,6 +534,18 @@ extends InMemoryBaseTrie<T> implements DeletionAwareTrie<T, D>
                 abortMutation();
                 throw t;
             }
+            finally
+            {
+                releaseCursors();
+            }
+        }
+
+        /// Clears the references to the cursors of the mutation, because the mutator can be kept for a long time.
+        private void releaseCursors()
+        {
+            mutationCursor = null;
+            deletionMutator.mutationCursor = null;
+            deleter.mutationCursor = null;
         }
 
         /// Get the bytes of the key in the deletion branch. This will not include the portion of the trie path leading

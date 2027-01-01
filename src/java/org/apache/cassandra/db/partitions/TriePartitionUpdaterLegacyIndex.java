@@ -52,8 +52,8 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
     private TableMetadata metadata;
     /// When a tombstone boundary opens a range, we store the position here to report a range tombstone when it closes.
     ///
-    /// Cleared to null when the range is closed. Since all ranges must be closed, this cannot retain a reference at the
-    /// end of a mutation.
+    /// Cleared to null when the range is closed, and at the end of a mutation, as an existing range that the mutation
+    /// covers in part isn't walked to its end.
     private ClusteringBound<byte[]> rangeTombstoneOpenPosition;
     /// The depth at which we saw the root of the current partition. Used to obtain clustering keys of modified rows.
     private int currentPartitionDepth;
@@ -82,6 +82,13 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
         this.indexer = indexer;
         this.rangeTombstoneOpenPosition = null;
         assert indexer != UpdateTransaction.NO_OP;
+    }
+
+    /// Clears what belongs to the last write, because the updater is kept with the memtable.
+    public void releaseIndexContext()
+    {
+        this.indexer = null;
+        this.rangeTombstoneOpenPosition = null;
     }
 
     @Override

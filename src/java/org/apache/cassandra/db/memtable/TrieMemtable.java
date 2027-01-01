@@ -831,6 +831,8 @@ public class TrieMemtable extends AbstractShardedMemtable
             }
             finally
             {
+                if (legacyIndexUpdater != null)
+                    legacyIndexUpdater.releaseIndexContext();
                 writeLock.unlock();
             }
             return updater.colUpdateTimeDelta;
