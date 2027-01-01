@@ -32,6 +32,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import org.junit.After;
 import org.junit.BeforeClass;
@@ -340,7 +341,7 @@ public class MemorySegmentTest
     }
 
     /**
-     * Each value of a range takes a walk to it, which costs far more than its rows.
+     * Each value of a range takes a walk to it, which costs far more than its rows. With many values the rows are tested, and only those that other conditions leave.
      */
     @Test
     public void testStepsOfARangeInMemory() throws Exception
@@ -350,8 +351,13 @@ public class MemorySegmentTest
             memory.add(ByteBufferUtil.bytes("{\"id\":" + row + ",\"group\":" + row % 10 + '}'));
         MemorySearch.Shard shard = new MemorySearch.Shard(memory, rows(3000));
         long[] steps = { 0 };
-        assertEquals(2000, shard.rows(List.of(SegmentCondition.range("id", value("0"), true, value("2000"), false)), false, spent -> steps[0] += spent).size());
-        assertThat(steps[0]).isGreaterThan(2000 * 50);
+        assertEquals(100, shard.rows(List.of(SegmentCondition.range("id", value("0"), true, value("100"), false)), false, spent -> steps[0] += spent).size());
+        assertThat(steps[0]).isBetween(100 * 50L, 10_000L);
+        SegmentCondition wide = SegmentCondition.range("id", value("0"), true, value("2000"), false);
+        assertArrayEquals(IntStream.range(0, 2000).toArray(), shard.rows(List.of(wide), false, spent -> {}).toArray());
+        steps[0] = 0;
+        assertArrayEquals(new int[]{ 5 }, shard.rows(List.of(wide, SegmentCondition.anyOf("id", number(5), number(2500))), false, spent -> steps[0] += spent).toArray());
+        assertThat(steps[0]).isLessThan(20_000);
         steps[0] = 0;
         assertEquals(1500, shard.rows(List.of(SegmentCondition.range("group", value("0"), true, value("5"), false)), false, spent -> steps[0] += spent).size());
         assertThat(steps[0]).isBetween(1500L, 10_000L);
