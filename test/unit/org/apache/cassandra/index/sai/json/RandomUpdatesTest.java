@@ -53,6 +53,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class RandomUpdatesTest extends JsonIndexTester
 {
     private static final int ROWS = 60;
+    /** Of writes. The last one is that of a whole row. */
+    private static final int KINDS = 16;
     private static final long NANOS = 40_000_000_000L;
 
     private final Map<String, Predicate<UntypedResultSet.Row>> filters = new LinkedHashMap<>();
@@ -162,7 +164,9 @@ public class RandomUpdatesTest extends JsonIndexTester
             case 9: return update + "f = " + text(someNumbers(random)) + where + id;
             case 10: return "DELETE FROM %s" + using + where + id;
             case 11: return "DELETE a, s FROM %s" + using + where + id;
-            case 12: return "INSERT INTO %s (id, a) VALUES (" + id + ", " + value + ')' + using;
+            case 12: return update + "v = " + (random.nextInt(3) == 0 ? "null" : "[1, " + random.nextInt(3) + ']') + where + id;
+            case 13: return "DELETE b, t FROM %s" + using + where + id;
+            case 14: return "INSERT INTO %s (id, a) VALUES (" + id + ", " + value + ')' + using;
             default: return "INSERT INTO %s (id, a, b, s, f, m, t, u) VALUES (" + id + ", " + value + ", " + numberOrNull(random) + ", " + text(someNumbers(random)) + ", " + text(someNumbers(random)) + ", {'x': 1}, "
                             + quoted(words(random)) + ", " + quoted(words(random)) + ')' + using;
         }
@@ -191,7 +195,7 @@ public class RandomUpdatesTest extends JsonIndexTester
     private void check(long seed) throws Throwable
     {
         Random random = new Random(seed);
-        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, s set<int>, f frozen<set<int>>, m map<text, int>, t text, u text)");
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, s set<int>, f frozen<set<int>>, m map<text, int>, t text, u text, v vector<float, 2>)");
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 't, u'}");
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[random.nextInt(3)];
@@ -200,17 +204,20 @@ public class RandomUpdatesTest extends JsonIndexTester
         boolean isInOrder = random.nextBoolean();
         long time = 1000;
         int expiringPart = random.nextInt(4) == 0 ? random.nextInt(6) : -1;
+        boolean expiresLater = random.nextBoolean();
+        // most rows have a few values then, and lose the last one by a deletion or as it expires
+        boolean isSparse = random.nextInt(3) == 0;
         for (int part = 0; part < 6; part++)
         {
             time += isInOrder ? 1 + random.nextInt(2) : 0;
             // many parts have only some columns
-            int first = random.nextInt(14);
-            int kinds = part == 0 ? 14 : 1 + random.nextInt(4);
+            int first = random.nextInt(KINDS);
+            int kinds = part == 0 ? KINDS : 1 + random.nextInt(4);
             for (int i = 10 + random.nextInt(ROWS); i > 0; i--)
             {
-                String write = part == 0 && random.nextInt(4) > 0 ? write(random, 13, time) : write(random, (first + random.nextInt(kinds)) % 14, isInOrder ? time : 1000 + random.nextInt(4));
-                if (part == expiringPart && !write.startsWith("DELETE") && random.nextBoolean())
-                    write = write.replace("USING TIMESTAMP", "USING TTL 1 AND TIMESTAMP");
+                String write = part == 0 && !isSparse && random.nextInt(4) > 0 ? write(random, KINDS - 1, time) : write(random, (first + random.nextInt(kinds)) % KINDS, isInOrder ? time : 1000 + random.nextInt(4));
+                if (!write.startsWith("DELETE") && (part == expiringPart || expiresLater) && random.nextBoolean())
+                    write = write.replace("USING TIMESTAMP", "USING TTL " + (part == expiringPart ? 1 : 10_000) + " AND TIMESTAMP");
                 writes.add(write);
                 execute(write);
             }
@@ -228,7 +235,7 @@ public class RandomUpdatesTest extends JsonIndexTester
             if (part == expiringPart && !expiresInMemory)
                 waitForExpiry();
             check(random, writes, seed);
-            if (random.nextInt(12) == 0)
+            if (random.nextInt(5) == 0)
             {
                 compact();
                 writes.add("-- compact");
