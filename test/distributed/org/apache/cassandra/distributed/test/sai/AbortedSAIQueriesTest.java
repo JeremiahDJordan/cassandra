@@ -181,7 +181,7 @@ public class AbortedSAIQueriesTest extends TestBaseImpl
         delayScoredResultRetriever(true);
         assertAborted("SELECT * FROM %s.%s ORDER BY a BM25 OF '1' LIMIT 100",
                       "1 operations timed out in the last ",
-                      quote("WHERE a BM25 ? LIMIT 100"),
+                      quote("ORDER BY a BM25 OF ? LIMIT 100"),
                       "SAI slow query metrics:",
                       "Bm25IndexScan");
     }
