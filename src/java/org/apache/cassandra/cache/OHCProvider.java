@@ -20,6 +20,9 @@ package org.apache.cassandra.cache;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Iterator;
+import java.util.concurrent.locks.Lock;
+
+import com.google.common.util.concurrent.Striped;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.TypeSizes;
@@ -48,6 +51,7 @@ public class OHCProvider implements CacheProvider<RowCacheKey, IRowCacheEntry>
     private static class OHCacheAdapter implements ICache<RowCacheKey, IRowCacheEntry>
     {
         private final OHCache<RowCacheKey, IRowCacheEntry> ohCache;
+        private final Striped<Lock> locks = Striped.lazyWeakLock(DatabaseDescriptor.getConcurrentWriters() * 1024);
 
         public OHCacheAdapter(OHCache<RowCacheKey, IRowCacheEntry> ohCache)
         {
@@ -76,7 +80,17 @@ public class OHCProvider implements CacheProvider<RowCacheKey, IRowCacheEntry>
 
         public boolean replace(RowCacheKey key, IRowCacheEntry old, IRowCacheEntry value)
         {
-            return ohCache.addOrReplace(key, old, value);
+            // addOrReplace adds the value if the key is absent, for example after a write invalidated the partition
+            Lock lock = locks.get(key);
+            lock.lock();
+            try
+            {
+                return old.equals(ohCache.get(key)) && ohCache.addOrReplace(key, old, value);
+            }
+            finally
+            {
+                lock.unlock();
+            }
         }
 
         public IRowCacheEntry get(RowCacheKey key)
@@ -86,7 +100,16 @@ public class OHCProvider implements CacheProvider<RowCacheKey, IRowCacheEntry>
 
         public void remove(RowCacheKey key)
         {
-            ohCache.remove(key);
+            Lock lock = locks.get(key);
+            lock.lock();
+            try
+            {
+                ohCache.remove(key);
+            }
+            finally
+            {
+                lock.unlock();
+            }
         }
 
         public int size()
@@ -101,6 +124,14 @@ public class OHCProvider implements CacheProvider<RowCacheKey, IRowCacheEntry>
 
         public void clear()
         {
+            ohCache.clear();
+            // A replace that had found its entry before the clear can still add the value: wait for it, and clear again
+            for (int i = 0; i < locks.size(); i++)
+            {
+                Lock lock = locks.getAt(i);
+                lock.lock();
+                lock.unlock();
+            }
             ohCache.clear();
         }
 

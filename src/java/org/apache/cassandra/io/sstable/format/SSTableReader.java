@@ -34,6 +34,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledFuture;
@@ -51,6 +52,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.RateLimiter;
+import com.google.common.util.concurrent.Runnables;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -232,6 +234,7 @@ public abstract class SSTableReader extends SSTable implements SelfRefCounted<SS
         return syncExecutor;
     }
     private static final RateLimiter meterSyncThrottle = RateLimiter.create(100.0);
+    private static volatile boolean meterSyncStopped;
 
     public abstract boolean hasIndex();
 
@@ -909,7 +912,7 @@ public abstract class SSTableReader extends SSTable implements SelfRefCounted<SS
         File filterFile = descriptor.fileFor(Component.FILTER);
         try (DataOutputStreamPlus stream = new FileOutputStreamPlus(filterFile))
         {
-            filter.getSerializer().serialize(filter, stream);
+            filter.getSerializer().serialize(filter, stream, descriptor.version.hasOldBfFormat());
             stream.flush();
         }
         catch (IOException e)
@@ -2589,6 +2592,15 @@ public abstract class SSTableReader extends SSTable implements SelfRefCounted<SS
     }
 
     /**
+     * @return true if a global reference exists for a physical sstable in one of the given directories, that is until
+     * all its readers are released and, if it is obsolete, its files deleted.
+     */
+    public static boolean hasGlobalReference(Collection<File> directories)
+    {
+        return GlobalTidy.exists(directories);
+    }
+
+    /**
      * One instance per SSTableReader we create.
      *
      * We can create many InstanceTidiers (one for every time we reopen an sstable with MOVED_START for example),
@@ -2779,7 +2791,7 @@ public abstract class SSTableReader extends SSTable implements SelfRefCounted<SS
             {
                 public void run()
                 {
-                    if (obsoletion == null)
+                    if (obsoletion == null && !meterSyncStopped)
                     {
                         meterSyncThrottle.acquire();
                         SystemKeyspace.persistSSTableReadMeter(desc.ksname, desc.cfname, desc.id, readMeter);
@@ -2915,6 +2927,16 @@ public abstract class SSTableReader extends SSTable implements SelfRefCounted<SS
         public static boolean exists(Descriptor descriptor)
         {
             return lookup.containsKey(descriptor);
+        }
+
+        static boolean exists(Collection<File> directories)
+        {
+            for (Descriptor descriptor : lookup.keySet())
+            {
+                if (directories.contains(descriptor.directory))
+                    return true;
+            }
+            return false;
         }
 
         private static boolean hasTidier(Descriptor descriptor)
@@ -3160,6 +3182,33 @@ public abstract class SSTableReader extends SSTable implements SelfRefCounted<SS
             throw new RuntimeException(newDescriptor + " is corrupt, can't import", t);
         }
         return reader;
+    }
+
+    /**
+     * Stops the writes of the read meters to the system.sstable_activity tables: no sync or removal of an obsolete
+     * sstable's row starts afterwards. Waits for a sync already running on the sync executor.
+     */
+    public static void stopReadMeterSync(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException
+    {
+        meterSyncStopped = true;
+        if (syncExecutor == null)
+            return;
+        try
+        {
+            syncExecutor.submit(Runnables.doNothing()).get(timeout, unit);
+        }
+        catch (ExecutionException e)
+        {
+            throw new AssertionError(e);
+        }
+    }
+
+    /**
+     * Whether the read meters are no longer written to system.sstable_activity, see {@link #stopReadMeterSync}.
+     */
+    public static boolean isReadMeterSyncStopped()
+    {
+        return meterSyncStopped;
     }
 
     public static void shutdownBlocking(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException

@@ -23,6 +23,8 @@ import java.util.Collection;
 import java.util.List;
 import java.util.function.UnaryOperator;
 
+import javax.annotation.Nullable;
+
 import com.google.common.base.Joiner;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -215,11 +217,12 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
 
         if (context.needShortReadProtection())
         {
-            DataLimits.Counter singleResultCounter = command.createLimitedCounter(false);
+            DataLimits.Counter singleResultCounter = command.createLimitedCounter(false).countingFullRowSize();
             return ShortReadProtection.extend(originalResponse,
                                               command,
                                               new ShortReadPartitionsProtection(command,
                                                                                 context.replicas.get(i),
+                                                                                originalResponse,
                                                                                 () -> responses.clearUnsafe(i),
                                                                                 singleResultCounter,
                                                                                 context.mergedResultCounter(),
@@ -262,25 +265,29 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         //      is no replica divergence, only rows in the partition being evalutated will be cached (then released
         //      when the partition is consumed).
         //   3) After a "complete" row is materialized, it must pass the row filter supplied by the original query
-        //      before it counts against the limit.
+        //      before it counts against the limit. If this "pre-count" filter causes a short read, additional rows
+        //      will be fetched from the first-phase iterator.
+        // The first phase doesn't apply its merged result counter, which would count rows that the second phase filters
+        // out; replica filtering protection counts in it the rows that the second phase returns as they are, as the
+        // second phase's counter counts them (see ReplicaFilteringProtection.CompleteRows).
 
-        // We need separate contexts, as each context has his own counter
         ResolveContext firstPhaseContext = new ResolveContext(replicas);
-        ResolveContext secondPhaseContext = new ResolveContext(replicas);
         ReplicaFilteringProtection<E> rfp = new ReplicaFilteringProtection<>(replicaPlan().keyspace(),
                                                                              command,
                                                                              replicaPlan().consistencyLevel(),
                                                                              queryStartNanoTime,
-                                                                             firstPhaseContext.replicas,
+                                                                             replicas,
+                                                                             firstPhaseContext.mergedResultCounter,
                                                                              DatabaseDescriptor.getCachedReplicaRowsWarnThreshold(),
                                                                              DatabaseDescriptor.getCachedReplicaRowsFailThreshold());
 
         PartitionIterator firstPhasePartitions = resolveInternal(firstPhaseContext,
                                                                  rfp.mergeController(),
                                                                  i -> shortReadProtectedResponse(i, firstPhaseContext),
-                                                                 UnaryOperator.identity(),
+                                                                 null,
                                                                  QueryInfoTracker.ReadTracker.NOOP);
 
+        ResolveContext secondPhaseContext = new ResolveContext(replicas);
         PartitionIterator completedPartitions = resolveWithReadRepair(secondPhaseContext,
                                                                       i -> rfp.queryProtectedPartitions(firstPhasePartitions, i),
                                                                       preCountFilterForReplicaFilteringProtection(),
@@ -303,7 +310,7 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
     private PartitionIterator resolveInternal(ResolveContext context,
                                               UnfilteredPartitionIterators.MergeListener mergeListener,
                                               ResponseProvider responseProvider,
-                                              UnaryOperator<PartitionIterator> preCountFilter,
+                                              @Nullable UnaryOperator<PartitionIterator> preCountFilter,
                                               QueryInfoTracker.ReadTracker resolveReadTracker)
     {
         int count = context.replicas.size();
@@ -332,7 +339,9 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
         }
         Filter filter = new Filter(command.nowInSec(), command.metadata().enforceStrictLiveness());
         FilteredPartitions filtered = FilteredPartitions.filter(merged, filter);
-        PartitionIterator counted = Transformation.apply(preCountFilter.apply(filtered), context.mergedResultCounter);
+        PartitionIterator counted = preCountFilter == null
+                                    ? filtered
+                                    : Transformation.apply(preCountFilter.apply(filtered), context.mergedResultCounter);
         return Transformation.apply(counted, new EmptyPartitionsDiscarder());
     }
 

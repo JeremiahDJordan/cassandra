@@ -46,6 +46,7 @@ import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.monitoring.Monitorable;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PurgeFunction;
@@ -365,6 +366,12 @@ public abstract class ReadCommand extends AbstractReadQuery
     public abstract UnfilteredPartitionIterator queryStorage(ColumnFamilyStore cfs, ReadExecutionController executionController);
 
     /**
+     * Lowers the oldest unrepaired tombstone of the controller to the min local deletion time of the memtable data and
+     * unrepaired sstables that may hold the data this command reads.
+     */
+    protected abstract void updateMinOldestUnrepairedTombstone(ColumnFamilyStore cfs, ReadExecutionController executionController);
+
+    /**
      * Whether the underlying {@code ClusteringIndexFilter} is reversed or not.
      *
      * @return whether the underlying {@code ClusteringIndexFilter} is reversed or not.
@@ -474,6 +481,11 @@ public abstract class ReadCommand extends AbstractReadQuery
         // Prepare the monitorable execution info, which will be null if it's deferred to the index
         ReadCommandExecutionInfo executionInfo = setupExecutionInfo(searcher);
 
+        // Searchers lower the controller's value as they read the base table through it. It starts from the sources
+        // of the queried partition or range, for searchers that read the base table another way
+        if (null != searcher && cfs.onlyPurgeRepairedTombstones())
+            updateMinOldestUnrepairedTombstone(cfs, executionController);
+
         var storageTarget = (null == searcher) ? queryStorage(cfs, executionController)
                                                : searchStorage(searcher, executionController);
 
@@ -502,6 +514,14 @@ public abstract class ReadCommand extends AbstractReadQuery
              */
             iterator = filter.filter(iterator, nowInSec());
 
+            // GROUP BY limits can read a row that they don't return, RTBoundCloser needs to know about it
+            RTBoundCloser.LastReadRow lastReadRow = null;
+            if (limits().isGroupByLimit())
+            {
+                lastReadRow = new RTBoundCloser.LastReadRow();
+                iterator = Transformation.apply(iterator, lastReadRow);
+            }
+
             // apply the limits/row counter; this transformation is stopping and would close the iterator as soon
             // as the count is observed; if that happens in the middle of an open RT, its end bound will not be included.
             // If tracking repaired data, the counter is needed for overreading repaired data, otherwise we can
@@ -522,7 +542,7 @@ public abstract class ReadCommand extends AbstractReadQuery
             }
 
             // because of the above, we need to append an artifical end bound if the source iterator was stopped short by a counter.
-            iterator = RTBoundCloser.close(iterator);
+            iterator = RTBoundCloser.close(iterator, lastReadRow);
 
             if (executionInfo != null)
                 iterator = executionInfo.countReturned(iterator, nowInSec());
@@ -841,6 +861,51 @@ public abstract class ReadCommand extends AbstractReadQuery
 
     public abstract Verb verb();
 
+    /**
+     * The part of a response's data that its digest covers.
+     */
+    UnfilteredPartitionIterator digestedData(UnfilteredPartitionIterator data)
+    {
+        return data;
+    }
+
+    /**
+     * The column filter for the sources of this read. A source drops the cells of the fetched but not queried columns
+     * that are older than its row's liveness info when that info can't expire (see
+     * DeserializationHelper#dropsOlderNotQueriedCells). When a newer liveness info of another source supersedes
+     * it and isn't live, whether the row exists depends on those cells, so the sources keep them when one of them may
+     * hold a liveness info that isn't live at this read's time: one that holds data with a TTL and expired or deleted
+     * data, as seen before the read opens them: a concurrent write of a liveness info that has already expired when it
+     * arrives can be missed. A read that tracks repaired data always keeps them, so that its repaired data digest
+     * doesn't depend on its unrepaired sources. That doesn't apply to a table that enforces strict liveness, whose rows
+     * are dead without a live liveness info.
+     * <p>
+     * A replica only knows its own data: when its liveness info without TTL, superseded or not by a live one with a
+     * TTL, made a source drop cells, or a read by name stopped at its live liveness info without reading older sources,
+     * and another replica has a newer liveness info with a TTL that has expired, the coordinator reconciles the row
+     * without those cells, as in Apache Cassandra.
+     */
+    ColumnFilter sourceColumnFilter(ColumnFamilyStore.ViewFragment view, ReadExecutionController controller)
+    {
+        ColumnFilter filter = columnFilter();
+        if (filter.allFetchedColumnsAreQueried() || metadata().enforceStrictLiveness())
+            return filter;
+        if (controller.isTrackingRepairedStatus())
+            return filter.withOlderNotQueriedCellsKept();
+
+        for (Memtable memtable : view.memtables)
+        {
+            if (memtable.hasExpiringData() && memtable.getMinLocalDeletionTime() <= nowInSec())
+                return filter.withOlderNotQueriedCellsKept();
+        }
+        for (SSTableReader sstable : view.sstables)
+        {
+            if (sstable.getMaxTTL() > LivenessInfo.NO_TTL && sstable.getMinLocalDeletionTime() <= nowInSec())
+                return filter.withOlderNotQueriedCellsKept();
+        }
+        return filter;
+    }
+
     // Skip purgeable tombstones. We do this because it's safe to do (post-merge of the memtable and sstable at least), it
     // can save us some bandwith, and avoid making us throw a TombstoneOverwhelmingException for purgeable tombstones (which
     // are to some extend an artefact of compaction lagging behind and hence counting them is somewhat unintuitive).
@@ -855,6 +920,13 @@ public abstract class ReadCommand extends AbstractReadQuery
                 super(nowInSec(), cfs.gcBefore(nowInSec()), controller.oldestUnrepairedTombstone(),
                       cfs.onlyPurgeRepairedTombstones(),
                       iterator.metadata().enforceStrictLiveness());
+            }
+
+            // Index searches, and writes to the memtables the read opened, lower the controller's value after this is created
+            @Override
+            protected int oldestUnrepairedTombstone()
+            {
+                return controller.oldestUnrepairedTombstone();
             }
 
             protected LongPredicate getPurgeEvaluator()

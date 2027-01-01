@@ -426,7 +426,18 @@ public class NodeProbe implements AutoCloseable
 
     public void relocateSSTables(int jobs, String keyspace, String[] cfnames) throws IOException, ExecutionException, InterruptedException
     {
-        ssProxy.relocateSSTables(jobs, keyspace, cfnames);
+        switch (ssProxy.relocateSSTables(jobs, keyspace, cfnames))
+        {
+            case 1:
+                // not a failure, as this is also the status of tables without anything to relocate, such as those of a
+                // keyspace without replicas on the node
+                output.out.println("Aborted relocating sstables for at least one table in keyspace " + keyspace + ", check server logs for more information.");
+                break;
+            case 2:
+                failed = true;
+                output.out.println("Failed marking some sstables compacting in keyspace " + keyspace + ", check server logs for more information");
+                break;
+        }
     }
 
     /**

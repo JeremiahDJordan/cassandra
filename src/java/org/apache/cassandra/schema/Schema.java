@@ -62,6 +62,7 @@ import org.apache.cassandra.nodes.virtual.NodeConstants;
 import org.apache.cassandra.schema.KeyspaceMetadata.KeyspaceDiff;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.schema.SchemaTransformation.SchemaTransformationResult;
+import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.service.PendingRangeCalculatorService;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.Pair;
@@ -720,6 +721,8 @@ public class Schema implements SchemaProvider
             delta.views.created.forEach(v -> createView(keyspace, v));
 
             // update tables and views
+            delta.tables.altered.forEach(diff -> maybeInvalidateRowCache(diff.before, diff.after));
+            delta.views.altered.forEach(diff -> maybeInvalidateRowCache(diff.before.metadata, diff.after.metadata));
             delta.tables.altered.forEach(diff -> alterTable(keyspace, diff.after));
             delta.views.altered.forEach(diff -> alterView(keyspace, diff.after));
 
@@ -811,6 +814,16 @@ public class Schema implements SchemaProvider
         SchemaDiagnostics.tableCreating(this, view.metadata);
         keyspace.initCf(tableMetadataRefCache.getTableMetadataRef(view.metadata.id), true);
         SchemaDiagnostics.tableCreated(this, view.metadata);
+    }
+
+    /**
+     * Writes don't invalidate cached partitions while the table caches no rows, and a partition isn't cached again with
+     * more rows while it is in the cache.
+     */
+    private static void maybeInvalidateRowCache(TableMetadata before, TableMetadata after)
+    {
+        if (before.params.caching.rowsPerPartitionToCache() != after.params.caching.rowsPerPartitionToCache())
+            CacheService.instance.invalidateRowCacheForCf(after);
     }
 
     private void alterTable(Keyspace keyspace, TableMetadata updated)

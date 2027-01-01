@@ -1848,6 +1848,28 @@ public class CollectionsTest extends CQLTester
     }
 
     @Test
+    public void testSubSelectionsStartingAtTheSameElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, s set<int> static, m map<int, text>, PRIMARY KEY (k, c))");
+
+        execute("INSERT INTO %s (k, c, s, m) VALUES (0, 0, {1, 2, 3}, {1: 'a', 2: 'b', 3: 'c'})");
+
+        beforeAndAfterFlush(() -> {
+            for (String where : new String[]{ "k = 0", "k = 0 AND c = 0" })
+            {
+                assertRows(execute("SELECT s[1], s[1..2], m[1], m[1..2] FROM %s WHERE " + where),
+                           row(1, set(1, 2), "a", map(1, "a", 2, "b")));
+                assertRows(execute("SELECT s[1..2], s[1], m[1..2], m[1] FROM %s WHERE " + where),
+                           row(set(1, 2), 1, map(1, "a", 2, "b"), "a"));
+                assertRows(execute("SELECT s[1..2], s[1..3], m[1..2], m[1..3] FROM %s WHERE " + where),
+                           row(set(1, 2), set(1, 2, 3), map(1, "a", 2, "b"), map(1, "a", 2, "b", 3, "c")));
+                assertRows(execute("SELECT s[1], s[1..], m[..1], m[..2] FROM %s WHERE " + where),
+                           row(1, set(1, 2, 3), map(1, "a"), map(1, "a", 2, "b")));
+            }
+        });
+    }
+
+    @Test
     public void testNestedAccessWithNestedMap() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY, m map<float, frozen<map<int, text>>>)");
@@ -2105,5 +2127,33 @@ public class CollectionsTest extends CQLTester
         assertRows(execute("SELECT c[..'t2'] FROM %s"), row(set("t1", "t2")));
         assertRows(execute("SELECT c['t3'..] FROM %s"), row(set("t3", "t4")));
         assertRows(execute("SELECT c[..'t5'] FROM %s"), row(set("t1", "t2", "t3", "t4")));
+    }
+
+    @Test
+    public void testNamesStartingWithNonAsciiCharacter() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, \"\u00e9s\" set<int> static, v int, m map<int, int>, \"\u00e9m\" map<int, int>, PRIMARY KEY (k, c))");
+
+        execute("INSERT INTO %s (k, c, \"\u00e9s\", v, m, \"\u00e9m\") VALUES (0, 0, {1, 2}, 0, {1 : 1}, {1 : 1, 2 : 2})");
+        flush();
+        execute("INSERT INTO %s (k, c, \"\u00e9s\", v, \"\u00e9m\") VALUES (0, 0, {3}, 1, {3 : 3})");
+
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT \"\u00e9s\", v, m, \"\u00e9m\" FROM %s WHERE k = 0"),
+                                             row(set(3), 1, map(1, 1), map(3, 3))));
+
+        compact();
+        assertRows(execute("SELECT \"\u00e9s\", v, m, \"\u00e9m\" FROM %s WHERE k = 0"),
+                   row(set(3), 1, map(1, 1), map(3, 3)));
+    }
+
+    /**
+     * Clients keep the metadata of a prepared SELECT *, so the order of its columns must not change between versions.
+     */
+    @Test
+    public void testWildcardOrderWithNamesStartingWithNonAsciiCharacter() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, z int, m map<int, int>, \"\u00e9i\" int, \"\u00e9m\" map<int, int>)");
+
+        assertColumnNames(execute("SELECT * FROM %s"), "k", "\u00e9i", "a", "m", "z", "\u00e9m");
     }
 }

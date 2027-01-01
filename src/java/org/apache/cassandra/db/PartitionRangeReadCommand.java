@@ -288,6 +288,19 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
         metric.rangeRequests.inc();
     }
 
+    @Override
+    protected void updateMinOldestUnrepairedTombstone(ColumnFamilyStore cfs, ReadExecutionController controller)
+    {
+        ColumnFamilyStore.ViewFragment view = cfs.select(View.selectLive(dataRange().keyRange()));
+        for (Memtable memtable : view.memtables)
+            controller.updateMinOldestUnrepairedTombstone(memtable.getMinLocalDeletionTime());
+        for (SSTableReader sstable : view.sstables)
+        {
+            if (!sstable.isRepaired())
+                controller.updateMinOldestUnrepairedTombstone(sstable.getMinLocalDeletionTime());
+        }
+    }
+
     public UnfilteredPartitionIterator queryStorage(final ColumnFamilyStore cfs, ReadExecutionController controller)
     {
         ColumnFamilyStore.ViewFragment view = cfs.select(View.selectLive(dataRange().keyRange()));
@@ -297,23 +310,24 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
         InputCollector<UnfilteredPartitionIterator> inputCollector = iteratorsForRange(view, controller);
         try
         {
-            // avoid iterating over the memtable if we purge all tombstones
+            // reads of tables that only purge repaired tombstones follow the memtables' min local deletion time
             boolean useMinLocalDeletionTime = cfs.onlyPurgeRepairedTombstones();
+            ColumnFilter sourceColumnFilter = sourceColumnFilter(view, controller);
 
             for (Memtable memtable : view.memtables)
             {
                 @SuppressWarnings("resource") // We close on exception and on closing the result returned by this method
-                Memtable.MemtableUnfilteredPartitionIterator iter = memtable.makePartitionIterator(columnFilter(), dataRange());
-                if (useMinLocalDeletionTime)
-                    controller.updateMinOldestUnrepairedTombstone(iter.getMinLocalDeletionTime());
+                Memtable.MemtableUnfilteredPartitionIterator iter = memtable.makePartitionIterator(sourceColumnFilter, dataRange());
                 inputCollector.addMemtableIterator(RTBoundValidator.validate(iter, RTBoundValidator.Stage.MEMTABLE, false));
+                if (useMinLocalDeletionTime)
+                    controller.updateMinOldestUnrepairedTombstone(memtable);
             }
 
             SSTableReadsListener readCountUpdater = newReadCountUpdater();
             for (SSTableReader sstable : view.sstables)
             {
                 @SuppressWarnings("resource") // We close on exception and on closing the result returned by this method
-                UnfilteredPartitionIterator iter = sstable.getScanner(columnFilter(), dataRange(), readCountUpdater);
+                UnfilteredPartitionIterator iter = sstable.getScanner(sourceColumnFilter, dataRange(), readCountUpdater);
                 inputCollector.addSSTableIterator(sstable, RTBoundValidator.validate(iter, RTBoundValidator.Stage.SSTABLE, false));
 
                 if (!sstable.isRepaired())
@@ -359,6 +373,10 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
 
     private UnfilteredPartitionIterator checkCacheFilter(UnfilteredPartitionIterator iter, final ColumnFamilyStore cfs)
     {
+        // The purge takes its bound from the scanned sources, which a partition cached later may not match
+        if (cfs.onlyPurgeRepairedTombstones())
+            return iter;
+
         class CacheFilter extends Transformation<BaseRowIterator<?>>
         {
             @Override

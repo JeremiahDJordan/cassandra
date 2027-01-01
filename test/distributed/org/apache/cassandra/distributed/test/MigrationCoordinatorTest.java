@@ -20,6 +20,7 @@ package org.apache.cassandra.distributed.test;
 
 import java.net.InetAddress;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -28,12 +29,15 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInstanceConfig;
 import org.apache.cassandra.distributed.api.TokenSupplier;
 import org.apache.cassandra.distributed.shared.NetworkTopology;
+import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.Schema;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORED_SCHEMA_CHECK_ENDPOINTS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORED_SCHEMA_CHECK_VERSIONS;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 
 public class MigrationCoordinatorTest extends TestBaseImpl
 {
@@ -118,6 +122,33 @@ public class MigrationCoordinatorTest extends TestBaseImpl
             IGNORED_SCHEMA_CHECK_VERSIONS.setString(initialVersion.toString() + ',' + oldVersion);
             System.setProperty("cassandra.consistent.rangemovement", "false");
             cluster.bootstrap(config).startup();
+        }
+    }
+
+    /**
+     * A bootstrapping node pulls the schema again when the response to its first request is lost
+     */
+    @Test
+    public void lostPullResponse() throws Throwable
+    {
+        try (Cluster cluster = Cluster.build(1)
+                                      .withTokenSupplier(TokenSupplier.evenlyDistributedTokens(2))
+                                      .withNodeIdTopology(NetworkTopology.singleDcNetworkTopology(2, "dc0", "rack0"))
+                                      .withConfig(config -> config.with(NETWORK, GOSSIP))
+                                      .start())
+        {
+            cluster.schemaChange("CREATE KEYSPACE ks with replication={'class':'SimpleStrategy', 'replication_factor':1}");
+            AtomicInteger responses = new AtomicInteger();
+            cluster.filters().verbs(Verb.SCHEMA_PULL_RSP.id).from(1).to(2)
+                   .messagesMatching((from, to, message) -> responses.getAndIncrement() == 0)
+                   .drop();
+
+            IInstanceConfig config = cluster.newInstanceConfig();
+            config.set("auto_bootstrap", true);
+            cluster.bootstrap(config).startup();
+
+            Object[][] keyspaces = cluster.get(2).executeInternal("SELECT keyspace_name FROM system_schema.keyspaces WHERE keyspace_name = 'ks'");
+            assertRows(keyspaces, row("ks"));
         }
     }
 }

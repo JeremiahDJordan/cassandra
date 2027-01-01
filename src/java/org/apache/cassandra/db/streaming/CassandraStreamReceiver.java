@@ -20,6 +20,7 @@ package org.apache.cassandra.db.streaming;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
 
@@ -31,15 +32,19 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.ThrottledUnfilteredIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Token;
@@ -48,6 +53,7 @@ import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.streaming.IncomingStream;
+import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.streaming.StreamReceiver;
 import org.apache.cassandra.streaming.StreamSession;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -60,6 +66,14 @@ public class CassandraStreamReceiver implements StreamReceiver
 
     private static final int MAX_ROWS_PER_BATCH = Integer.getInteger("cassandra.repair.mutation_repair_rows_per_batch", 100);
 
+    // the operations whose receiver is a replica of the data, or a pending one, and gets the current writes too;
+    // REGION_DECOMMISSION doesn't tell whether its receiver does
+    private static final Set<StreamOperation> GETS_WRITES_ITSELF = EnumSet.of(StreamOperation.BOOTSTRAP,
+                                                                              StreamOperation.REBUILD,
+                                                                              StreamOperation.DECOMMISSION,
+                                                                              StreamOperation.RELOCATION,
+                                                                              StreamOperation.RESTORE_REPLICA_COUNT);
+
     private final ColumnFamilyStore cfs;
     private final StreamSession session;
 
@@ -68,8 +82,6 @@ public class CassandraStreamReceiver implements StreamReceiver
 
     //  holds references to SSTables received
     protected Collection<SSTableReader> sstables;
-
-    private final boolean requiresWritePath;
 
 
     public CassandraStreamReceiver(ColumnFamilyStore cfs, StreamSession session, int totalFiles)
@@ -80,7 +92,6 @@ public class CassandraStreamReceiver implements StreamReceiver
         // this should be revisited at a later date, so that LifecycleTransaction manages all sstable state changes
         this.txn = LifecycleTransaction.offline(OperationType.STREAM, cfs.metadata);
         this.sstables = new ArrayList<>(totalFiles);
-        this.requiresWritePath = requiresWritePath(cfs);
     }
 
     public static CassandraStreamReceiver fromReceiver(StreamReceiver receiver)
@@ -194,7 +205,35 @@ public class CassandraStreamReceiver implements StreamReceiver
         return hasCDC(cfs) || cfs.streamToMemtable() || (session.streamOperation().requiresViewBuild() && hasViews(cfs));
     }
 
-    private void sendThroughWritePath(ColumnFamilyStore cfs, Collection<SSTableReader> readers) {
+    /**
+     * The given partition of an sstable holding data with a TTL, with stats that say that it may hold such data. Each
+     * partition reports the stats of the whole sstable, whose min TTL counts its data without TTL, so when the sstable
+     * also holds such data, a partition reports no data with a TTL, even one holding only data with a TTL, and the
+     * memtable it is written to would take it as holding none (see
+     * {@link org.apache.cassandra.db.memtable.Memtable#hasExpiringData}). Any TTL is at least 1.
+     */
+    private static UnfilteredRowIterator withExpiringDataStats(UnfilteredRowIterator partition)
+    {
+        EncodingStats stats = partition.stats();
+        if (stats.minTTL != EncodingStats.NO_STATS.minTTL)
+            return partition;
+
+        EncodingStats expiringStats = new EncodingStats(stats.minTimestamp, stats.minLocalDeletionTime, 1);
+        return new WrappingUnfilteredRowIterator(partition)
+        {
+            @Override
+            public EncodingStats stats()
+            {
+                return expiringStats;
+            }
+        };
+    }
+
+    /**
+     * @return false if the table was truncated since the session was created; the rest of the data wasn't applied then
+     */
+    private boolean sendThroughWritePath(ColumnFamilyStore cfs, Collection<SSTableReader> readers)
+    {
         boolean hasCdc = hasCDC(cfs);
         ColumnFilter filter = ColumnFilter.all(cfs.metadata());
         for (SSTableReader reader : readers)
@@ -203,6 +242,7 @@ public class CassandraStreamReceiver implements StreamReceiver
             WriteOptions opts = WriteOptions.forStreaming(
                     session.streamOperation(),
                     hasCdc);
+            boolean hasExpiringData = reader.getMaxTTL() > LivenessInfo.NO_TTL;
             // When doing mutation-based repair we split each partition into smaller batches
             // ({@link Stream MAX_ROWS_PER_BATCH}) to avoid OOMing and generating heap pressure
             try (ISSTableScanner scanner = reader.getScanner();
@@ -215,11 +255,16 @@ public class CassandraStreamReceiver implements StreamReceiver
                     //
                     // If the CFS has CDC, however, these updates need to be written to the CommitLog
                     // so they get archived into the cdc_raw folder
-                    ks.apply(new Mutation(PartitionUpdate.fromIterator(throttledPartitions.next(), filter)),
-                            opts);
+                    UnfilteredRowIterator partition = throttledPartitions.next();
+                    if (hasExpiringData)
+                        partition = withExpiringDataStats(partition);
+                    Mutation mutation = new Mutation(PartitionUpdate.fromIterator(partition, filter));
+                    if (!cfs.runUnlessTruncated(session.createdAtNanos(), () -> ks.apply(mutation, opts)))
+                        return false;
                 }
             }
         }
+        return true;
     }
 
     public synchronized  void finishTransaction()
@@ -230,61 +275,97 @@ public class CassandraStreamReceiver implements StreamReceiver
     @Override
     public void finished()
     {
+        // decided when all files are received, as a view or CDC can be added to the table while they are streamed
         boolean requiresWritePath = requiresWritePath(cfs);
         Collection<SSTableReader> readers = sstables;
+        boolean added;
 
         try (Refs<SSTableReader> refs = Refs.ref(readers))
         {
             if (requiresWritePath)
             {
-                sendThroughWritePath(cfs, readers);
+                added = sendThroughWritePath(cfs, readers);
+                // Without CDC the rows and the view updates, also those in the batchlog, aren't in the commit log. The
+                // table is flushed last: if it has the rows and a view doesn't, a new repair doesn't bring them back.
+                if (added)
+                {
+                    if (cfs.viewManager.hasViews())
+                        SystemKeyspace.forceBlockingFlush(SystemKeyspace.BATCHES);
+                    cfs.viewManager.forceBlockingFlush(ColumnFamilyStore.FlushReason.STREAMS_RECEIVED);
+                    cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.STREAMS_RECEIVED);
+                }
             }
             else
             {
-                finishTransaction();
-
                 // add sstables (this will build secondary indexes too, see CASSANDRA-10130)
                 logger.debug("[Stream #{}] Received {} sstables from {} ({})", session.planId(), readers.size(), session.peer, readers);
-                cfs.addSSTables(readers, OperationType.STREAM);
-
-                //invalidate row and counter cache
-                if (cfs.isRowCacheEnabled() || cfs.metadata().isCounter())
+                try
                 {
-                    List<Bounds<Token>> boundsToInvalidate = new ArrayList<>(readers.size());
-                    readers.forEach(sstable -> boundsToInvalidate.add(new Bounds<Token>(sstable.first.getToken(), sstable.last.getToken())));
-                    Set<Bounds<Token>> nonOverlappingBounds = Bounds.getNonOverlappingBounds(boundsToInvalidate);
-
-                    if (cfs.isRowCacheEnabled())
-                    {
-                        int invalidatedKeys = cfs.invalidateRowCache(nonOverlappingBounds);
-                        if (invalidatedKeys > 0)
-                            logger.debug("[Stream #{}] Invalidated {} row cache entries on table {}.{} after stream " +
-                                         "receive task completed.", session.planId(), invalidatedKeys,
-                                         cfs.keyspace.getName(), cfs.getTableName());
-                    }
-
-                    if (cfs.metadata().isCounter())
-                    {
-                        int invalidatedKeys = cfs.invalidateCounterCache(nonOverlappingBounds);
-                        if (invalidatedKeys > 0)
-                            logger.debug("[Stream #{}] Invalidated {} counter cache entries on table {}.{} after stream " +
-                                         "receive task completed.", session.planId(), invalidatedKeys,
-                                         cfs.keyspace.getName(), cfs.getTableName());
-                    }
+                    added = cfs.addStreamedSSTables(readers, session.createdAtNanos(), this::finishTransaction);
                 }
+                finally
+                {
+                    // also if the build of an index fails, because the sstables are live then
+                    invalidateCaches(readers);
+                }
+            }
+        }
+
+        if (!added)
+            onTruncated();
+    }
+
+    private void invalidateCaches(Collection<SSTableReader> readers)
+    {
+        if (cfs.isRowCacheEnabled() || cfs.metadata().isCounter())
+        {
+            List<Bounds<Token>> boundsToInvalidate = new ArrayList<>(readers.size());
+            readers.forEach(sstable -> boundsToInvalidate.add(new Bounds<Token>(sstable.first.getToken(), sstable.last.getToken())));
+            Set<Bounds<Token>> nonOverlappingBounds = Bounds.getNonOverlappingBounds(boundsToInvalidate);
+
+            if (cfs.isRowCacheEnabled())
+            {
+                int invalidatedKeys = cfs.invalidateRowCache(nonOverlappingBounds);
+                if (invalidatedKeys > 0)
+                    logger.debug("[Stream #{}] Invalidated {} row cache entries on table {}.{} after stream " +
+                                 "receive task completed.", session.planId(), invalidatedKeys,
+                                 cfs.keyspace.getName(), cfs.getTableName());
+            }
+
+            if (cfs.metadata().isCounter())
+            {
+                int invalidatedKeys = cfs.invalidateCounterCache(nonOverlappingBounds);
+                if (invalidatedKeys > 0)
+                    logger.debug("[Stream #{}] Invalidated {} counter cache entries on table {}.{} after stream " +
+                                 "receive task completed.", session.planId(), invalidatedKeys,
+                                 cfs.keyspace.getName(), cfs.getTableName());
             }
         }
     }
 
-    @Override
-    public void cleanup()
+    /**
+     * The table was truncated while its data was streamed. The sources picked the data before that, so it isn't added.
+     * That is all where this node also gets the writes since the truncation itself, as a replica or a pending one. In a
+     * repair or a bulk load the data can have writes that this node misses, so those have to be run again, and so does
+     * any operation if the truncation fails or takes too long, as the older data can still be there then.
+     */
+    private void onTruncated()
     {
-        // We don't keep the streamed sstables since we've applied them manually so we abort the txn and delete
-        // the streamed sstables.
-        if (requiresWritePath)
-        {
-            cfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.STREAMS_RECEIVED);
-            abort();
-        }
+        abort();
+        if (!GETS_WRITES_ITSELF.contains(session.streamOperation()) || !cfs.awaitTruncation(session.createdAtNanos()))
+            throw new RuntimeException(String.format("%s of %s.%s failed, as the table was truncated while its data was streamed. Run it again.",
+                                                     session.streamOperation().getDescription(), cfs.keyspace.getName(), cfs.getTableName()));
+
+        logger.info("[Stream #{}] Discarded the data received from {} for {}.{}, which was truncated since the stream started",
+                    session.planId(), session.peer, cfs.keyspace.getName(), cfs.getTableName());
+    }
+
+    /**
+     * Deletes the streamed sstables, unless the transaction was finished to add them to the table.
+     */
+    @Override
+    public synchronized void cleanup()
+    {
+        txn.close();
     }
 }

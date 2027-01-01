@@ -397,7 +397,7 @@ public class BTreeRow extends AbstractRow
             boolean isShadowed = mayHaveShadowed && activeDeletion.deletes(cell);
             boolean isSkippable = !queriedByUserTester.test(column);
 
-            if (isForDropped || isShadowed || (isSkippable && cell.timestamp() < rowLiveness.timestamp()))
+            if (isForDropped || isShadowed || (isSkippable && DeserializationHelper.dropsOlderNotQueriedCells(filter, rowLiveness) && cell.timestamp() < rowLiveness.timestamp()))
                 return null;
 
             // We should apply the same "optimization" as in Cell.deserialize to avoid discrepances
@@ -554,8 +554,10 @@ public class BTreeRow extends AbstractRow
     @Override
     public int liveDataSize(int nowInSec)
     {
+        // Match Filter's replacement of expired row liveness with EMPTY before pager-side counting.
+        LivenessInfo liveLivenessInfo = primaryKeyLivenessInfo.isLive(nowInSec) ? primaryKeyLivenessInfo : LivenessInfo.EMPTY;
         int dataSize = clustering.dataSize()
-                       + primaryKeyLivenessInfo.dataSize()
+                       + liveLivenessInfo.dataSize()
                        + deletion.dataSize();
 
         return Ints.checkedCast(accumulate((cd, v) -> v + cd.liveDataSize(nowInSec), dataSize));

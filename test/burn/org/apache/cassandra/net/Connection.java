@@ -216,11 +216,11 @@ public class Connection implements InboundMessageCallbacks, OutboundMessageCallb
                     break;
                 case 2:
                     willFail = true;
-                    firstWrite -= (int)id % payload.length;
+                    firstWrite -= 1 + (int)id % payload.length;
                     break;
                 case 3:
                     willFail = true;
-                    remainder = (int)id & 65535;
+                    remainder = 1 + ((int)id & 65535);
                     break;
             }
         }

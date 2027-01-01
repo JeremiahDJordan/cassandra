@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -55,6 +56,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
+import com.google.common.collect.MapMaker;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.FutureCallback;
@@ -227,6 +229,11 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
     private final Map<String, AtomicInteger> inProgressBuilds = Maps.newConcurrentMap();
 
+    /**
+     * The index instances that were removed and unregistered, whose builds no longer count under their name.
+     */
+    private final Set<Index> removedIndexes = Collections.newSetFromMap(new MapMaker().weakKeys().makeMap());
+
     // executes tasks returned by Indexer#addIndexColumn which may require index(es) to be (re)built
     private static final ListeningExecutorService asyncExecutor = MoreExecutors.listeningDecorator(
     new JMXEnabledThreadPoolExecutor(1,
@@ -352,10 +359,18 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
     public synchronized Future<?> addIndex(IndexMetadata indexDef, boolean isNewCF)
     {
-        if (indexes.containsKey(indexDef.name))
-            return reloadIndex(indexDef);
-        else
+        Index registered = indexes.get(indexDef.name);
+        if (registered == null)
             return createIndex(indexDef, isNewCF);
+
+        // the index was dropped and created again with another definition, and this node got both as one schema change
+        if (!registered.getIndexMetadata().equals(indexDef))
+        {
+            removeIndex(indexDef.name);
+            return createIndex(indexDef, isNewCF);
+        }
+
+        return reloadIndex(indexDef);
     }
 
     /**
@@ -610,17 +625,19 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * Performs an asynchronous (re)indexing of the specified SSTables for the specified indexes.
      *
      * @param sstables the SSTables to be (re)indexed
-     * @param indexes the indexes to be (re)built for the specified SSTables
+     * @param allIndexes the indexes to be (re)built for the specified SSTables
      * @param isFullRebuild True if this method is invoked as a full index rebuild, false otherwise
      */
-    private Future<?> buildIndexesAsync(Collection<SSTableReader> sstables, Set<Index> indexes, boolean isFullRebuild)
+    private Future<?> buildIndexesAsync(Collection<SSTableReader> sstables, Set<Index> allIndexes, boolean isFullRebuild)
     {
-        if (indexes.isEmpty())
+        if (allIndexes.isEmpty())
             return CompletableFuture.completedFuture(null);
 
         // Mark all indexes as building: this step must happen first, because if any index can't be marked, the whole
-        // process needs to abort
-        markIndexesBuilding(indexes, isFullRebuild, false);
+        // process needs to abort. Only the marked indexes are built: the others were dropped.
+        Set<Index> indexes = markIndexesBuilding(allIndexes, isFullRebuild, false);
+        if (indexes.isEmpty())
+            return CompletableFuture.completedFuture(null);
 
         // Build indexes in a try/catch, so that any index not marked as either built or failed will be marked as failed:
         final Set<Index> builtIndexes = Sets.newConcurrentHashSet();
@@ -646,6 +663,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         List<ListenableFuture<?>> futures = new ArrayList<>(byType.size());
         byType.forEach((buildingSupport, groupedIndexes) ->
                        {
+                           Set<Memtable> switchedBefore = getSwitchedMemtables(groupedIndexes);
                            List<SecondaryIndexBuilder> builders = buildingSupport.getParallelIndexBuildTasks(baseCfs, groupedIndexes, sstables, isFullRebuild);
                            List<ListenableFuture<?>> builderFutures = builders.stream().map(CompactionManager.instance::submitIndexBuild).collect(Collectors.toList());
                            final SettableFuture build = SettableFuture.create();
@@ -653,9 +671,15 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                            {
                                private void doOnFailure(Throwable t)
                                {
-                                   logAndMarkIndexesFailed(groupedIndexes, t, false);
-                                   unbuiltIndexes.addAll(groupedIndexes);
-                                   build.setException(t);
+                                   try
+                                   {
+                                       logAndMarkIndexesFailed(groupedIndexes, t, false);
+                                   }
+                                   finally
+                                   {
+                                       unbuiltIndexes.addAll(groupedIndexes);
+                                       build.setException(t);
+                                   }
                                }
 
                                private Throwable closeBuilders(Throwable accumulate)
@@ -682,6 +706,16 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                                        return;
                                    }
 
+                                   try
+                                   {
+                                       // first, because the entries of a failed flush are lost at a restart
+                                       flushBuiltIndexesBlocking(groupedIndexes, switchedBefore);
+                                   }
+                                   catch (Throwable t)
+                                   {
+                                       doOnFailure(t);
+                                       return;
+                                   }
                                    groupedIndexes.forEach(i -> markIndexBuilt(i, isFullRebuild));
                                    logger.info("Index build of {} completed", Index.joinNames(groupedIndexes));
                                    builtIndexes.addAll(groupedIndexes);
@@ -718,26 +752,6 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             {
                 logAndMarkIndexesFailed(failedIndexes, accumulatedFail, false);
             }
-
-            // Flush all built indexes with an aynchronous callback to log the success or failure of the flush
-            flushIndexesBlocking(builtIndexes, new FutureCallback()
-            {
-                String indexNames = StringUtils.join(builtIndexes.stream()
-                                                                 .map(i -> i.getIndexMetadata().name)
-                                                                 .collect(Collectors.toList()), ',');
-
-                @Override
-                public void onFailure(Throwable ignored)
-                {
-                    logger.info("Index flush of {} failed", indexNames);
-                }
-
-                @Override
-                public void onSuccess(Object ignored)
-                {
-                    logger.info("Index flush of {} completed", indexNames);
-                }
-            });
         }
         catch (Exception e)
         {
@@ -750,6 +764,58 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                 throw e;
             }
         }
+    }
+
+    /**
+     * The memtables of the index tables that have been switched out and wait for their flush, are being flushed, or
+     * couldn't be flushed. The set doesn't keep them in memory after their flush.
+     */
+    public Set<Memtable> getSwitchedMemtables(Set<Index> indexes)
+    {
+        Set<Memtable> memtables = Collections.newSetFromMap(new WeakHashMap<>());
+        synchronized (baseCfs.getTracker())
+        {
+            for (Index index : indexes)
+                index.getBackingTable().ifPresent(cfs -> {
+                    synchronized (cfs.getTracker())
+                    {
+                        View view = cfs.getTracker().getView();
+                        // the last one is the current memtable
+                        memtables.addAll(view.liveMemtables.subList(0, Math.max(0, view.liveMemtables.size() - 1)));
+                        memtables.addAll(view.flushingMemtables);
+                    }
+                });
+        }
+        return memtables;
+    }
+
+    /**
+     * Flushes the indexes at the end of their build. Also fails if an earlier flush has failed, because it can have
+     * had entries of the build.
+     *
+     * @param switchedBefore the result of {@link #getSwitchedMemtables(Set)} before the build
+     */
+    public void flushBuiltIndexesBlocking(Set<Index> indexes, Set<Memtable> switchedBefore)
+    {
+        // Flush the indexes with an asynchronous callback to log the success or failure of the flush
+        flushIndexesBlocking(indexes, new FutureCallback()
+        {
+            String indexNames = StringUtils.join(indexes.stream()
+                                                        .map(i -> i.getIndexMetadata().name)
+                                                        .collect(Collectors.toList()), ',');
+
+            @Override
+            public void onFailure(Throwable ignored)
+            {
+                logger.info("Index flush of {} failed", indexNames);
+            }
+
+            @Override
+            public void onSuccess(Object ignored)
+            {
+                logger.info("Index flush of {} completed", indexNames);
+            }
+        }, switchedBefore);
     }
 
     /**
@@ -774,15 +840,21 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      * {@link #markIndexBuilt(Index, boolean)} or {@link #markIndexFailed(Index, boolean)} should be always called after
      * the rebuilding has finished, so that the index build state can be correctly managed and the index rebuilt.
      *
-     * @param indexes the index to be marked as building
+     * @param allIndexes the index to be marked as building
      * @param isFullRebuild {@code true} if this method is invoked as a full index rebuild, {@code false} otherwise
      * @param isNewCF {@code true} if this method is invoked when initializing a new table/columnfamily (i.e. loading a CF at startup),
      * {@code false} for all other cases (i.e. newly added index)
+     * @return the indexes marked as building: those that weren't replaced or removed
      */
     @VisibleForTesting
-    public synchronized void markIndexesBuilding(Set<Index> indexes, boolean isFullRebuild, boolean isNewCF)
+    public synchronized Set<Index> markIndexesBuilding(Set<Index> allIndexes, boolean isFullRebuild, boolean isNewCF)
     {
         String keyspaceName = baseCfs.keyspace.getName();
+        // markIndexBuilt and markIndexFailed ignore an index that has been replaced by another one with the same name,
+        // so it mustn't be counted as building under that name either: its replacement would look as building forever.
+        Set<Index> indexes = allIndexes.stream().filter(index -> !isReplaced(index)).collect(Collectors.toSet());
+        // The same goes for a removed index, whose builds may end after another index of its name is created
+        indexes.removeIf(removedIndexes::contains);
 
         // First step is to validate against concurrent rebuilds; it would be more optimized to do everything on a single
         // step, but we're not really expecting a very high number of indexes, and this isn't on any hot path, so
@@ -811,6 +883,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                             if (counter.getAndIncrement() == 0 && DatabaseDescriptor.isDaemonInitialized() && !isNewCF)
                                 SystemKeyspace.setIndexRemoved(keyspaceName, indexName);
                         });
+        return indexes;
     }
 
     /**
@@ -823,6 +896,9 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     public synchronized void markIndexBuilt(Index index, boolean isFullRebuild)
     {
         String indexName = index.getIndexMetadata().name;
+        if (isReplaced(index) || removedIndexes.contains(index))
+            return;
+
         if (isFullRebuild)
             makeIndexQueryable(index, Index.Status.BUILD_SUCCEEDED);
 
@@ -849,6 +925,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     private synchronized void markIndexFailed(Index index, boolean isInitialBuild)
     {
         String indexName = index.getIndexMetadata().name;
+        if (isReplaced(index) || removedIndexes.contains(index))
+            return;
 
         AtomicInteger counter = inProgressBuilds.get(indexName);
         if (counter != null)
@@ -870,6 +948,16 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
             makeIndexNonQueryable(index, Index.Status.BUILD_FAILED);
         }
+    }
+
+    /**
+     * Whether the index was dropped and replaced by one of the same name, whose build state (kept by index name) its
+     * builds must not change. An index is not replaced while no index of its name is registered.
+     */
+    private boolean isReplaced(Index index)
+    {
+        Index registered = indexes.get(index.getIndexMetadata().name);
+        return registered != null && registered != index;
     }
 
     private void logAndMarkIndexesFailed(Set<Index> indexes, Throwable indexBuildFailure, boolean isInitialBuild)
@@ -895,6 +983,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         writableIndexes.remove(indexName);
         needsFullRebuild.remove(indexName);
         inProgressBuilds.remove(indexName);
+        if (indexes.get(indexName) != index)
+            removedIndexes.add(index);
         // remove existing indexing status
         propagateLocalIndexStatus(keyspace.getName(), indexName, Index.Status.DROPPED);
     }
@@ -986,7 +1076,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
      */
     public void flushIndexesBlocking(Set<Index> indexes)
     {
-        flushIndexesBlocking(indexes, null);
+        flushIndexesBlocking(indexes, null, null);
     }
 
     /**
@@ -1012,13 +1102,15 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         }, null);
     }
 
-    private void flushIndexesBlocking(Set<Index> indexes, FutureCallback<Object> callback)
+    private void flushIndexesBlocking(Set<Index> indexes, FutureCallback<Object> callback,
+                                      Set<Memtable> switchedBefore)
     {
         if (indexes.isEmpty())
             return;
 
         List<Future<?>> wait = new ArrayList<>();
         List<Index> nonCfsIndexes = new ArrayList<>();
+        Set<Memtable> earlier = new HashSet<>();
 
         // for each CFS backed index, submit a flush task which we'll wait on for completion
         // for the non-CFS backed indexes, we'll flush those while we wait.
@@ -1026,12 +1118,29 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         {
             indexes.forEach(index ->
                             index.getBackingTable()
-                                 .map(cfs -> wait.add(cfs.forceFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_COMPLETED)))
+                                 .map(cfs -> {
+                                     // together, so that no other flush comes in between
+                                     synchronized (cfs.getTracker())
+                                     {
+                                         earlier.addAll(getSwitchedMemtables(Collections.singleton(index)));
+                                         return wait.add(cfs.forceFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_COMPLETED));
+                                     }
+                                 })
                                  .orElseGet(() -> nonCfsIndexes.add(index)));
         }
 
         executeAllBlocking(nonCfsIndexes.stream(), Index::getBlockingFlushTask, callback);
         FBUtilities.waitOnFutures(wait);
+
+        if (switchedBefore != null)
+        {
+            // the earlier flushes have ended too, and a memtable that couldn't be flushed is still there
+            earlier.removeAll(switchedBefore);
+            earlier.removeIf(Memtable::isClean);
+            earlier.retainAll(getSwitchedMemtables(indexes));
+            if (!earlier.isEmpty())
+                throw new IllegalStateException("A flush failed during the build of " + Index.joinNames(indexes));
+        }
     }
 
     /**
@@ -1074,6 +1183,9 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
         if (!indexes.isEmpty())
         {
+            // the row cache can lack the rows of sstables that were just streamed or imported
+            baseCfs.invalidateCachedPartition(key);
+
             SinglePartitionReadCommand cmd = SinglePartitionReadCommand.fullPartitionRead(baseCfs.metadata(),
                                                                                           FBUtilities.nowInSeconds(),
                                                                                           key);
@@ -1355,6 +1467,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     {
         String name = index.getIndexMetadata().name;
         indexes.put(name, index);
+        removedIndexes.remove(index);
         logger.trace("Registered index {}", name);
 
         // instantiate and add the index group if it hasn't been already added

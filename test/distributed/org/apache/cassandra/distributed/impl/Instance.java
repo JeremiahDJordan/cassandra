@@ -480,7 +480,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     {
         if (DatabaseDescriptor.isDaemonInitialized())
             MessagingService.instance().versions.set(toCassandraInetAddressAndPort(endpoint), version);
-        else
+        else if (inInstancelogger != null)
             inInstancelogger.warn("Skipped setting messaging version for {} to {} as daemon not initialized yet. Stacktrace attached for debugging.",
                                   endpoint, version, new RuntimeException());
     }
@@ -816,7 +816,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     @Override
     public Future<Void> shutdown(boolean graceful)
     {
-        if (!CassandraRelevantProperties.UNSAFE_SYSTEM.getBoolean())
+        if (!CassandraRelevantProperties.UNSAFE_SYSTEM.getBoolean() && !StorageService.instance.isDrained())
             flush(SchemaKeyspace.metadata().name);
 
         if (!graceful)
@@ -847,7 +847,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 () -> Gossiper.instance.stopShutdownAndWait(1L, MINUTES),
                                 CompactionManager.instance::forceShutdown,
                                 () -> BatchlogManager.instance.shutdownAndWait(1L, MINUTES),
-                                HintsService.instance::shutdownBlocking,
+                                HintsService.instance::pauseDispatch,
                                 StreamingInboundHandler::shutdown,
                                 () -> StreamReceiveTask.shutdownAndWait(1L, MINUTES),
                                 () -> StreamTransferTask.shutdownAndWait(1L, MINUTES),
@@ -874,6 +874,21 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 () -> Stage.shutdownAndWait(1L, MINUTES),
                                 () -> SharedExecutorPool.SHARED.shutdownAndWait(1L, MINUTES)
             );
+
+            ThrowingRunnable shutdownHints = () -> {
+                // this is to allow shutdown in the case hints were halted already
+                try
+                {
+                    HintsService.instance.shutdownBlocking();
+                }
+                catch (IllegalStateException e)
+                {
+                    if (!"HintsService has already been shut down".equals(e.getMessage()))
+                        throw e;
+                }
+            };
+            // HintsService must shut down after Stage, or threads from the latter may write to a buffer it has freed.
+            error = parallelRun(error, executor, shutdownHints);
 
             // CommitLog must shut down after Stage, or threads from the latter may attempt to use the former.
             // (ex. A Mutation stage thread may attempt to add a mutation to the CommitLog.)

@@ -101,6 +101,7 @@ import org.apache.cassandra.audit.AuditLogOptions;
 import org.apache.cassandra.auth.AuthKeyspace;
 import org.apache.cassandra.auth.AuthSchemaChangeListener;
 import org.apache.cassandra.batchlog.BatchlogManager;
+import org.apache.cassandra.concurrent.DebuggableScheduledThreadPoolExecutor;
 import org.apache.cassandra.concurrent.ExecutorLocals;
 import org.apache.cassandra.concurrent.NamedThreadFactory;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
@@ -149,6 +150,7 @@ import org.apache.cassandra.hints.HintsService;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.io.sstable.SSTableLoader;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.VersionAndType;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
@@ -201,6 +203,7 @@ import org.apache.cassandra.tracing.TraceKeyspace;
 import org.apache.cassandra.transport.ClientResourceLimits;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.CassandraVersion;
+import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.MBeanWrapper;
@@ -283,8 +286,11 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public volatile VersionedValue.VersionedValueFactory valueFactory = new VersionedValue.VersionedValueFactory(TokenMetadataProvider.instance.getTokenMetadata().partitioner);
 
     private volatile boolean isShutdown = false;
-    private final List<Runnable> preShutdownHooks = new ArrayList<>();
-    private final List<Runnable> postShutdownHooks = new ArrayList<>();
+    // Held by a drain instead of the monitor of this object, which a join holds until it ends. Otherwise a node that joins
+    // couldn't be stopped.
+    private final Object drainLock = new Object();
+    private final List<Runnable> preShutdownHooks = new CopyOnWriteArrayList<>();
+    private final List<Runnable> postShutdownHooks = new CopyOnWriteArrayList<>();
 
     public static final StorageService instance = new StorageService();
 
@@ -627,7 +633,15 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (isGossipActive())
         {
             logger.error("Stopping gossiper");
-            stopGossiping();
+            try
+            {
+                stopGossiping();
+            }
+            catch (IllegalStateException e)
+            {
+                // thrown if the node isn't in the normal state, and the caller still has to finish handling a failure
+                logger.error("Failed to stop gossip", e);
+            }
         }
     }
 
@@ -704,6 +718,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             throw new RuntimeException(String.format("Cannot replace_address %s because it doesn't exist in gossip", replaceAddress));
 
         validateEndpointSnitch(epStates.values().iterator());
+        validateReplacementLocation(replaceAddress, state);
         return replaceNodeAndOwnTokens(replaceAddress, epStates, state);
     }
 
@@ -861,6 +876,42 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                     throw new UnsupportedOperationException("Other bootstrapping/leaving/moving nodes detected, cannot bootstrap while cassandra.consistent.rangemovement is true");
             }
         }
+    }
+
+    /**
+     * Only the replacing node streams data. In another datacenter or rack, other nodes can become replicas of the ranges
+     * of the replaced node without getting their data.
+     */
+    private static void validateReplacementLocation(InetAddressAndPort replaceAddress, EndpointState replaced)
+    {
+        IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
+        VersionedValue datacenter = replaced.getApplicationState(ApplicationState.DC);
+        VersionedValue rack = replaced.getApplicationState(ApplicationState.RACK);
+        if (datacenter == null || rack == null)
+            logger.warn("The datacenter or rack of {} is unknown. If it differs from this node's ({} and {}), other nodes can become replicas " +
+                        "without the expected data until a full repair is run.",
+                        replaceAddress, snitch.getLocalDatacenter(), snitch.getLocalRack());
+
+        if ((datacenter == null || datacenter.value.equals(snitch.getLocalDatacenter()))
+            && (rack == null || rack.value.equals(snitch.getLocalRack())))
+            return;
+
+        if (!Boolean.getBoolean("cassandra.allow_unsafe_replace"))
+            throw new ConfigurationException(String.format("Cannot replace %s in datacenter %s and rack %s with a node in datacenter %s and rack %s. " +
+                                                           "Replacing a node with one in another datacenter or rack risks invalidating consistency " +
+                                                           "guarantees, as other nodes can become replicas without the expected data until a full repair is run. " +
+                                                           "To start this node in the datacenter and rack of the replaced one, correct its configuration " +
+                                                           "and clear its data and metadata directories. To perform this operation, please restart with " +
+                                                           "-Dcassandra.allow_unsafe_replace=true and another address than the replaced node's, as with the " +
+                                                           "same address data can go missing that a repair doesn't bring back.",
+                                                           replaceAddress,
+                                                           datacenter == null ? "unknown" : datacenter.value,
+                                                           rack == null ? "unknown" : rack.value,
+                                                           snitch.getLocalDatacenter(),
+                                                           snitch.getLocalRack()));
+
+        logger.warn("Replacing {} with a node in another datacenter or rack. Run a full repair of the datacenters of both nodes " +
+                    "after the replacement, as other nodes can become replicas without the expected data.", replaceAddress);
     }
 
     private static void validateEndpointSnitch(Iterator<EndpointState> endpointStates)
@@ -1389,6 +1440,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     @VisibleForTesting
     public void finishJoiningRing(boolean didBootstrap, Collection<Token> tokens)
     {
+        // The other nodes wouldn't learn of the end of the join, and the next start would skip the bootstrap.
+        if (isShutdown())
+            throw new IllegalStateException("Unable to finish joining the ring because the node is shutting down.");
+
         // start participating in the ring.
         setMode(Mode.JOINING, "Finish joining ring", true);
         setBootstrapState(BootstrapState.COMPLETED);
@@ -2172,9 +2227,22 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public void setConcurrency(String threadPoolName, int newCorePoolSize, int newMaximumPoolSize)
     {
         Stage stage = Stage.fromPoolName(threadPoolName);
-        if (newCorePoolSize >= 0)
-            stage.setCorePoolSize(newCorePoolSize);
+        if (newCorePoolSize < 0)
+        {
+            stage.setMaximumPoolSize(newMaximumPoolSize);
+            return;
+        }
+
+        if (newMaximumPoolSize < 1 || newMaximumPoolSize < newCorePoolSize)
+            throw new IllegalArgumentException("Maximum pool size must be positive and not less than the core pool size");
+
+        // The core size can't exceed the maximum in between. A stage with a fixed core size refuses the first call, also
+        // if that doesn't change the size.
+        boolean raiseMaximumFirst = newCorePoolSize > stage.getMaximumPoolSize();
+        stage.setCorePoolSize(raiseMaximumFirst ? stage.getCorePoolSize() : newCorePoolSize);
         stage.setMaximumPoolSize(newMaximumPoolSize);
+        if (raiseMaximumFirst)
+            stage.setCorePoolSize(newCorePoolSize);
     }
 
     public boolean isBootstrapMode()
@@ -3618,9 +3686,16 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (statusValue != null)
             Gossiper.instance.doOnChangeNotifications(endpoint, statusState, statusValue);
 
+        // NET_VERSION next, so the endpoint's messaging version is known when its SCHEMA is handled and the schema
+        // can be pulled from it
+        VersionedValue netVersion = epState.getApplicationState(ApplicationState.NET_VERSION);
+        if (netVersion != null)
+            Gossiper.instance.doOnChangeNotifications(endpoint, ApplicationState.NET_VERSION, netVersion);
+
         for (Map.Entry<ApplicationState, VersionedValue> entry : epState.states())
         {
-            if (entry.getKey() == ApplicationState.STATUS_WITH_PORT || entry.getKey() == ApplicationState.STATUS)
+            if (entry.getKey() == ApplicationState.STATUS_WITH_PORT || entry.getKey() == ApplicationState.STATUS
+                || entry.getKey() == ApplicationState.NET_VERSION)
                 continue;
             Gossiper.instance.doOnChangeNotifications(endpoint, entry.getKey(), entry.getValue());
         }
@@ -4084,7 +4159,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         for (ColumnFamilyStore cfs : getValidColumnFamilies(false, false, keyspaceName, columnFamilies))
         {
             CompactionManager.AllSSTableOpStatus oneStatus = cfs.relocateSSTables(jobs);
-            if (oneStatus != CompactionManager.AllSSTableOpStatus.SUCCESSFUL)
+            if (oneStatus.statusCode > status.statusCode)
                 status = oneStatus;
         }
         return status.statusCode;
@@ -4309,6 +4384,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     {
         if(tag == null)
             tag = "";
+        else if (!tag.isEmpty())
+            Directories.validateSnapshotNameToClear(tag);
 
         Set<String> keyspaces = new HashSet<>();
         for (File dataDir : DatabaseDescriptor.getAllDataFileLocations())
@@ -5332,7 +5409,15 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         drain(false);
     }
 
-    protected synchronized void drain(boolean isFinalShutdown) throws IOException, InterruptedException, ExecutionException
+    protected void drain(boolean isFinalShutdown) throws IOException, InterruptedException, ExecutionException
+    {
+        synchronized (drainLock)
+        {
+            doDrain(isFinalShutdown);
+        }
+    }
+
+    private void doDrain(boolean isFinalShutdown) throws IOException, InterruptedException, ExecutionException
     {
         if (Stage.areMutationExecutorsTerminated())
         {
@@ -5369,7 +5454,8 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             if (daemon != null)
                 shutdownClientServers();
-            ScheduledExecutors.optionalTasks.shutdown();
+            // a delayed optional task, like the default role setup, would run after the services it uses are stopped
+            shutdownDroppingDelayedTasks(ScheduledExecutors.optionalTasks);
             Gossiper.instance.stop();
             ActiveRepairService.instance.stop();
 
@@ -5431,6 +5517,16 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             // Interrupt ongoing compactions and shutdown CM to prevent further compactions.
             CompactionManager.instance.forceShutdown();
+            // the read meter syncs and the tidiers of obsolete sstables write to the system keyspace, which is flushed and
+            // then closed to mutations below
+            try
+            {
+                SSTableReader.stopReadMeterSync(1L, MINUTES);
+            }
+            catch (TimeoutException t)
+            {
+                logger.warn("Timed out waiting for the sstable read meter sync to finish", t);
+            }
             // Apache Cassandra 4.0's node tables are written with the node files: wait for the saves submitted by the gossip
             // handlers that ran before messaging stopped
             if (ApacheNodeTables.areKept())
@@ -5483,12 +5579,12 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             CommitLog.instance.shutdownBlocking();
 
-            // wait for miscellaneous tasks like sstable and commitlog segment deletion
-            ScheduledExecutors.nonPeriodicTasks.shutdown();
-            if (!ScheduledExecutors.nonPeriodicTasks.awaitTermination(1, MINUTES))
-                logger.warn("Unable to terminate non-periodic tasks within 1 minute.");
+            // wait for running and due tasks, like sstable deletion, but drop delayed ones;
+            // ScheduledExecutors#scheduledFastTasks keeps running to keep the approximate clocks advancing
+            shutdownDroppingDelayedTasks(ScheduledExecutors.nonPeriodicTasks, ScheduledExecutors.scheduledTasks);
 
             ColumnFamilyStore.shutdownPostFlushExecutor();
+
             logger.info("DRAINED");
             setMode(Mode.DRAINED, false);
         }
@@ -5501,6 +5597,26 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             Throwable postShutdownHookThrowable = Throwables.perform(null, postShutdownHooks.stream().map(h -> h::run));
             if (postShutdownHookThrowable != null)
                 logger.error("Post-shutdown hooks returned exception", postShutdownHookThrowable);
+        }
+    }
+
+    private static void shutdownDroppingDelayedTasks(DebuggableScheduledThreadPoolExecutor... executors) throws InterruptedException
+    {
+        for (DebuggableScheduledThreadPoolExecutor executor : executors)
+            executor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        try
+        {
+            ExecutorUtils.shutdownAndWait(1, MINUTES, Arrays.asList(executors));
+        }
+        catch (TimeoutException e)
+        {
+            logger.warn("Unable to terminate {} within 1 minute",
+                        Arrays.stream(executors)
+                              .filter(executor -> !executor.isTerminated())
+                              .map(executor -> executor.getThreadFactory() instanceof NamedThreadFactory
+                                               ? ((NamedThreadFactory) executor.getThreadFactory()).id
+                                               : executor.toString())
+                              .collect(Collectors.joining(", ")));
         }
     }
 
@@ -5520,10 +5636,13 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      * @return true on success, false if Cassandra is already shutting down, in which case the runnable
      * has NOT been added.
      */
-    public synchronized boolean addPreShutdownHook(Runnable hook)
+    public boolean addPreShutdownHook(Runnable hook)
     {
-        if (!isDraining() && !isDrained())
-            return preShutdownHooks.add(hook);
+        synchronized (drainLock)
+        {
+            if (!isShutdown())
+                return preShutdownHooks.add(hook);
+        }
 
         return false;
     }
@@ -5531,7 +5650,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     /**
      * Remove a preshutdown hook
      */
-    public synchronized boolean removePreShutdownHook(Runnable hook)
+    public boolean removePreShutdownHook(Runnable hook)
     {
         return preShutdownHooks.remove(hook);
     }
@@ -5543,10 +5662,13 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
      * @return true on success, false if Cassandra is already shutting down, in which case the runnable has NOT been
      * added.
      */
-    public synchronized boolean addPostShutdownHook(Runnable hook)
+    public boolean addPostShutdownHook(Runnable hook)
     {
-        if (!isDraining() && !isDrained())
-            return postShutdownHooks.add(hook);
+        synchronized (drainLock)
+        {
+            if (!isShutdown())
+                return postShutdownHooks.add(hook);
+        }
 
         return false;
     }
@@ -5554,7 +5676,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     /**
      * Remove a postshutdownhook
      */
-    public synchronized boolean removePostShutdownHook(Runnable hook)
+    public boolean removePostShutdownHook(Runnable hook)
     {
         return postShutdownHooks.remove(hook);
     }

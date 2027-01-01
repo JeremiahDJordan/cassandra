@@ -45,7 +45,8 @@ public class ScheduledExecutors
     public static final DebuggableScheduledThreadPoolExecutor nonPeriodicTasks = new DebuggableScheduledThreadPoolExecutor("NonPeriodicTasks");
 
     /**
-     * This executor is used for tasks that do not need to be waited for on shutdown/drain.
+     * This executor is used for tasks that do not need to be waited for on shutdown. Drain drops its delayed tasks
+     * and waits for its running ones while mutations are still accepted.
      */
     public static final DebuggableScheduledThreadPoolExecutor optionalTasks = new DebuggableScheduledThreadPoolExecutor("OptionalTasks");
 

@@ -276,21 +276,49 @@ public class Tracker
         addSSTablesInternal(sstables, operationType, false, true, true);
     }
 
+    /**
+     * Adds the sstables if {@code addToView} runs the step it is given, which makes them live, and returns true.
+     *
+     * @return whether the sstables were added
+     */
+    public boolean addSSTables(Collection<SSTableReader> sstables, OperationType operationType, Predicate<Runnable> addToView)
+    {
+        return addSSTablesInternal(sstables, operationType, false, true, true, addToView);
+    }
+
     private void addSSTablesInternal(Collection<SSTableReader> sstables,
                                      OperationType operationType,
                                      boolean isInitialSSTables,
                                      boolean maybeIncrementallyBackup,
                                      boolean updateSize)
     {
-        notifyAdding(sstables, operationType);
-        if (!isDummy())
-            setupOnline(cfstore, sstables);
-        apply(updateLiveSet(emptySet(), sstables, maybeGetSSTableIntervalTreeLatencyMetrics()));
+        addSSTablesInternal(sstables, operationType, isInitialSSTables, maybeIncrementallyBackup, updateSize, add -> {
+            add.run();
+            return true;
+        });
+    }
+
+    private boolean addSSTablesInternal(Collection<SSTableReader> sstables,
+                                        OperationType operationType,
+                                        boolean isInitialSSTables,
+                                        boolean maybeIncrementallyBackup,
+                                        boolean updateSize,
+                                        Predicate<Runnable> addToView)
+    {
+        if (!addToView.apply(() -> {
+            notifyAdding(sstables, operationType);
+            if (!isDummy())
+                setupOnline(cfstore, sstables);
+            apply(updateLiveSet(emptySet(), sstables, maybeGetSSTableIntervalTreeLatencyMetrics()));
+        }))
+            return false;
+
         if(updateSize)
             maybeFail(updateSizeTracking(emptySet(), sstables, null));
         if (maybeIncrementallyBackup)
             maybeIncrementallyBackup(sstables);
         notifyAdded(sstables, operationType, isInitialSSTables);
+        return true;
     }
 
     /** (Re)initializes the tracker, purging all references. */

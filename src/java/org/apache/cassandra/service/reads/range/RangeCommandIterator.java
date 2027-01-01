@@ -24,6 +24,7 @@ import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
@@ -132,7 +133,6 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
                 // else, sends the next batch of concurrent queries (after having close the previous iterator)
                 if (sentQueryIterator != null)
                 {
-                    liveReturned += counter.counted();
                     sentQueryIterator.close();
 
                     // It's not the first batch of queries and we're not done, so we we can use what has been
@@ -221,7 +221,9 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
             long latency = endTime - startTime;
             rangeMetrics.executionTimeMetrics.addNano(latency);
             rangeMetrics.serviceTimeMetrics.addNano(endTime - queryStartNanoTime);
-            Keyspace.openAndGetStore(command.metadata()).metric.coordinatorScanLatency.update(latency, TimeUnit.NANOSECONDS);
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(command.metadata());
+            if (cfs != null)
+                cfs.metric.coordinatorScanLatency.update(latency, TimeUnit.NANOSECONDS);
         }
     }
 

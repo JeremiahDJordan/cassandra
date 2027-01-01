@@ -337,6 +337,7 @@ public class TokenMetadata
             topology = topologyBuilder.build();
 
             sortedTokens = sortTokens();
+            invalidateCachedRingsUnsafe();
         }
         finally
         {
@@ -827,9 +828,18 @@ public class TokenMetadata
             if ((tm = cachedTokenMap.get()) != null)
                 return tm;
 
-            tm = cloneOnlyTokenMap();
-            cachedTokenMap.set(tm);
-            return tm;
+            // under the lock, so that the ring can't change before the copy is cached
+            lock.readLock().lock();
+            try
+            {
+                tm = cloneOnlyTokenMap();
+                cachedTokenMap.set(tm);
+                return tm;
+            }
+            finally
+            {
+                lock.readLock().unlock();
+            }
         }
     }
 

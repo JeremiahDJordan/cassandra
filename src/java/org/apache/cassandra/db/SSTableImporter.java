@@ -19,6 +19,7 @@
 package org.apache.cassandra.db;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -35,6 +36,8 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.compaction.Verifier;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
+import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.sstable.ApacheReadability;
 import org.apache.cassandra.io.sstable.Component;
@@ -42,6 +45,9 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.KeyIterator;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.io.sstable.metadata.MetadataType;
+import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
+import org.apache.cassandra.io.sstable.metadata.ValidationMetadata;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.ApacheUpgradePath;
@@ -66,7 +72,7 @@ public class SSTableImporter
      * are returned so that the user can re-upload files or remove corrupt files.
      *
      * If one of the directories in srcPaths is not readable/does not exist, we exit immediately to let
-     * the user change permissions or similar on the directory.
+     * the user change permissions or similar on the directory. The same goes for the data directory of a table.
      *
      * @param options
      * @return list of failed directories
@@ -86,38 +92,36 @@ public class SSTableImporter
 
         // verify first to avoid starting to copy sstables to the data directories and then have to abort.
         boolean apacheReadable = ApacheUpgradePath.isActive();
-        if (options.verifySSTables || options.verifyTokens || apacheReadable)
+        for (Pair<Directories.SSTableLister, String> listerPair : listers)
         {
-            for (Pair<Directories.SSTableLister, String> listerPair : listers)
+            Directories.SSTableLister lister = listerPair.left;
+            String dir = listerPair.right;
+            for (Map.Entry<Descriptor, Set<Component>> entry : lister.list(true).entrySet())
             {
-                Directories.SSTableLister lister = listerPair.left;
-                String dir = listerPair.right;
-                for (Map.Entry<Descriptor, Set<Component>> entry : lister.list(true).entrySet())
+                Descriptor descriptor = entry.getKey();
+                if (!currentDescriptors.contains(entry.getKey()))
                 {
-                    Descriptor descriptor = entry.getKey();
-                    if (!currentDescriptors.contains(entry.getKey()))
+                    try
                     {
-                        try
+                        validatePartitioner(descriptor);
+                        if (apacheReadable)
+                            checkApacheReadable(descriptor, entry.getValue());
+                        if (options.verifySSTables || options.verifyTokens)
+                            verifySSTableForImport(descriptor, entry.getValue(), options.verifyTokens, options.verifySSTables, options.extendedVerify);
+                    }
+                    catch (Throwable t)
+                    {
+                        if (dir != null)
                         {
-                            if (apacheReadable)
-                                checkApacheReadable(descriptor, entry.getValue());
-                            if (options.verifySSTables || options.verifyTokens)
-                                verifySSTableForImport(descriptor, entry.getValue(), options.verifyTokens, options.verifySSTables, options.extendedVerify);
+                            logger.error("Failed verifying sstable {} in directory {}", descriptor, dir, t);
+                            failedDirectories.add(dir);
                         }
-                        catch (Throwable t)
+                        else
                         {
-                            if (dir != null)
-                            {
-                                logger.error("Failed verifying sstable {} in directory {}", descriptor, dir, t);
-                                failedDirectories.add(dir);
-                            }
-                            else
-                            {
-                                logger.error("Failed verifying sstable {}", descriptor, t);
-                                throw new RuntimeException("Failed verifying sstable "+descriptor, t);
-                            }
-                            break;
+                            logger.error("Failed verifying sstable {}", descriptor, t);
+                            throw new RuntimeException("Failed verifying sstable "+descriptor, t);
                         }
+                        break;
                     }
                 }
             }
@@ -188,20 +192,29 @@ public class SSTableImporter
 
         try (Refs<SSTableReader> refs = Refs.ref(newSSTables))
         {
-            cfs.getTracker().addSSTables(newSSTables, OperationType.UNKNOWN);
-            for (SSTableReader reader : newSSTables)
+            try
             {
-                try
+                cfs.getTracker().addSSTables(newSSTables, OperationType.UNKNOWN);
+            }
+            finally
+            {
+                // also if the build of an index fails, because the sstables are live then. The counter cache is
+                // invalidated whatever the options say, because the next update of a counter adds to its cached count
+                if (cfs.metadata().isCounter())
+                    invalidateCounterCache(newSSTables);
+                for (SSTableReader reader : newSSTables)
                 {
-                    if (options.invalidateCaches && cfs.isRowCacheEnabled())
-                        invalidateCachesForSSTable(reader);
-                }
-                catch (IOException ex)
-                {
-                    throw new RuntimeException(ex);
+                    try
+                    {
+                        if (options.invalidateCaches && cfs.isRowCacheEnabled())
+                            invalidateCachesForSSTable(reader);
+                    }
+                    catch (IOException ex)
+                    {
+                        throw new RuntimeException(ex);
+                    }
                 }
             }
-
         }
 
         logger.info("Done loading load new SSTables for {}/{}", cfs.keyspace.getName(), cfs.getTableName());
@@ -237,6 +250,18 @@ public class SSTableImporter
     }
 
     /**
+     * Has to be called before an sstable is opened, because opening an sstable with another partitioner stops the node.
+     */
+    private void validatePartitioner(Descriptor descriptor) throws IOException
+    {
+        ValidationMetadata validation = (ValidationMetadata) descriptor.getMetadataSerializer().deserialize(descriptor, MetadataType.VALIDATION);
+        String partitioner = cfs.getPartitioner().getClass().getCanonicalName();
+        if (validation != null && !partitioner.equals(validation.partitioner))
+            throw new RuntimeException(String.format("Cannot import %s, because its partitioner %s is not the partitioner %s of the table",
+                                                     descriptor, validation.partitioner, partitioner));
+    }
+
+    /**
      * Create SSTableListers based on srcPaths
      *
      * If srcPaths is empty, we create a lister that lists sstables in the data directories (deprecated use)
@@ -258,6 +283,7 @@ public class SSTableImporter
                 {
                     throw new RuntimeException("Insufficient permissions on directory " + path);
                 }
+                validateNotDataDirectory(dir, path);
                 listers.add(Pair.create(cfs.getDirectories().sstableLister(dir, Directories.OnTxnErr.IGNORE).skipTemporary(true), path));
             }
         }
@@ -267,6 +293,47 @@ public class SSTableImporter
         }
 
         return listers;
+    }
+
+    /**
+     * An import from the data directory of another table would move its live sstables or change their metadata. For the
+     * data directory of the table itself there is nodetool refresh.
+     */
+    private void validateNotDataDirectory(File dir, String path)
+    {
+        for (ColumnFamilyStore table : ColumnFamilyStore.all())
+        {
+            for (ColumnFamilyStore store : table.concatWithIndexes())
+            {
+                for (File dataDirectory : store.getDirectories().getCFDirectories())
+                {
+                    if (isSameFile(dir, dataDirectory))
+                        throw new RuntimeException(String.format("Cannot import from %s, because it is the data directory of %s.%s%s",
+                                                                 path, store.keyspace.getName(), store.getTableName(), alternative(store)));
+                }
+            }
+        }
+    }
+
+    private String alternative(ColumnFamilyStore store)
+    {
+        if (store == cfs)
+            return ". Use nodetool refresh to load new SSTables from it";
+
+        return store.isIndex() ? "" : ". Import from a copy of a snapshot or a backup of the table instead";
+    }
+
+    private static boolean isSameFile(File a, File b)
+    {
+        try
+        {
+            return Files.isSameFile(a.toPath(), b.toPath());
+        }
+        catch (IOException e)
+        {
+            // the source directory is readable, so it isn't this directory, which was removed or is on a failed disk
+            return false;
+        }
     }
 
     private static class MovedSSTable
@@ -340,6 +407,14 @@ public class SSTableImporter
         }
     }
 
+    private void invalidateCounterCache(Set<SSTableReader> sstables)
+    {
+        List<Bounds<Token>> bounds = new ArrayList<>(sstables.size());
+        for (SSTableReader sstable : sstables)
+            bounds.add(new Bounds<>(sstable.first.getToken(), sstable.last.getToken()));
+        cfs.invalidateCounterCache(bounds);
+    }
+
     /**
      * Throws if Apache Cassandra 4.0 can't read the sstable of {@code descriptor}.
      */
@@ -396,12 +471,17 @@ public class SSTableImporter
 
     /**
      * Depending on the options passed in, this might reset level on the sstable to 0 and/or remove the repair information
-     * from the sstable
+     * and the commit log intervals from the sstable
      */
     private void maybeMutateMetadata(Descriptor descriptor, Options options) throws IOException
     {
         if (descriptor.fileFor(Component.STATS).exists())
         {
+            // with copyData the intervals are cleared in the copy, see SSTableWriter#hardlink and SSTableWriter#copy
+            if (!options.copyData)
+            {
+                descriptor.getMetadataSerializer().mutate(descriptor, "no commit log intervals", StatsMetadata::clearCommitLogIntervals);
+            }
             if (options.resetLevel)
             {
                 descriptor.getMetadataSerializer().mutateLevel(descriptor, 0);

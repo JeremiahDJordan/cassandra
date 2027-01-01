@@ -44,6 +44,7 @@ import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.HeartBeatState;
+import org.apache.cassandra.gms.IEndpointStateChangeSubscriber;
 import org.apache.cassandra.gms.VersionedValue;
 import org.apache.cassandra.locator.EndpointsByRange;
 import org.apache.cassandra.locator.EndpointsByReplica;
@@ -55,6 +56,7 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.RandomPartitioner;
 import org.apache.cassandra.dht.Range;
@@ -209,6 +211,69 @@ public class StorageServiceTest
         expectedResult.put(new Replica(aAddress, eRange, true), new Replica(cAddress, eRange, false));
         expectedResult.put(new Replica(aAddress, dRange, false), new Replica(bAddress, dRange, false));
         assertMultimapEqualsIgnoreOrder(result, expectedResult.build());
+    }
+
+    @Test
+    public void testSetConcurrencyOfBothSizes()
+    {
+        Stage stage = Stage.INTERNAL_RESPONSE;
+        int core = stage.getCorePoolSize();
+        int max = stage.getMaximumPoolSize();
+        try
+        {
+            StorageService.instance.setConcurrency(stage.jmxName, max + 2, max + 3);
+            assertEquals(max + 2, stage.getCorePoolSize());
+            assertEquals(max + 3, stage.getMaximumPoolSize());
+
+            StorageService.instance.setConcurrency(stage.jmxName, max, max + 1);
+            assertEquals(max, stage.getCorePoolSize());
+            assertEquals(max + 1, stage.getMaximumPoolSize());
+        }
+        finally
+        {
+            stage.setCorePoolSize(core);
+            stage.setMaximumPoolSize(max);
+        }
+    }
+
+    @Test
+    public void testRefusedSetConcurrencyChangesNothing()
+    {
+        Stage stage = Stage.INTERNAL_RESPONSE;
+        int core = stage.getCorePoolSize();
+        int max = stage.getMaximumPoolSize();
+        try
+        {
+            stage.setMaximumPoolSize(max + 2);
+            assertSetConcurrencyRefused(stage, 0, 0);
+            assertSetConcurrencyRefused(stage, max + 2, max + 1);
+        }
+        finally
+        {
+            stage.setCorePoolSize(core);
+            stage.setMaximumPoolSize(max);
+        }
+
+        // the core size of these stages is fixed
+        int mutationMax = Stage.MUTATION.getMaximumPoolSize();
+        assertSetConcurrencyRefused(Stage.MUTATION, mutationMax + 1, mutationMax + 2);
+        assertSetConcurrencyRefused(Stage.GOSSIP, 0, 1);
+    }
+
+    private static void assertSetConcurrencyRefused(Stage stage, int newCore, int newMax)
+    {
+        int core = stage.getCorePoolSize();
+        int max = stage.getMaximumPoolSize();
+        try
+        {
+            StorageService.instance.setConcurrency(stage.jmxName, newCore, newMax);
+            fail("Expected " + stage.jmxName + " to refuse " + newCore + ' ' + newMax);
+        }
+        catch (IllegalArgumentException | UnsupportedOperationException e)
+        {
+            assertEquals(core, stage.getCorePoolSize());
+            assertEquals(max, stage.getMaximumPoolSize());
+        }
     }
 
     @Test
@@ -518,6 +583,37 @@ public class StorageServiceTest
         {
             sawUpCall = false;
         }
+    }
+
+    @Test
+    public void testOnJoinNotifiesNetVersionBeforeSchema() throws UnknownHostException
+    {
+        StorageService ss = StorageService.instance;
+        InetAddressAndPort node = InetAddressAndPort.getByName("127.0.0.202");
+        EndpointState epState = new EndpointState(HeartBeatState.empty());
+        epState.addApplicationState(ApplicationState.SCHEMA, ss.valueFactory.schema(UUID.randomUUID()));
+        epState.addApplicationState(ApplicationState.NET_VERSION, ss.valueFactory.networkVersion());
+
+        List<ApplicationState> notified = new ArrayList<>();
+        IEndpointStateChangeSubscriber subscriber = new IEndpointStateChangeSubscriber()
+        {
+            @Override
+            public void onChange(InetAddressAndPort endpoint, ApplicationState state, VersionedValue value)
+            {
+                if (endpoint.equals(node) && (state == ApplicationState.NET_VERSION || state == ApplicationState.SCHEMA))
+                    notified.add(state);
+            }
+        };
+        Gossiper.instance.register(subscriber);
+        try
+        {
+            ss.onJoin(node, epState);
+        }
+        finally
+        {
+            Gossiper.instance.unregister(subscriber);
+        }
+        assertEquals(Arrays.asList(ApplicationState.NET_VERSION, ApplicationState.SCHEMA), notified);
     }
 
     @Test

@@ -19,15 +19,19 @@ package org.apache.cassandra.index.internal.composites;
 
 import java.nio.ByteBuffer;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.*;
+import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.rows.*;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.internal.IndexEntry;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /**
  * Index the value of a collection cell.
@@ -63,12 +67,29 @@ public class CollectionValueIndex extends CassandraIndex
         for (int i = 0; i < prefix.size(); i++)
             builder.add(prefix.get(i), prefix.accessor());
 
-        // When indexing a static column, prefix will be empty but only the
-        // partition key is needed at query time.
-        // In the non-static case, cell will be present during indexing but
-        // not when searching (CASSANDRA-7525).
-        if (prefix.size() == baseCfs.metadata().clusteringColumns().size() && path != null)
+        // The cell will be present during indexing but not when searching (CASSANDRA-7525).
+        // When indexing a static column, prefix will be empty and the clustering columns are left null. Its cell path
+        // is only added in storage compatibility mode NONE: the other modes keep one entry per partition and value, as
+        // Apache Cassandra 4.0 and earlier releases write it, since those return a partition once per entry.
+        if (path != null)
+        {
+            if (getIndexedColumn().isStatic())
+            {
+                if (DatabaseDescriptor.getStorageCompatibilityMode() != StorageCompatibilityMode.NONE)
+                    return builder;
+
+                for (int i = 0; i < baseCfs.metadata().clusteringColumns().size(); i++)
+                    builder.add((ByteBuffer) null);
+
+                // An empty key without a byte-comparable form, such as an empty int, keeps an entry without the cell
+                // path, as byte-comparable versions before OSS50 encode it like the missing path of older entries.
+                ByteBuffer key = path.get(0);
+                AbstractType<?> keyType = ((CollectionType<?>) getIndexedColumn().type).nameComparator();
+                if (!key.hasRemaining() && keyType.asComparableBytes(key, ByteComparable.Version.OSS41) == null)
+                    return builder;
+            }
             builder.add(path.get(0));
+        }
 
         return builder;
     }

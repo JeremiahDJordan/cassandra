@@ -469,6 +469,43 @@ public abstract class CommitLogTest
                      segments.size());
     }
 
+    @Test
+    public void testDontDeleteIfMutationFollowsFlushedPosition()
+    {
+        Keyspace ks = Keyspace.open(KEYSPACE1);
+        ColumnFamilyStore cfs1 = ks.getColumnFamilyStore(STANDARD1);
+        ColumnFamilyStore cfs2 = ks.getColumnFamilyStore(STANDARD2);
+
+        Mutation rm = new RowUpdateBuilder(cfs1.metadata(), 0, "k")
+                      .clustering("bytes")
+                      .add("val", ByteBuffer.allocate(4))
+                      .build();
+
+        // The second mutation starts at the position that a flush of the first one has as its upper bound
+        CommitLog.instance.add(rm);
+        CommitLogPosition flushed = CommitLog.instance.getCurrentPosition();
+        CommitLog.instance.add(rm);
+        CommitLogPosition unflushed = CommitLog.instance.getCurrentPosition();
+        CommitLogSegment segment = CommitLog.instance.getSegmentManager().getActiveSegments().iterator().next();
+
+        // Adding mutations on another CF, large enough that new segments are created
+        Mutation rm2 = new RowUpdateBuilder(cfs2.metadata(), 0, "k")
+                       .clustering("bytes")
+                       .add("val", ByteBuffer.allocate(DatabaseDescriptor.getMaxMutationSize() - 200))
+                       .build();
+        for (int i = 0; i < 3; i++)
+            CommitLog.instance.add(rm2);
+
+        // "Flush" the first mutation and the second cf
+        CommitLog.instance.discardCompletedSegments(cfs1.metadata.id, CommitLogPosition.NONE, flushed);
+        CommitLog.instance.discardCompletedSegments(cfs2.metadata.id, CommitLogPosition.NONE, CommitLog.instance.getCurrentPosition());
+        assertTrue(CommitLog.instance.getSegmentManager().getActiveSegments().contains(segment));
+
+        // "Flush" the second mutation
+        CommitLog.instance.discardCompletedSegments(cfs1.metadata.id, flushed, unflushed);
+        assertFalse(CommitLog.instance.getSegmentManager().getActiveSegments().contains(segment));
+    }
+
     private String getDirtyCFIds(Collection<CommitLogSegment> segments)
     {
         return "Dirty tableIds: <"
@@ -684,10 +721,10 @@ public abstract class CommitLogTest
         try (OutputStream lout = new FileOutputStreamPlus(logFile))
         {
             lout.write(buf.array(), 0, buf.position());
-
-            //statics make it annoying to test things correctly
-            CommitLog.instance.recoverPath(logFile.path(), tolerateTruncation); //CASSANDRA-1119 / CASSANDRA-1179 throw on failure
         }
+
+        //statics make it annoying to test things correctly
+        CommitLog.instance.recoverPath(logFile.path(), tolerateTruncation); //CASSANDRA-1119 / CASSANDRA-1179 throw on failure
         return null;
     }
 
@@ -717,6 +754,35 @@ public abstract class CommitLogTest
             testRecovery(desc, new byte[0], 0, false);
             return null;
         }, CommitLogReplayException.class);
+    }
+
+    @Test
+    public void testRecoveryWithBadCompressorInLastSegment() throws Exception
+    {
+        CommitLogDescriptor desc = new CommitLogDescriptor(4, new ParameterizedClass("UnknownCompressor", null), EncryptionContextGenerator.createDisabledContext());
+        runExpecting(() -> {
+            testRecovery(desc, new byte[0], 0, true);
+            return null;
+        }, CommitLogReplayException.class);
+    }
+
+    @Test
+    public void testRecoveryWithoutKeyProviderInLastSegment() throws Exception
+    {
+        CommitLogDescriptor desc = new CommitLogDescriptor(4, null, EncryptionContextGenerator.createContext(true));
+        EncryptionContext context = DatabaseDescriptor.getEncryptionContext();
+        DatabaseDescriptor.setEncryptionContext(EncryptionContextGenerator.createDisabledContext());
+        try
+        {
+            runExpecting(() -> {
+                testRecovery(desc, new byte[0], 0, true);
+                return null;
+            }, CommitLogReplayException.class);
+        }
+        finally
+        {
+            DatabaseDescriptor.setEncryptionContext(context);
+        }
     }
 
     protected void runExpecting(Callable<Void> r, Class<?> expected)
