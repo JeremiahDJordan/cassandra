@@ -88,9 +88,11 @@ discards the index.
 | `false` | Run the index search to count matching rows: exact but slower. |
 
 The cluster-wide default is controlled by the system property
-`cassandra.sai.query_optimization.use_term_statistics` (dynamically updatable at runtime).
+`cassandra.sai.query_optimization.use_term_statistics` (dynamically updatable at runtime). If it is not set, the
+default is `true` for queries that only read indexes of format `JA`, and `false` if the table still writes an older
+format or any SSTable index of the query has one.
 
-**Example** — force coarse-grained estimates for one query:
+**Example** — count the matching rows with the index for one query:
 ```
 SELECT * FROM articles
   WHERE author = 'smith' AND topic = 'database'

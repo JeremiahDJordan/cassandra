@@ -66,7 +66,7 @@ public class OptimizerOptionsTest
 
         assertThat(opts.queryOptimizationLevel()).isEqualTo(0);
         assertThat(opts.intersectionClauseLimit()).isEqualTo(5);
-        assertThat(opts.useTermStatistics()).isFalse();
+        assertThat(opts.useTermStatistics(true)).isFalse();
         assertThat(opts.hybridSortOrder()).isEqualTo(OptimizerOptions.HybridSortOrder.SORT_THEN_FILTER);
     }
 
@@ -81,7 +81,7 @@ public class OptimizerOptionsTest
     public void testFromMapUseTermStatisticsTrue()
     {
         OptimizerOptions opts = OptimizerOptions.fromMap(Map.of(USE_TERM_STATISTICS, "true"));
-        assertThat(opts.useTermStatistics()).isTrue();
+        assertThat(opts.useTermStatistics(false)).isTrue();
     }
 
     @Test
@@ -102,8 +102,8 @@ public class OptimizerOptionsTest
     @Test
     public void testFromMapIsCaseInsensitiveForBooleans()
     {
-        assertThat(OptimizerOptions.fromMap(Map.of(USE_TERM_STATISTICS, "TRUE")).useTermStatistics()).isTrue();
-        assertThat(OptimizerOptions.fromMap(Map.of(USE_TERM_STATISTICS, "False")).useTermStatistics()).isFalse();
+        assertThat(OptimizerOptions.fromMap(Map.of(USE_TERM_STATISTICS, "TRUE")).useTermStatistics(false)).isTrue();
+        assertThat(OptimizerOptions.fromMap(Map.of(USE_TERM_STATISTICS, "False")).useTermStatistics(true)).isFalse();
     }
 
     @Test
@@ -195,7 +195,7 @@ public class OptimizerOptionsTest
         OptimizerOptions none = OptimizerOptions.NONE;
         assertThat(none.queryOptimizationLevel()).isEqualTo(CassandraRelevantProperties.SAI_QUERY_OPT_LEVEL.getInt());
         assertThat(none.intersectionClauseLimit()).isEqualTo(CassandraRelevantProperties.SAI_INTERSECTION_CLAUSE_LIMIT.getInt());
-        assertThat(none.useTermStatistics()).isEqualTo(CassandraRelevantProperties.SAI_QUERY_OPTIMIZATION_USE_TERM_STATISTICS.getBoolean());
+        assertTermStatisticsFallBack(none);
         assertThat(none.hybridSortOrder()).isEqualTo(OptimizerOptions.HybridSortOrder.AUTO);
     }
 
@@ -206,8 +206,30 @@ public class OptimizerOptionsTest
         OptimizerOptions opts = OptimizerOptions.fromMap(Map.of(QUERY_OPTIMIZATION_LEVEL, "0"));
         assertThat(opts.queryOptimizationLevel()).isEqualTo(0);
         assertThat(opts.intersectionClauseLimit()).isEqualTo(CassandraRelevantProperties.SAI_INTERSECTION_CLAUSE_LIMIT.getInt());
-        assertThat(opts.useTermStatistics()).isEqualTo(CassandraRelevantProperties.SAI_QUERY_OPTIMIZATION_USE_TERM_STATISTICS.getBoolean());
+        assertTermStatisticsFallBack(opts);
         assertThat(opts.hybridSortOrder()).isEqualTo(OptimizerOptions.HybridSortOrder.AUTO);
+    }
+
+    /**
+     * The system property has no default, so that the default of the index formats is used if nobody has set it.
+     */
+    private static void assertTermStatisticsFallBack(OptimizerOptions options)
+    {
+        CassandraRelevantProperties property = CassandraRelevantProperties.SAI_QUERY_OPTIMIZATION_USE_TERM_STATISTICS;
+        property.reset();
+        assertThat(options.useTermStatistics(true)).isTrue();
+        assertThat(options.useTermStatistics(false)).isFalse();
+        try
+        {
+            property.setBoolean(true);
+            assertThat(options.useTermStatistics(false)).isTrue();
+            property.setBoolean(false);
+            assertThat(options.useTermStatistics(true)).isFalse();
+        }
+        finally
+        {
+            property.reset();
+        }
     }
 
     // -------------------------------------------------------------------------

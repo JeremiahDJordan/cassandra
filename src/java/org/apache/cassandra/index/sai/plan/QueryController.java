@@ -740,7 +740,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 Tracing.trace("Per-query SAI options: opt_level={}, intersection_clause_limit={}, use_term_statistics={}, hybrid_sort_order={}",
                               optimizerOptions.queryOptimizationLevel(),
                               optimizerOptions.intersectionClauseLimit(),
-                              optimizerOptions.useTermStatistics(),
+                              usesTermStatistics(),
                               optimizerOptions.hybridSortOrder());
 
             Tracing.traceSensitive("Query execution plan:\n{}",
@@ -822,7 +822,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private void askForTermsDistributions(Operation.Node tree)
     {
         unaskedSegments.clear();
-        if (!optimizerOptions.useTermStatistics() || !indexFeatureSet.hasTermsHistogram())
+        if (!usesTermsHistograms())
             return;
 
         Set<IndexContext> contexts = new LinkedHashSet<>();
@@ -1762,7 +1762,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     boolean usesTermsHistograms()
     {
-        return indexFeatureSet.hasTermsHistogram() && optimizerOptions.useTermStatistics();
+        return indexFeatureSet.hasTermsHistogram() && usesTermStatistics();
+    }
+
+    private boolean usesTermStatistics()
+    {
+        return optimizerOptions.useTermStatistics(indexFeatureSet.usesTermsHistogramByDefault());
     }
 
     /**
@@ -2969,7 +2974,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             case PREFIX:
             case AUTOMATON:
             case GEO:
-                if (optimizerOptions.useTermStatistics() && hasTermsHistograms(predicate.context, scope))
+                if (usesTermStatistics() && hasTermsHistograms(predicate.context, scope))
                     return estimateMatchingRowCountUsingHistograms(predicate, scope);
                 if (isPrefixlessAutomaton(predicate)
                     && !hasCachedKeyIterator(predicate, scope)
