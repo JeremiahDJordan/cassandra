@@ -27,14 +27,11 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
-import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
-import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessageFlag;
@@ -47,6 +44,7 @@ import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.reads.sorted.RankedReads;
 import org.apache.cassandra.service.reads.sorted.SearchScores;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.service.reads.thresholds.WarningContext;
@@ -188,7 +186,7 @@ final class PageRequests
     /** Leave time after the wait for the coordinator to ask other nodes. */
     boolean mayRefuse(long deadline)
     {
-        return hasSpare && deadline - approxTime.now() > MILLISECONDS.toNanos(2 * NodeSearches.MAX_WAIT_MILLIS);
+        return hasSpare && deadline - approxTime.now() > MILLISECONDS.toNanos(2 * RankedReads.MAX_WAIT_MILLIS);
     }
 
     /**
@@ -210,50 +208,6 @@ final class PageRequests
     synchronized boolean canAskOthers()
     {
         return isTurnedAway(refusal) && first == null && hasSpare;
-    }
-
-    /**
-     * The page can ask twice even when the statistics had to ask twice.
-     */
-    List<ReplicaPlan.ForRangeRead> startPage(List<ReplicaPlan.ForRangeRead> plans, boolean mayAskOthers)
-    {
-        List<ReplicaPlan.ForRangeRead> nearest = withoutRefusal(plans);
-        first = null;
-        if (mayAskOthers)
-            checkSpare(nearest);
-        return nearest;
-    }
-
-    /** A node that has refused can't be a candidate even if its score is close to the others. */
-    List<ReplicaPlan.ForRangeRead> withoutRefusal(List<ReplicaPlan.ForRangeRead> plans)
-    {
-        if (first == null)
-            return plans;
-        InetAddressAndPort node = first.refusing;
-        Set<InetAddressAndPort> refused = Collections.singleton(node);
-        List<ReplicaPlan.ForRangeRead> result = new ArrayList<>(plans.size());
-        for (ReplicaPlan.ForRangeRead plan : plans)
-        {
-            if (plan.readCandidates().contains(node))
-            {
-                EndpointsForRange candidates = plan.readCandidates().without(refused);
-                EndpointsForRange contacts = plan.contacts();
-                if (contacts.contains(node))
-                {
-                    String datacenter = plan.consistencyLevel() == ConsistencyLevel.EACH_QUORUM ? DatabaseDescriptor.getEndpointSnitch().getDatacenter(node) : null;
-                    Replica spare = plan.firstUncontactedCandidate(replica -> datacenter == null || datacenter.equals(StatisticsRound.datacenter(replica)));
-                    if (spare == null)
-                        first.checkRefusal(plan.consistencyLevel(), 0, contacts.size());
-                    Set<InetAddressAndPort> chosen = new LinkedHashSet<>(contacts.endpoints());
-                    chosen.remove(node);
-                    chosen.add(spare.endpoint());
-                    contacts = candidates.keep(chosen);
-                }
-                plan = new ReplicaPlan.ForRangeRead(plan.keyspace(), plan.replicationStrategy(), plan.consistencyLevel(), plan.range(), candidates, contacts, plan.vnodeCount());
-            }
-            result.add(plan);
-        }
-        return result;
     }
 
     static boolean isTurnedAway(ReadFailureException failure)

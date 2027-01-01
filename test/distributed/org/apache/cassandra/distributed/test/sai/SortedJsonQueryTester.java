@@ -77,6 +77,8 @@ public abstract class SortedJsonQueryTester extends JsonIndexTestBase
                       .withTokenCount(tokens)
                       .withConfig(config -> config.with(Feature.GOSSIP, Feature.NETWORK)
                                                   .set("dynamic_snitch", false)
+                                                  // the rows of a page share 1/8 of it
+                                                  .set("internode_max_message_size", "512KiB")
                                                   .set("dynamic_snitch_badness_threshold", Double.MAX_VALUE)
                                                   .set("hinted_handoff_enabled", false))
                       .start();

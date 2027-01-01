@@ -28,6 +28,9 @@ import org.junit.Test;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.SortedReadCommand;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.ScanningJsonIndex;
@@ -36,7 +39,6 @@ import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -164,9 +166,9 @@ public class SlowRowsTest extends JsonCQLTester
         write(0, 0, "a");
         PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand("SELECT * FROM %s WHERE expr(" + index + ", '{\"sort\": {\"price\": 1}}')");
         RowKey key = RowKey.of(getCurrentColumnFamilyStore().decorateKey(ByteBufferUtil.bytes("k0")));
-        RowsRequest request = new RowsRequest(command, List.of(key), -1, 0);
-        NodeSearches.instance.stop(FBUtilities.getBroadcastAddressAndPort(), request.page);
-        assertThatThrownBy(() -> ReplicaSearch.rows(request, FBUtilities.getBroadcastAddressAndPort(), 0, Long.MAX_VALUE)).isInstanceOf(AbortedOperationException.class);
+        SortedReadCommand read = SortedReadCommand.rows(command, List.of(key), 1000, 1);
+        read.stop();
+        assertThatThrownBy(() -> rows(read)).isInstanceOf(AbortedOperationException.class);
         assertThat(SlowRows.count()).isZero();
     }
 
@@ -180,9 +182,20 @@ public class SlowRowsTest extends JsonCQLTester
         for (String id : keys(0, 40))
             keys.add(RowKey.of(getCurrentColumnFamilyStore().decorateKey(ByteBufferUtil.bytes(id))));
         SlowRows.forget();
-        RowsBatch batch = ReplicaSearch.rows(new RowsRequest(command, keys, 0, 0), FBUtilities.getBroadcastAddressAndPort(), 0, Long.MAX_VALUE).answer;
-        assertThat(batch.rows).hasSize(40);
+        assertThat(rows(SortedReadCommand.rows(command, keys, Long.MAX_VALUE, 1))).isEqualTo(40);
         assertThat(SlowRows.count()).isEqualTo(40);
         assertThat(SlowRows.most()).isGreaterThan(1);
+    }
+
+    private static int rows(SortedReadCommand read)
+    {
+        try (ReadExecutionController controller = read.executionController();
+             UnfilteredPartitionIterator partitions = read.executeLocally(controller))
+        {
+            int rows = 0;
+            for (; partitions.hasNext(); rows++)
+                partitions.next().close();
+            return rows;
+        }
     }
 }

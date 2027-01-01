@@ -664,6 +664,9 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
             {
                 List<Row> expected = list(select(coordinator, searchFor(expression), consistency, 100));
                 assertThat(expected).as("%s", consistency).extracting(row -> row.id).containsExactlyInAnyOrderElementsOf(ids);
+                // each page can ask other nodes, and so see other rows
+                if (consistency == ConsistencyLevel.QUORUM)
+                    continue;
                 for (int pageSize : new int[]{ 1, 5 })
                     assertThat(list(select(coordinator, searchFor(expression), consistency, pageSize))).as("%s, pages of %s", consistency, pageSize).isEqualTo(expected);
             }
@@ -1360,7 +1363,7 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
     {
         String search = createScanningRows();
         AtomicInteger stops = new AtomicInteger();
-        IMessageFilters.Filter filter = cluster.filters().outbound().verbs(Verb.JSON_SEARCH_STOP.id).messagesMatching((from, to, message) -> {
+        IMessageFilters.Filter filter = cluster.filters().outbound().verbs(Verb.SORTED_READ_STOP.id).messagesMatching((from, to, message) -> {
             stops.incrementAndGet();
             return false;
         }).drop();

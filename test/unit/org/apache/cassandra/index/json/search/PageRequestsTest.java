@@ -68,8 +68,8 @@ public class PageRequestsTest extends CQLTester
             PageRequests requests = new PageRequests(command, Dispatcher.RequestTime.forImmediateExecution(), QueryInfoTracker.ReadTracker.NOOP);
             AsyncPromise<ReplicaAnswer<String>> ofFull = new AsyncPromise<>();
             AsyncPromise<ReplicaAnswer<String>> ofOther = new AsyncPromise<>();
-            requests.send(node, Verb.JSON_SEARCH_REQ, "", () -> ofFull);
-            requests.send(node, Verb.JSON_SEARCH_REQ, "", () -> ofOther);
+            requests.send(node, Verb.JSON_STATISTICS_REQ, "", () -> ofFull);
+            requests.send(node, Verb.JSON_STATISTICS_REQ, "", () -> ofOther);
             ofFull.setFailure(new TooManySearchesException());
             ofOther.setSuccess(ReplicaAnswer.of(() -> {
                 if (!isTooLarge)

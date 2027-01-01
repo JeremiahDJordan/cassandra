@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.json;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -45,6 +46,7 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.SortedReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -66,9 +68,11 @@ import org.apache.cassandra.index.json.model.SpecialNames;
 import org.apache.cassandra.index.json.query.IdType;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
+import org.apache.cassandra.index.json.search.JsonOrder;
+import org.apache.cassandra.index.json.search.JsonSortedPager;
+import org.apache.cassandra.index.json.search.JsonSortedSearcher;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.search.SearchCounts;
-import org.apache.cassandra.index.json.search.SortedQueryPager;
 import org.apache.cassandra.index.json.text.ChosenWords;
 import org.apache.cassandra.index.json.text.KeyCount;
 import org.apache.cassandra.index.json.text.RankedText;
@@ -80,6 +84,7 @@ import org.apache.cassandra.index.json.vector.VectorColumn;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
+import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -88,6 +93,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
+import org.apache.cassandra.service.reads.sorted.SortedOrder;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.Pair;
@@ -729,15 +735,33 @@ public abstract class AbstractJsonIndex implements Index
         }
 
         @Override
+        public Searcher searcherFor(ReadCommand command)
+        {
+            return command instanceof SortedReadCommand ? new JsonSortedSearcher(AbstractJsonIndex.this, (SortedReadCommand) command) : super.searcherFor(command);
+        }
+
+        @Override
+        public SortedOrder sortedOrder()
+        {
+            return new JsonOrder((JsonExpression) postIndexQueryFilter().customExpression);
+        }
+
+        @Override
+        public SortedOrder sortedOrder(DataInputPlus in) throws IOException
+        {
+            return JsonOrder.deserialize((JsonExpression) postIndexQueryFilter().customExpression, in);
+        }
+
+        @Override
         public QueryPager pagerFor(PartitionRangeReadCommand command, @Nullable PagingState state)
         {
-            return expression(command).query().sort() == null ? null : new SortedQueryPager(command, state);
+            return expression(command).query().sort() == null ? null : new JsonSortedPager(command, state);
         }
 
         @Override
         public QueryPager pagerFor(SinglePartitionReadCommand.Group group, @Nullable PagingState state)
         {
-            return expression(group.queries.get(0)).query().sort() == null ? null : new SortedQueryPager(group, state);
+            return expression(group.queries.get(0)).query().sort() == null ? null : new JsonSortedPager(group, state);
         }
 
         @Override

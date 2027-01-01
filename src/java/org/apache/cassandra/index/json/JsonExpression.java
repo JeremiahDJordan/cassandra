@@ -275,6 +275,11 @@ public final class JsonExpression extends RowFilter.CustomExpression
         return parsed().keyColumns;
     }
 
+    public TableMetadata table()
+    {
+        return table;
+    }
+
     public Comparator<SortedPlace> order()
     {
         KeyColumns keys = keyColumns();

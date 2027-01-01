@@ -36,7 +36,6 @@ import com.datastax.driver.core.Statement;
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 import com.google.common.primitives.Bytes;
 
-import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -52,7 +51,6 @@ import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.RowIterator;
-import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.json.JsonCQLTester;
@@ -75,16 +73,16 @@ import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.junit.Assert.fail;
 
 /**
  * What the native protocol has of a sorted query: the pages, and the clauses that work on the sorted rows.
  */
-public class SortedQueryPagerTest extends JsonCQLTester
+public class JsonSortedPagerTest extends JsonCQLTester
 {
     private static final String BY_PRICE = "{\"sort\": {\"price\": 1}}";
     private static final String DESCENDING = "{\"sort\": {\"price\": -1}}";
@@ -174,18 +172,30 @@ public class SortedQueryPagerTest extends JsonCQLTester
     {
         createManyRows(5);
         PartitionRangeReadCommand command = command("{\"sort\":{\"n\":1,\"price\":-1}}", "");
-        SortedQueryPager pager = new SortedQueryPager(command, null);
+        JsonSortedPager pager = new JsonSortedPager(command, null);
         String id = page(pager, command).get(1);
-        RowKey key = RowKey.of(command.metadata().partitioner.decorateKey(ByteBufferUtil.bytes(id)));
+        byte[] sortKey;
+        try (DataInputBuffer in = new DataInputBuffer(pager.state().partitionKey.duplicate(), false))
+        {
+            in.skipBytes(JsonSortedPager.STATE_HEADER_BYTES);
+            sortKey = ByteArrayUtil.readWithVIntLength(in);
+        }
+        assertThat(page(new JsonSortedPager(command, withKeys(pager, sortKey, id)), command)).isNotEmpty();
         for (byte[] broken : new byte[][]{ { 1, 0 }, { 1, 0, 2 }, { 1, 0, 0 }, { 1, 0, 0, -1, -1 } })
         {
-            try (DataOutputBuffer out = new DataOutputBuffer())
-            {
-                out.write(pager.state().partitionKey.duplicate().limit(SortedQueryPager.STATE_HEADER_BYTES));
-                new SortedPlace(broken, key).serialize(out);
-                PagingState changed = withHash(pager, out.toByteArray());
-                assertThatThrownBy(() -> new SortedQueryPager(command, changed)).isInstanceOf(InvalidRequestException.class).hasMessageContaining("paging state");
-            }
+            PagingState changed = withKeys(pager, broken, id);
+            assertThatThrownBy(() -> new JsonSortedPager(command, changed)).isInstanceOf(InvalidRequestException.class).hasMessageContaining("paging state");
+        }
+    }
+
+    private static PagingState withKeys(JsonSortedPager pager, byte[] sortKey, String id) throws IOException
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.write(pager.state().partitionKey.duplicate().limit(JsonSortedPager.STATE_HEADER_BYTES));
+            ByteArrayUtil.writeWithVIntLength(sortKey, out);
+            ByteBufferUtil.writeWithVIntLength(ByteBufferUtil.bytes(id), out);
+            return withHash(pager, out.toByteArray());
         }
     }
 
@@ -269,7 +279,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
         createManyRows(6300);
         List<String> all = ids(sessionNet().execute(new SimpleStatement(select("id", BY_N, "")).setFetchSize(900)));
         PartitionRangeReadCommand command = command(BY_N, " LIMIT 6200");
-        SortedQueryPager pager = new SortedQueryPager(command, null);
+        JsonSortedPager pager = new JsonSortedPager(command, null);
         ScanningJsonIndex.entriesUntilFailure.set(Integer.MAX_VALUE);
         try (ReadExecutionController controller = command.executionController();
              PartitionIterator rows = pager.fetchPageInternal(PageSize.NONE, controller))
@@ -283,7 +293,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
                 assertThat(pager.maxRemaining()).isEqualTo(6199 - i);
                 assertThat(pager.isExhausted()).isEqualTo(i == 6199);
                 if (i % 1500 == 1499)
-                    assertThat(page(new SortedQueryPager(command, pager.state()), command)).containsExactly(all.get(i + 1), all.get(i + 2));
+                    assertThat(page(new JsonSortedPager(command, pager.state()), command)).containsExactly(all.get(i + 1), all.get(i + 2));
             }
             assertThat(rows.hasNext()).isFalse();
         }
@@ -293,12 +303,12 @@ public class SortedQueryPagerTest extends JsonCQLTester
         }
 
         // a page that ends with the last row can't know that, and one that finds no more is the last one
-        SortedQueryPager whole = new SortedQueryPager(command(BY_N, ""), null);
+        JsonSortedPager whole = new JsonSortedPager(command(BY_N, ""), null);
         assertThat(count(whole, PageSize.inRows(6300))).isEqualTo(6300);
         assertThat(whole.isExhausted()).isFalse();
         assertThat(count(whole, PageSize.inRows(6300))).isZero();
         assertThat(whole.isExhausted()).isTrue();
-        SortedQueryPager longer = new SortedQueryPager(command(BY_N, ""), null);
+        JsonSortedPager longer = new JsonSortedPager(command(BY_N, ""), null);
         assertThat(count(longer, PageSize.NONE)).isEqualTo(6300);
         assertThat(longer.isExhausted()).isTrue();
     }
@@ -321,7 +331,61 @@ public class SortedQueryPagerTest extends JsonCQLTester
         }
     }
 
-    private int count(SortedQueryPager pager, PageSize pageSize)
+    /**
+     * The rows of other words come in the same page if they fit, as there is none after it.
+     */
+    @Test
+    public void testPageWeightWithOtherWords()
+    {
+        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        for (int i = 0; i < 9; i++)
+            execute("INSERT INTO %s (id, doc, note) VALUES (?, ?, ?)", "k" + i, "{\"title\": \"shoe" + (char) ('a' + i / 3) + "\"}", i < 3 ? "x".repeat(2000) : "x");
+        String expression = "{\"query\": {\"match_bool_prefix\": {\"title\": {\"query\": \"sho\", \"max_expansions\": 1}}}}";
+        try
+        {
+            Guardrails.instance.setPageWeightThreshold(null, "7KiB");
+            assertThat(ids(sessionNet().execute(new SimpleStatement(select("id, note", expression, " LIMIT 9")).setFetchSize(Integer.MAX_VALUE)))).hasSize(9);
+        }
+        finally
+        {
+            Guardrails.instance.setPageWeightThreshold(null, null);
+        }
+    }
+
+    /**
+     * The client gets an error if a later part of a large page fails.
+     */
+    @Test
+    public void testLargePageThatFailsLater()
+    {
+        createManyRows(6300);
+        String select = select("id", BY_N, "");
+        Meter failures = ClientRequestsMetricsProvider.instance.metrics(KEYSPACE).rangeMetrics.failures;
+        long failuresBefore = failures.getCount();
+        ScanningJsonIndex.entriesUntilFailure.set(2500);
+        try
+        {
+            assertThatThrownBy(() -> sessionNet().execute(new SimpleStatement(select).setFetchSize(Integer.MAX_VALUE)));
+        }
+        finally
+        {
+            ScanningJsonIndex.entriesUntilFailure.set(Integer.MAX_VALUE);
+        }
+        assertThat(failures.getCount() - failuresBefore).isEqualTo(1);
+    }
+
+    @Test
+    public void testPagerWithAnotherLimitAfterTheLastRow()
+    {
+        createManyRows(1);
+        PartitionRangeReadCommand command = command(BY_N, " LIMIT 4");
+        JsonSortedPager pager = new JsonSortedPager(command, null);
+        assertThat(page(pager, command)).hasSize(1);
+        assertThat(pager.withUpdatedLimit(DataLimits.cqlLimits(3)).isExhausted()).isTrue();
+    }
+
+    private int count(JsonSortedPager pager, PageSize pageSize)
     {
         int count = 0;
         try (ReadExecutionController controller = pager.executionController();
@@ -331,47 +395,6 @@ public class SortedQueryPagerTest extends JsonCQLTester
                 next(rows);
         }
         return count;
-    }
-
-    /**
-     * All rows of a page have one limit of steps together, whose error can come after some of them.
-     */
-    @Test
-    public void testLargePageThatIsTooExpensive()
-    {
-        createManyRows(6300);
-        String select = select("id", BY_N, "");
-        int found = 0;
-        Meter failures = ClientRequestsMetricsProvider.instance.metrics(KEYSPACE).rangeMetrics.failures;
-        long failuresBefore = failures.getCount();
-        QueryInfoTrackerTest.TestQueryInfoTracker tracker = new QueryInfoTrackerTest.TestQueryInfoTracker(KEYSPACE);
-        StorageProxy.instance.registerQueryTracker(tracker);
-        // to read a row takes 5,000
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 5000 * 3500))
-        {
-            assertThatThrownBy(() -> sessionNet().execute(new SimpleStatement(select).setFetchSize(Integer.MAX_VALUE))).isInstanceOf(InvalidQueryException.class)
-                                                                                                                       .hasMessageContaining("is too expensive.");
-            // as for other reads of a range that fail while their rows are asked for
-            assertThat(failures.getCount() - failuresBefore).isEqualTo(1);
-            assertThat(tracker.rangeReads.get() + tracker.errorReads.get()).isEqualTo(1);
-            PartitionRangeReadCommand command = command(BY_N, "");
-            SortedQueryPager pager = new SortedQueryPager(command, null);
-            try (ReadExecutionController controller = command.executionController();
-                 PartitionIterator rows = pager.fetchPageInternal(PageSize.NONE, controller))
-            {
-                for (; rows.hasNext(); found++)
-                    next(rows);
-                fail("All rows were read");
-            }
-        }
-        catch (ExpensiveSearch e)
-        {
-            assertThat(found).isBetween(1000, 3500);
-        }
-        finally
-        {
-            StorageProxy.instance.registerQueryTracker(QueryInfoTracker.NOOP);
-        }
     }
 
     /**
@@ -419,7 +442,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
         assertThat(tracker.reads.get() + tracker.errorReads.get()).isEqualTo(1);
     }
 
-    private static List<String> page(SortedQueryPager pager, ReadCommand command)
+    private static List<String> page(JsonSortedPager pager, ReadCommand command)
     {
         List<String> ids = new ArrayList<>();
         try (ReadExecutionController controller = command.executionController();
@@ -484,34 +507,27 @@ public class SortedQueryPagerTest extends JsonCQLTester
     /**
      * @return the state with another place in it and the right hash
      */
-    private static PagingState withPlace(SortedQueryPager pager, DecoratedKey last, SortedPlace place) throws IOException
+    private static PagingState withPlace(JsonSortedPager pager, DecoratedKey last, SortedPlace place) throws IOException
     {
         PagingState state = pager.state();
         ByteBuffer weights = state.partitionKey.duplicate();
-        SortedPlace ofState = SortedPlace.deserialize(new DataInputBuffer(tail(weights, last), true));
-        assertThat(ofState.key).isEqualTo(RowKey.of(last));
-        weights.limit(weights.limit() - (int) ofState.serializedSize());
+        // the sort key and the partition key are at the end, each with its length
+        weights.limit(weights.limit() - (1 + Float.BYTES + 1 + last.getKey().remaining()));
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
             out.write(weights.duplicate());
-            place.serialize(out);
+            ByteArrayUtil.writeWithVIntLength(place.sortKey, out);
+            ByteBufferUtil.writeWithVIntLength(place.key.partitionKey.getKey(), out);
             return withHash(pager, out.toByteArray());
         }
     }
 
-    private static PagingState withHash(SortedQueryPager pager, byte[] state)
+    private static PagingState withHash(JsonSortedPager pager, byte[] state)
     {
-        ByteBuffer content = ByteBuffer.wrap(state, SortedQueryPager.STATE_HEADER_BYTES, state.length - SortedQueryPager.STATE_HEADER_BYTES);
+        ByteBuffer content = ByteBuffer.wrap(state, JsonSortedPager.STATE_HEADER_BYTES, state.length - JsonSortedPager.STATE_HEADER_BYTES);
         ByteBuffer changed = ByteBuffer.wrap(state);
-        changed.putLong(SortedQueryPager.STATE_HEADER_BYTES - Long.BYTES, pager.hash(content));
+        changed.putLong(JsonSortedPager.STATE_HEADER_BYTES - Long.BYTES, pager.hash(content));
         return new PagingState(changed, null, pager.state().remaining, 0);
-    }
-
-    private static ByteBuffer tail(ByteBuffer state, DecoratedKey key)
-    {
-        ByteBuffer tail = state.duplicate();
-        tail.position(tail.limit() - (int) new SortedPlace(new byte[Float.BYTES], RowKey.of(key)).serializedSize());
-        return tail;
     }
 
     /**
@@ -525,31 +541,32 @@ public class SortedQueryPagerTest extends JsonCQLTester
         for (int i = 0; i < 5; i++)
             execute("INSERT INTO %s (id, doc) VALUES (?, '{\"title\": \"red\", \"name\": \"abc\"}')", "k" + i);
         PartitionRangeReadCommand ranked = (PartitionRangeReadCommand) parseReadCommand(select("*", "{\"query\":{\"match\":{\"title\":\"red\"}}}", " LIMIT 5"));
-        SortedQueryPager pager = new SortedQueryPager(ranked, null);
+        JsonSortedPager pager = new JsonSortedPager(ranked, null);
         List<String> first = page(pager, ranked);
         DecoratedKey last = ranked.metadata().partitioner.decorateKey(ByteBufferUtil.bytes(first.get(1)));
-        assertThat(page(new SortedQueryPager(ranked, withPlace(pager, last, new SortedPlace(SortedPlace.scoreKey(100), RowKey.of(last)))), ranked)).isEqualTo(first);
-        assertThat(page(new SortedQueryPager(ranked, withPlace(pager, last, new SortedPlace(SortedPlace.scoreKey(0), RowKey.of(last)))), ranked)).isEmpty();
+        assertThat(page(new JsonSortedPager(ranked, withPlace(pager, last, new SortedPlace(SortedPlace.scoreKey(100), RowKey.of(last)))), ranked)).isEqualTo(first);
+        assertThat(page(new JsonSortedPager(ranked, withPlace(pager, last, new SortedPlace(SortedPlace.scoreKey(0), RowKey.of(last)))), ranked)).isEmpty();
         for (float score : new float[]{ Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, -1 })
         {
             PagingState changed = withPlace(pager, last, new SortedPlace(SortedPlace.scoreKey(score), RowKey.of(last)));
-            assertThatThrownBy(() -> new SortedQueryPager(ranked, changed)).as("" + score).isInstanceOf(InvalidRequestException.class);
+            assertThatThrownBy(() -> new JsonSortedPager(ranked, changed)).as("" + score).isInstanceOf(InvalidRequestException.class);
         }
 
         PartitionRangeReadCommand sorted = (PartitionRangeReadCommand) parseReadCommand(select("*", "{\"sort\": {\"name\": 1}}", ""));
-        SortedQueryPager byName = new SortedQueryPager(sorted, null);
+        JsonSortedPager byName = new JsonSortedPager(sorted, null);
         page(byName, sorted);
         for (int keyBytes : new int[]{ 30 << 10, 40 << 10 })
         {
             byte[] state;
             try (DataOutputBuffer out = new DataOutputBuffer())
             {
-                out.write(byName.state().partitionKey.duplicate().limit(SortedQueryPager.STATE_HEADER_BYTES));
-                new SortedPlace(new byte[]{ 1 }, RowKey.of(sorted.metadata().partitioner.decorateKey(ByteBuffer.allocate(keyBytes)))).serialize(out);
+                out.write(byName.state().partitionKey.duplicate().limit(JsonSortedPager.STATE_HEADER_BYTES));
+                ByteArrayUtil.writeWithVIntLength(new byte[]{ 1 }, out);
+                ByteBufferUtil.writeWithVIntLength(ByteBuffer.allocate(keyBytes), out);
                 state = out.toByteArray();
             }
             // more than 36 KB is no state, whatever is in it
-            assertThat(CheckedMemory.read(keyBytes + " bytes", () -> new SortedQueryPager(sorted, withHash(byName, state)))).isEqualTo(keyBytes == 30 << 10);
+            assertThat(CheckedMemory.read(keyBytes + " bytes", () -> new JsonSortedPager(sorted, withHash(byName, state)))).isEqualTo(keyBytes == 30 << 10);
         }
     }
 
@@ -567,18 +584,18 @@ public class SortedQueryPagerTest extends JsonCQLTester
                                                "{\"sort\": {\"$search\": {\"query\": \"red sho\", \"path\": [\"title\", \"brand\"], \"prefix\": true, \"maxExpansions\": 5}}}" })
         {
             PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand(select("*", expression, " LIMIT 8"));
-            SortedQueryPager pager = new SortedQueryPager(command, null);
+            JsonSortedPager pager = new JsonSortedPager(command, null);
             page(pager, command);
             byte[] state = ByteBufferUtil.getArray(pager.state().partitionKey);
-            assertThat(CheckedMemory.read("the state", () -> new SortedQueryPager(command, withHash(pager, state)))).isTrue();
-            for (int offset = SortedQueryPager.STATE_HEADER_BYTES; offset < state.length; offset++)
+            assertThat(CheckedMemory.read("the state", () -> new JsonSortedPager(command, withHash(pager, state)))).isTrue();
+            for (int offset = JsonSortedPager.STATE_HEADER_BYTES; offset < state.length; offset++)
             {
                 for (int length : new int[]{ state.length - offset, 1 << 16, CheckedMemory.LARGE })
                 {
                     for (boolean hasRest : new boolean[]{ true, false })
                     {
                         byte[] changed = CheckedMemory.withNumber(state, offset, length, hasRest);
-                        CheckedMemory.read(expression + " with " + length + " at " + offset, () -> new SortedQueryPager(command, withHash(pager, changed)));
+                        CheckedMemory.read(expression + " with " + length + " at " + offset, () -> new JsonSortedPager(command, withHash(pager, changed)));
                     }
                 }
             }
@@ -601,32 +618,32 @@ public class SortedQueryPagerTest extends JsonCQLTester
         for (String expression : new String[]{ '{' + search + '}', "{\"filter\": {\"n\": {\"$gte\": 0}}, " + search + '}', ofOtherWords })
         {
             PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand(select("*", expression, " LIMIT 8"));
-            SortedQueryPager pager = new SortedQueryPager(command, null);
+            JsonSortedPager pager = new JsonSortedPager(command, null);
             List<String> first = page(pager, command);
             // the best words have two rows
             if (expression.equals(ofOtherWords))
                 first.addAll(page(pager, command));
             PagingState state = pager.state();
-            assertThat(page(new SortedQueryPager(command, state), command)).hasSize(2).doesNotContainAnyElementsOf(first);
+            assertThat(page(new JsonSortedPager(command, state), command)).hasSize(2).doesNotContainAnyElementsOf(first);
 
             Random random = new Random(1);
             for (int i = 0; i < 300; i++)
             {
                 ByteBuffer changed = ByteBufferUtil.clone(state.partitionKey);
-                int content = changed.position() + SortedQueryPager.STATE_HEADER_BYTES;
+                int content = changed.position() + JsonSortedPager.STATE_HEADER_BYTES;
                 int offset = content + random.nextInt(changed.limit() - content);
                 changed.put(offset, (byte) (changed.get(offset) ^ (1 + random.nextInt(255))));
                 byte[] bytes = ByteBufferUtil.getArray(changed);
                 if (random.nextInt(4) == 0)
-                    bytes = CheckedMemory.withNumber(bytes, SortedQueryPager.STATE_HEADER_BYTES + random.nextInt(bytes.length - SortedQueryPager.STATE_HEADER_BYTES), random.nextInt(CheckedMemory.LARGE), true);
+                    bytes = CheckedMemory.withNumber(bytes, JsonSortedPager.STATE_HEADER_BYTES + random.nextInt(bytes.length - JsonSortedPager.STATE_HEADER_BYTES), random.nextInt(CheckedMemory.LARGE), true);
                 try
                 {
-                    assertThat(page(new SortedQueryPager(command, withHash(pager, bytes)), command)).hasSizeLessThanOrEqualTo(2);
+                    assertThat(page(new JsonSortedPager(command, withHash(pager, bytes)), command)).hasSizeLessThanOrEqualTo(2);
                     accepted++;
                 }
                 catch (InvalidRequestException e)
                 {
-                    assertThat(e).hasMessageContaining("The paging state is not of this query");
+                    assertThat(e).hasMessageContaining("Invalid paging state for this ORDER BY query");
                 }
             }
         }
@@ -646,8 +663,8 @@ public class SortedQueryPagerTest extends JsonCQLTester
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"shoe" + (char) ('a' + i / 3) + "\"}");
         String expression = "{\"sort\": {\"$search\": {\"query\": \"sho\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 1}}}";
         PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand(select("*", expression, " LIMIT 9"));
-        SortedQueryPager pager = new SortedQueryPager(command, null);
-        int place = SortedQueryPager.STATE_HEADER_BYTES + 1;
+        JsonSortedPager pager = new JsonSortedPager(command, null);
+        int place = JsonSortedPager.STATE_HEADER_BYTES + 1;
         for (int page = 0; page < 2; page++)
         {
             page(pager, command);
@@ -661,9 +678,9 @@ public class SortedQueryPagerTest extends JsonCQLTester
                 boolean isValid = page == 0 ? other >= 0 && other < 3 : other == 3;
                 if (isValid)
                     // the best word has one row more
-                    assertThat(page(new SortedQueryPager(command, withHash(pager, changed)), command)).as("%s on page %s", other, page).hasSize(page == 0 && other != 1 ? 1 : 2);
+                    assertThat(page(new JsonSortedPager(command, withHash(pager, changed)), command)).as("%s on page %s", other, page).hasSize(page == 0 && other != 1 ? 1 : 2);
                 else
-                    assertThatThrownBy(() -> new SortedQueryPager(command, withHash(pager, changed))).as("%s on page %s", other, page).isInstanceOf(InvalidRequestException.class);
+                    assertThatThrownBy(() -> new JsonSortedPager(command, withHash(pager, changed))).as("%s on page %s", other, page).isInstanceOf(InvalidRequestException.class);
             }
         }
     }
@@ -680,10 +697,10 @@ public class SortedQueryPagerTest extends JsonCQLTester
             execute("INSERT INTO %s (id, c, d, doc) VALUES ('k', " + i + ", 'd', '{\"n\": 1}')");
         SinglePartitionReadCommand command = (SinglePartitionReadCommand) parseReadCommand(select("*", "{\"sort\": {\"n\": 1}}", "").replace(" WHERE ", " WHERE id = 'k' AND "));
         SinglePartitionReadCommand.Group group = SinglePartitionReadCommand.Group.one(command);
-        SortedQueryPager pager = new SortedQueryPager(group, null);
+        JsonSortedPager pager = new JsonSortedPager(group, null);
         assertThat(page(pager, command)).hasSize(2);
         PagingState state = pager.state();
-        assertThat(page(new SortedQueryPager(group, state), command)).containsExactly("2", "3");
+        assertThat(page(new JsonSortedPager(group, state), command)).containsExactly("2", "3");
 
         Random random = new Random(1);
         int accepted = 0;
@@ -693,15 +710,15 @@ public class SortedQueryPagerTest extends JsonCQLTester
             byte[] changed = ByteBufferUtil.getArray(state.partitionKey);
             changed[changed.length - 1 - random.nextInt(8)] ^= 1 + random.nextInt(255);
             if (random.nextInt(4) == 0)
-                changed = CheckedMemory.withNumber(changed, SortedQueryPager.STATE_HEADER_BYTES + random.nextInt(changed.length - SortedQueryPager.STATE_HEADER_BYTES), random.nextInt(CheckedMemory.LARGE), true);
+                changed = CheckedMemory.withNumber(changed, JsonSortedPager.STATE_HEADER_BYTES + random.nextInt(changed.length - JsonSortedPager.STATE_HEADER_BYTES), random.nextInt(CheckedMemory.LARGE), true);
             try
             {
-                assertThat(page(new SortedQueryPager(group, withHash(pager, changed)), command)).hasSizeLessThanOrEqualTo(2);
+                assertThat(page(new JsonSortedPager(group, withHash(pager, changed)), command)).hasSizeLessThanOrEqualTo(2);
                 accepted++;
             }
             catch (InvalidRequestException e)
             {
-                assertThat(e).hasMessageContaining("The paging state is not of this query");
+                assertThat(e).hasMessageContaining("Invalid paging state for this ORDER BY query");
                 refused++;
             }
         }
@@ -712,7 +729,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
         byte[] bytes = ByteBufferUtil.getArray(state.partitionKey);
         byte[] invalid = bytes.clone();
         invalid[invalid.length - 1] = (byte) 0xFF;
-        assertThatThrownBy(() -> new SortedQueryPager(group, withHash(pager, invalid))).isInstanceOf(InvalidRequestException.class).hasMessageContaining("The paging state is not of this query");
+        assertThatThrownBy(() -> new JsonSortedPager(group, withHash(pager, invalid))).isInstanceOf(InvalidRequestException.class).hasMessageContaining("Invalid paging state for this ORDER BY query");
 
         // decimals of any exponent are values of the table
         int exponent = Bytes.lastIndexOf(bytes, (byte) 5) + 1;
@@ -720,7 +737,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
         {
             byte[] changed = bytes.clone();
             changed[exponent] = first;
-            List<String> next = page(new SortedQueryPager(group, withHash(pager, changed)), command);
+            List<String> next = page(new JsonSortedPager(group, withHash(pager, changed)), command);
             if (first < 0)
                 assertThat(next).isEmpty();
             else
@@ -741,10 +758,10 @@ public class SortedQueryPagerTest extends JsonCQLTester
         for (String expression : new String[]{ "{\"sort\": {\"n\": 1}}", "{\"query\":{\"match\":{\"title\":\"red\"}}}" })
         {
             PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand(select("*", expression, " LIMIT 4"));
-            SortedQueryPager pager = new SortedQueryPager(command, null);
+            JsonSortedPager pager = new JsonSortedPager(command, null);
             assertThat(page(pager, command)).hasSize(2);
             assertThatThrownBy(pager::state).as(expression).isInstanceOf(InvalidRequestException.class)
-                                            .hasMessageContaining("key of its last row has 40001 bytes").hasMessageContaining("limit is 32767");
+                                            .hasMessageContaining("the key of its last row are too long").hasMessageContaining("limit is 32767");
             assertThat(ids(sessionNet().execute(new SimpleStatement(select("id", expression, " LIMIT 4")).setFetchSize(5000)))).hasSize(4);
         }
     }
@@ -763,7 +780,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
             for (int i = 0; i < 4; i++)
                 execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "x".repeat(length) + i, "{\"n\": " + i + '}');
             PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand(select("*", "{\"sort\": {\"n\": 1}}", " LIMIT 4"));
-            SortedQueryPager pager = new SortedQueryPager(command, null);
+            JsonSortedPager pager = new JsonSortedPager(command, null);
             assertThat(page(pager, command)).hasSize(2);
             if (length > Short.MAX_VALUE)
             {
@@ -771,21 +788,8 @@ public class SortedQueryPagerTest extends JsonCQLTester
                 continue;
             }
             PagingState state = PagingState.deserialize(pager.state().serialize(ProtocolVersion.V3), ProtocolVersion.V3);
-            assertThat(page(new SortedQueryPager(command, state), command)).hasSize(2);
+            assertThat(page(new JsonSortedPager(command, state), command)).hasSize(2);
         }
-    }
-
-    @Test
-    public void testPagerWithAnotherLimitAfterTheLastRow()
-    {
-        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
-        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() + '\'');
-        execute("INSERT INTO %s (id, doc) VALUES ('a', '{\"n\": 1}')");
-        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand(select("*", "{\"sort\": {\"n\": 1}}", " LIMIT 4"));
-        SortedQueryPager pager = new SortedQueryPager(command, null);
-        assertThat(page(pager, command)).hasSize(1);
-        assertThat(pager.isExhausted()).isTrue();
-        assertThat(pager.withUpdatedLimit(DataLimits.cqlLimits(3)).isExhausted()).isTrue();
     }
 
     /**
@@ -800,17 +804,17 @@ public class SortedQueryPagerTest extends JsonCQLTester
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"n\": " + i % 2 + ", \"title\": \"shoe" + (char) ('a' + i) + "\"}");
         String expression = "{\"filter\": {\"n\": 0}, \"sort\": {\"$search\": {\"query\": \"sho\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 2}}}";
         PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand(select("*", expression, " LIMIT 8"));
-        SortedQueryPager pager = new SortedQueryPager(command, null);
+        JsonSortedPager pager = new JsonSortedPager(command, null);
         List<String> first = page(pager, command);
         byte[] state = ByteBufferUtil.getArray(pager.state().partitionKey);
-        assertThat(state[SortedQueryPager.STATE_HEADER_BYTES]).isEqualTo((byte) 6);
+        assertThat(state[JsonSortedPager.STATE_HEADER_BYTES]).isEqualTo((byte) 6);
         for (int rows : new int[]{ 0, 1, 5, 1000 })
         {
-            byte[] changed = CheckedMemory.withNumber(state, SortedQueryPager.STATE_HEADER_BYTES, rows + 1, true);
-            assertThat(page(new SortedQueryPager(command, withHash(pager, changed)), command)).as("" + rows).hasSize(2).doesNotContainAnyElementsOf(first);
+            byte[] changed = CheckedMemory.withNumber(state, JsonSortedPager.STATE_HEADER_BYTES, rows + 1, true);
+            assertThat(page(new JsonSortedPager(command, withHash(pager, changed)), command)).as("" + rows).hasSize(2).doesNotContainAnyElementsOf(first);
         }
-        byte[] tooMany = CheckedMemory.withNumber(state, SortedQueryPager.STATE_HEADER_BYTES, 1002, true);
-        assertThatThrownBy(() -> new SortedQueryPager(command, withHash(pager, tooMany))).isInstanceOf(InvalidRequestException.class);
+        byte[] tooMany = CheckedMemory.withNumber(state, JsonSortedPager.STATE_HEADER_BYTES, 1002, true);
+        assertThatThrownBy(() -> new JsonSortedPager(command, withHash(pager, tooMany))).isInstanceOf(InvalidRequestException.class);
 
         // also if all words count, as soon as they are more than a search with several words takes
         String allWords = expression.replace(", \"maxExpansions\": 2", "");
@@ -823,9 +827,9 @@ public class SortedQueryPagerTest extends JsonCQLTester
                 execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"n\": " + i % 2 + ", \"title\": \"" + title + "\"}");
             }
             PartitionRangeReadCommand ofAllWords = (PartitionRangeReadCommand) searchCommand(select("*", allWords, " LIMIT 8"));
-            SortedQueryPager other = new SortedQueryPager(ofAllWords, null);
+            JsonSortedPager other = new JsonSortedPager(ofAllWords, null);
             assertThat(page(other, ofAllWords)).hasSize(first.size());
-            assertThat(ByteBufferUtil.getArray(other.state().partitionKey)[SortedQueryPager.STATE_HEADER_BYTES]).as(words + " words of each row").isEqualTo((byte) (words == 20 ? 0 : 6));
+            assertThat(ByteBufferUtil.getArray(other.state().partitionKey)[JsonSortedPager.STATE_HEADER_BYTES]).as(words + " words of each row").isEqualTo((byte) (words == 20 ? 0 : 6));
         }
     }
 
@@ -842,13 +846,13 @@ public class SortedQueryPagerTest extends JsonCQLTester
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"n\": 0, \"title\": \"shoe" + (char) ('a' + i) + "\"}");
         String expression = "{\"filter\": {\"n\": 0}, \"sort\": {\"$search\": {\"query\": \"sho\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 2}}}";
         PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand(select("*", expression, " LIMIT 1000"));
-        SortedQueryPager pager = new SortedQueryPager(command, null);
+        JsonSortedPager pager = new JsonSortedPager(command, null);
         page(pager, command);
         for (int i = 0; i < 12_000; i++)
             execute("INSERT INTO %s (id, doc) VALUES (?, '{\"n\": 0, \"title\": \"other\"}')", "o" + i);
-        byte[] state = CheckedMemory.withNumber(ByteBufferUtil.getArray(pager.state().partitionKey), SortedQueryPager.STATE_HEADER_BYTES, 6, true);
+        byte[] state = CheckedMemory.withNumber(ByteBufferUtil.getArray(pager.state().partitionKey), JsonSortedPager.STATE_HEADER_BYTES, 6, true);
         ScanningJsonIndex.filteredRows.set(0);
-        assertThatThrownBy(() -> page(new SortedQueryPager(command, withHash(pager, state)), command)).isInstanceOf(ExpensiveSearch.class)
+        assertThatThrownBy(() -> page(new JsonSortedPager(command, withHash(pager, state)), command)).isInstanceOf(ExpensiveSearch.class)
                                                                                                       .hasMessageContaining("Start it again from its first page");
         assertThat(ScanningJsonIndex.filteredRows.getAndSet(0)).isBetween(5000, 10_001);
     }

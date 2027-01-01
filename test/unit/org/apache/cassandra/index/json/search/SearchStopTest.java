@@ -17,7 +17,6 @@
 package org.apache.cassandra.index.json.search;
 
 import java.io.IOException;
-import java.util.Collections;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -38,7 +37,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-public class SearchBatchTest
+public class SearchStopTest
 {
     private static final int VERSION = MessagingService.current_version;
 
@@ -51,24 +50,6 @@ public class SearchBatchTest
     private static SortedPlace place()
     {
         return new SortedPlace(SortedPlace.scoreKey(1.5f), RowKey.of(DatabaseDescriptor.getPartitioner().decorateKey(ByteBufferUtil.bytes("key"))));
-    }
-
-    @Test
-    public void testHitWithoutRow() throws IOException
-    {
-        SearchBatch batch = new SearchBatch(Collections.singletonList(new SearchBatch.Hit(place(), ByteBufferUtil.bytes("digest"), null)), true, 300);
-        try (DataOutputBuffer out = new DataOutputBuffer())
-        {
-            SearchBatch.serializer.serialize(batch, out, VERSION);
-            assertThat(SearchBatch.serializer.serializedSize(batch, VERSION)).isEqualTo(out.getLength());
-            SearchBatch read = SearchBatch.serializer.deserialize(new DataInputBuffer(out.toByteArray()), VERSION);
-            assertThat(read.hits).hasSize(1);
-            assertThat(read.hits.get(0).place).isEqualTo(place());
-            assertThat(read.hits.get(0).digest).isEqualTo(ByteBufferUtil.bytes("digest"));
-            assertThat(read.hits.get(0).row).isNull();
-            assertThat(read.isLast).isTrue();
-            assertThat(read.usedSteps).isEqualTo(300);
-        }
     }
 
     @Test

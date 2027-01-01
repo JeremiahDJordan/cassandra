@@ -337,10 +337,10 @@ public class JsonPartitionsTest extends JsonPartitionsTester
 
         String all = query.replace("id IN ('k1', 'k3', 'k5', 'k7') AND ", "");
         for (String other : new String[]{ select("id IN ('k1', 'k3', 'k5')", BY_PRICE), select("id IN ('k1', 'k3', 'k5', 'k7', 'k9')", BY_PRICE), select("id = 'k1'", BY_PRICE), all })
-            assertThatThrownBy(() -> page(other, 2, state)).as(other).isInstanceOf(InvalidQueryException.class).hasMessage("The paging state is not of this query");
+            assertThatThrownBy(() -> page(other, 2, state)).as(other).isInstanceOf(InvalidQueryException.class).hasMessage("Invalid paging state for this ORDER BY query. It can be from another query or from before a change of the index");
         page(all, 2, null);
         byte[] ofAll = lastState;
-        assertThatThrownBy(() -> page(query, 2, ofAll)).isInstanceOf(InvalidQueryException.class).hasMessage("The paging state is not of this query");
+        assertThatThrownBy(() -> page(query, 2, ofAll)).isInstanceOf(InvalidQueryException.class).hasMessage("Invalid paging state for this ORDER BY query. It can be from another query or from before a change of the index");
     }
 
     /**
