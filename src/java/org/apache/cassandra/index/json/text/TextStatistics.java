@@ -106,6 +106,14 @@ public final class TextStatistics
      */
     public static TextStatistics of(TextQuery query, List<? extends TextIndex> all, SearchLimit work) throws IOException
     {
+        return of(query, all, null, work);
+    }
+
+    /**
+     * @param found words of some of the segments, {@code null} for none
+     */
+    public static TextStatistics of(TextQuery query, List<? extends TextIndex> all, @Nullable PatternWords found, SearchLimit work) throws IOException
+    {
         TextStatistics statistics = new TextStatistics(query);
         int patterns = 0;
         for (TextQuery.Word word : query.words())
@@ -125,7 +133,7 @@ public final class TextStatistics
             for (int word = 0; word < query.words().size(); word++)
             {
                 if (query.words().get(word).isAt(i) && query.words().get(word).pattern() != null)
-                    namedAll[word][i] = statistics.addExpansions(query, word, i, all, limits[word], work);
+                    namedAll[word][i] = statistics.addExpansions(query, word, i, all, found, limits[word], work);
             }
         }
         for (int word = 0; patterns > 0 && !query.isCrossFields() && word < query.words().size(); word++)
@@ -383,12 +391,12 @@ public final class TextStatistics
     /**
      * @return whether these are all words at the path that match
      */
-    private boolean addExpansions(TextQuery query, int word, int i, List<? extends TextIndex> all, int limit, SearchLimit work) throws IOException
+    private boolean addExpansions(TextQuery query, int word, int i, List<? extends TextIndex> all, @Nullable PatternWords found, int limit, SearchLimit work) throws IOException
     {
         byte[] itself = query.words().get(word).terms().get(0);
         List<Words> sources = new ArrayList<>(all.size());
         for (TextIndex index : all)
-            sources.add(index.wordList(query.path(i)));
+            sources.add(found == null ? index.wordList(query.path(i)) : found.wordList(index, query.path(i), query.words().get(word).pattern()));
         // one more shows that there are others
         LimitedWords.Steps steps = new LimitedWords.Steps(work, true);
         List<Expansion> expansions = query.words().get(word).expansions(sources, limit + 1, steps);
