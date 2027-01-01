@@ -117,7 +117,10 @@ final class JsonSortedEntries extends BatchedEntries
         this.isDescending = sort.fields().get(0).isDescending;
         this.start = after == null ? null : start(after);
         this.firstStart = null;
-        this.batch = Math.min(maxBatch, Math.max(firstBatch, conditions.reads(Math.min(limit, firstBatch))));
+        int wanted = Math.min(limit, firstBatch);
+        long reads = conditions.reads(wanted);
+        // another search takes longer than to find a few rows more, and every other estimate is too low
+        this.batch = (int) Math.min(maxBatch, Math.max(firstBatch, reads + (reads - wanted) / 2));
         this.inSeveral = null;
         this.isFoundByFirst = filter.divided() != null && columnsOfPlace() != null && indexGroup.index.pathOfPlace(sort) != null;
         try
