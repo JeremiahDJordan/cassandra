@@ -17,6 +17,8 @@
  */
 package org.apache.cassandra.service;
 
+import java.util.UUID;
+
 import org.apache.cassandra.db.SinglePartitionReadQuery;
 import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
@@ -42,5 +44,5 @@ public interface CASRequest
      * The updates to perform of a CAS success. The values fetched using the readFilter()
      * are passed as argument.
      */
-    public PartitionUpdate makeUpdates(FilteredPartition current) throws InvalidRequestException;
+    public PartitionUpdate makeUpdates(FilteredPartition current, UUID ballot) throws InvalidRequestException;
 }
