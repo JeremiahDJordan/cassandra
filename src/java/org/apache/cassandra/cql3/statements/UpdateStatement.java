@@ -100,7 +100,7 @@ public class UpdateStatement extends ModificationStatement
     }
 
     @Override
-    protected ModificationStatement withOperations(Operations operations)
+    protected ModificationStatement with(Operations operations, Attributes attrs)
     {
         return new UpdateStatement(getRawCQLStatement(), type, bindVariables, metadata, operations, restrictions, conditions, attrs, source);
     }

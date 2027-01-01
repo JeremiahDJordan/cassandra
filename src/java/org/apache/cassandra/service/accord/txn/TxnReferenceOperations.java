@@ -24,11 +24,19 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
+import accord.utils.Invariants;
+
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.DeletionInfo;
 import org.apache.cassandra.db.TypeSizes;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.ComplexColumnData;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.io.ParameterisedVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.accord.serializers.TableMetadatas;
 import org.apache.cassandra.service.accord.serializers.Version;
@@ -83,6 +91,57 @@ public class TxnReferenceOperations
     public boolean isEmpty()
     {
         return regulars.isEmpty() && statics.isEmpty();
+    }
+
+    /**
+     * Leaves out the operations on the data of a row that the deletions of the update cover. A deletion that comes before new
+     * elements of a collection is older than {@code timestamp}, and covers none of them.
+     */
+    public TxnReferenceOperations withoutDeleted(PartitionUpdate update, long timestamp)
+    {
+        if (isEmpty())
+            return this;
+
+        Invariants.require(clusterings.size() <= 1, "Operations on several rows");
+        return new TxnReferenceOperations(metadata, clusterings,
+                                          withoutDeleted(regulars, clusterings.isEmpty() ? null : clusterings.get(0), update, timestamp),
+                                          withoutDeleted(statics, Clustering.STATIC_CLUSTERING, update, timestamp));
+    }
+
+    private static List<TxnReferenceOperation> withoutDeleted(List<TxnReferenceOperation> operations, Clustering<?> clustering, PartitionUpdate update, long timestamp)
+    {
+        if (operations.isEmpty())
+            return operations;
+
+        DeletionInfo deletionInfo = update.deletionInfo();
+        boolean isStatic = clustering == Clustering.STATIC_CLUSTERING;
+        if (!deletionInfo.getPartitionDeletion().isLive() || (!isStatic && deletionInfo.rangeCovering(clustering) != null))
+            return Collections.emptyList();
+
+        Row row = isStatic ? update.staticRow() : update.getRow(clustering);
+        if (row == null)
+            return operations;
+        if (!row.deletion().isLive())
+            return Collections.emptyList();
+
+        List<TxnReferenceOperation> remaining = new ArrayList<>(operations.size());
+        for (TxnReferenceOperation operation : operations)
+        {
+            if (!isDeleted(row, operation.receiver(), timestamp))
+                remaining.add(operation);
+        }
+        return remaining;
+    }
+
+    private static boolean isDeleted(Row row, ColumnMetadata column, long timestamp)
+    {
+        if (column.isComplex())
+        {
+            ComplexColumnData data = row.getComplexColumnData(column);
+            return data != null && data.complexDeletion().deletes(timestamp);
+        }
+        Cell<?> cell = row.getCell(column);
+        return cell != null && cell.isTombstone();
     }
 
     /**

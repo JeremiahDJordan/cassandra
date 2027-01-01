@@ -1971,8 +1971,8 @@ Upgrading
     - A conditional batch that deletes a partition or a range of rows and also writes in it now deletes what it writes
       there, as the same batch without conditions does, because all statements of a batch have the same timestamp, at
       which a deletion wins, in whatever order they are listed. Before, such a batch kept what it wrote, except on
-      tables with the TrieMemtableStage3 memtable. On a table that uses Accord, it still keeps what it writes, also in a
-      single row that it deletes.
+      tables with the TrieMemtableStage3 memtable. On a table that uses Accord, this also applies to a batch that deletes
+      a single row or a column and writes to it.
       - On a table without clustering columns, the deletion of a row is the deletion of its partition, so this batch now
         leaves no row:
           BEGIN BATCH
@@ -1980,8 +1980,23 @@ Upgrading
             INSERT INTO t (k, v) VALUES (1, 1) IF NOT EXISTS;
           APPLY BATCH;
       - On a table with clustering columns, the deletion of a partition also covers what the batch writes to its static
-        columns. Conditional batches that delete a single row and write it, or that overwrite collections, act as
-        before.
+        columns. Conditional batches that overwrite collections act as before, and so do those that delete a single row
+        and write it on a table that doesn't use Accord.
+      - On a table that uses Accord, a statement of a conditional batch can have its own USING TIMESTAMP, which is
+        ignored as on other tables. Before, no replica could apply such a batch if the timestamp was greater than 1,
+        and later writes to the partition timed out. A partition that is blocked already can stay blocked after all
+        nodes run this version. To free it:
+        - Wait until every node runs this version. Set accord.enable_virtual_debug_only_keyspace: true on one replica
+          and restart it. Each start of a replica waits up to accord.catchup_on_start_fail_latency (15 minutes by
+          default) while a partition is blocked. With accord.catchup_on_start_on_timeout set to CONTINUE, it can wait
+          forever and serve no clients, so set it to IGNORE for this start.
+        - On this node, find the transaction with SELECT command_store_id, txn_id, status FROM
+          system_accord_debug.commands_for_key WHERE key = '<table id>:<token>'. The id is in system_schema.tables.
+          SELECT token(k) on a table without transactions that has the same partition key gives the token. It is the
+          first transaction whose status doesn't start with APPLIED.
+        - On the same node, run UPDATE system_accord_debug.txn_ops SET op = 'RECOVER' WHERE txn_id = '<txn_id>' AND
+          command_store_id = <command_store_id>. The batch is applied then, and so can be requests that timed out in
+          the meantime.
       - To replace a row, partition or range, run two conditional requests, first the deletion and then the inserts,
         such as DELETE ... IF EXISTS and INSERT ... IF NOT EXISTS. They are not applied as one, so other requests can come
         between them. A deletion without a condition is not enough, because its timestamp can be later than that of the
