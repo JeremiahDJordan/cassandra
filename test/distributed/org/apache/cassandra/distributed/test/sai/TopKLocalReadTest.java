@@ -67,7 +67,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Top-K queries reading the coordinator's own replica locally instead of sending a RANGE_REQ message to itself.
+ * Queries ordered by an index that read the coordinator's own replica locally instead of sending a message to itself.
  */
 public class TopKLocalReadTest extends TestBaseImpl
 {
@@ -249,7 +249,7 @@ public class TopKLocalReadTest extends TestBaseImpl
         for (String keyspace : new String[]{ KS_WHOLE, KS_PART })
         {
             cluster.filters().reset();
-            cluster.filters().outbound().verbs(Verb.RANGE_REQ.id).messagesMatching((from, to, message) -> {
+            cluster.filters().outbound().verbs(Verb.RANGE_REQ.id, Verb.SORTED_READ_REQ.id).messagesMatching((from, to, message) -> {
                 if (isForKeyspace(from, message, keyspace))
                 {
                     if (from == to)
