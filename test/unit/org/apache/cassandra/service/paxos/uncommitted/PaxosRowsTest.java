@@ -79,8 +79,13 @@ public class PaxosRowsTest
 
     static Row paxosRowFor(DecoratedKey key)
     {
+        return paxosRowFor(key, FBUtilities.nowInSeconds());
+    }
+
+    private static Row paxosRowFor(DecoratedKey key, long nowInSec)
+    {
         SinglePartitionReadCommand command = SinglePartitionReadCommand.create(PAXOS_CFM,
-                FBUtilities.nowInSeconds(),
+                nowInSec,
                 key,
                 new BufferClustering(UUIDType.instance.decompose(tableId.asUUID())));
         try (ReadExecutionController opGroup = command.executionController();
@@ -138,11 +143,13 @@ public class PaxosRowsTest
         DecoratedKey key = dk(5);
         Ballot ballot = createBallots(1)[0];
         SystemKeyspace.savePaxosWritePromise(key, metadata, ballot);
+        // gc_grace_seconds is 0, so a read at a later second than the deletion purges it
+        long nowInSec = FBUtilities.nowInSeconds();
         // a superuser deletes the row
         QueryProcessor.executeInternal("DELETE FROM system.paxos USING TIMESTAMP ? WHERE row_key = ? AND cf_id = ?",
                                        ballot.unixMicros() + 1, key.getKey(), tableId.asUUID());
 
-        Assert.assertNull(PaxosRows.getCommitState(key, paxosRowFor(key), null));
+        Assert.assertNull(PaxosRows.getCommitState(key, paxosRowFor(key, nowInSec), null));
     }
 
     @Test
