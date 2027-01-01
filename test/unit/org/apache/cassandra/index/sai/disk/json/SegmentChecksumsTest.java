@@ -459,6 +459,7 @@ public class SegmentChecksumsTest
             assertDamageIsFound(files, paths, expected, SegmentFiles.Component.TEXT_WORDS, null);
             assertDamageIsFound(files, paths, expected, SegmentFiles.Component.TEXT_LENGTHS, null);
             assertDamageIsFound(files, paths, expected, SegmentFiles.Component.TEXT_STARTS, null);
+            assertDamageIsFound(files, paths, expected, SegmentFiles.Component.TEXT_BITS, null);
             for (String part : List.of(TextFiles.META, TextFiles.TREE))
                 assertDamageIsFound(files, paths, expected, SegmentFiles.Component.META, head.entry(part));
         }

@@ -1370,7 +1370,8 @@ final class TextSearch implements RankedSegment
                 if (entry == null)
                     continue;
                 terms.add(entry);
-                ahead.addList(entry);
+                if (query.phrase() != null || !segment.hasBits(entry))
+                    ahead.addList(entry);
             }
         }
     }
@@ -1380,7 +1381,6 @@ final class TextSearch implements RankedSegment
         if (terms.size() == 1)
         {
             V10SectionB.Entry only = terms.get(0);
-            held.addList(only);
             TextReader.Rows list = openList(reader, only, held, phrase);
             return new CostedRows(list, list.cost(), list);
         }
@@ -1389,7 +1389,6 @@ final class TextSearch implements RankedSegment
         for (int i = 0; i < terms.size(); i++)
         {
             V10SectionB.Entry entry = terms.get(i);
-            held.addList(entry);
             lists[i] = openList(reader, entry, held, phrase);
             cost += entry.docFreq;
         }
@@ -1398,8 +1397,14 @@ final class TextSearch implements RankedSegment
 
     private static TextReader.Rows openList(TextReader reader, V10SectionB.Entry entry, HeldTerms held, @Nullable TextPhrase phrase) throws IOException
     {
-        if (phrase == null || phrase.isSingleTerm())
-            return reader.countedRows(entry, phrase != null);
+        if (phrase == null)
+        {
+            held.addRows(entry);
+            return reader.countedRows(entry, false);
+        }
+        held.addList(entry);
+        if (phrase.isSingleTerm())
+            return reader.countedRows(entry, true);
         held.addPositions(entry);
         return reader.countedPositions(entry);
     }

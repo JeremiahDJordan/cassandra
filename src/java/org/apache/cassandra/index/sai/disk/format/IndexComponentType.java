@@ -233,6 +233,7 @@ public enum IndexComponentType
     JSON_TEXT_WORDS("TextWords"),
     JSON_TEXT_LENGTHS("TextLengths"),
     JSON_TEXT_STARTS("TextStarts"),
+    JSON_TEXT_BITS("TextBits"),
     /**
      * What each search needs of the others, with a trie that is read here and there.
      */

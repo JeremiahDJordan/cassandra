@@ -123,12 +123,17 @@ final class RowsOfWords implements V10SectionB.RowCollector
     /**
      * To be called before {@link #finish}.
      *
-     * @param ahead is asked for the lists, which are beside each other in the order of the words
+     * @param segment is asked for the lists, which are beside each other in the order of the words
      */
-    void askForLists(TextAhead.Search ahead) throws IOException
+    void askForLists(TextSegment segment) throws IOException
     {
+        TextAhead.Search ahead = segment.ahead().new Search();
         for (int i = 0; i < lists; i++)
-            ahead.addList(entry(i));
+        {
+            V10SectionB.Entry entry = entry(i);
+            if (!segment.hasBits(entry))
+                ahead.addList(entry);
+        }
         ahead.askForLists();
     }
 
@@ -217,7 +222,7 @@ final class RowsOfWords implements V10SectionB.RowCollector
         int open = 0;
         for (; open < Math.min(lists, MAX_OPEN_LISTS); open++)
         {
-            left -= held.bytesOfList(entry(open), true);
+            left -= held.bytesOfRows(entry(open), true);
             if (open > 0 && left < 0)
                 break;
         }
@@ -254,17 +259,25 @@ final class RowsOfWords implements V10SectionB.RowCollector
             for (int i = 0; i < open.length; i++)
             {
                 V10SectionB.Entry entry = reader.validated(entry(i));
-                held.addList(entry);
+                held.addRows(entry);
                 open[i] = reader.countedRows(entry, false);
             }
             held.add((long) Integer.BYTES * (lists - open.length));
             next = new int[lists - open.length];
             firstUnread = next.length == 0 ? END : 0;
-            // one is open at a time, with the same cursor
+            // one is open at a time, with the same cursor, or the same reader of bits
             long largestList = 0;
+            long largestWithBits = 0;
             for (int i = open.length; i < lists; i++)
-                largestList = Math.max(largestList, held.bytesOfList(entry(i), false));
-            held.add(largestList);
+            {
+                V10SectionB.Entry entry = entry(i);
+                long bytes = held.bytesOfRows(entry, false);
+                if (held.hasBits(entry))
+                    largestWithBits = Math.max(largestWithBits, bytes);
+                else
+                    largestList = Math.max(largestList, bytes);
+            }
+            held.add(largestList + largestWithBits);
         }
 
         @Override

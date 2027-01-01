@@ -107,7 +107,7 @@ public class DamagedSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
     protected String[] damagedFiles()
     {
         if (mode == Mode.TEXT || mode == Mode.READ_TEXT)
-            return new String[]{ "TextRows.db", "TextWords.db", "TextLengths.db", "TextStarts.db" };
+            return new String[]{ "TextRows.db", "TextWords.db", "TextLengths.db", "TextStarts.db", "TextBits.db" };
         return super.damagedFiles();
     }
 
@@ -254,8 +254,8 @@ public class DamagedSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
                 startIndex(stopped);
                 for (int i = 0; i < searches.size(); i++)
                     assertAnswerInTheEnd(message, searches.get(i), expected.get(i));
-                // no search needs a page that only has the end of the checksum, nor the lengths of texts or the counts of starts, whose length is only compared if they are mapped
-                boolean isNeeded = mode != Mode.READ_TEXT || file.equals("TextRows.db") || file.equals("TextWords.db");
+                // no search needs a page that only has the end of the checksum. Of the words here these only read the bits, and the length of the other files is only compared if they are mapped
+                boolean isNeeded = mode != Mode.READ_TEXT || file.equals("TextWords.db") || file.equals("TextBits.db");
                 if (damage != Damage.WITHOUT_THE_END && isNeeded)
                     waitForAssert(() -> assertThat(files("JsonMeta.db")).as(message).hasSize(2).doesNotContainAnyElementsOf(before));
                 assertThat(sorted()).as(message).isEqualTo(expected());
@@ -342,7 +342,12 @@ public class DamagedSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
     {
         Assume.assumeTrue(mode == Mode.TEXT || mode == Mode.READ_TEXT);
         for (String file : damagedFiles())
-            assertDamagedFileOfWords(file, file.equals("TextStarts.db") ? "{\"query\":{\"match_bool_prefix\":{\"text\":\"sho\"}}}" : "{\"query\":{\"match\":{\"text\":\"red\"}}}");
+        {
+            String match = "{\"match\":{\"text\":\"red\"}}";
+            // a filter reads the bits, and a ranked search the lists
+            String search = file.equals("TextStarts.db") ? "{\"match_bool_prefix\":{\"text\":\"sho\"}}" : file.equals("TextBits.db") ? "{\"bool\":{\"filter\":" + match + "}}" : match;
+            assertDamagedFileOfWords(file, "{\"query\":" + search + "}");
+        }
     }
 
     private void assertDamagedFileOfWords(String name, String search) throws Exception

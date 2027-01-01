@@ -235,7 +235,7 @@ public final class TextMatches
             chunks.endRead();
             chunks.close();
         }
-        rows.askForLists(segment.ahead().new Search());
+        rows.askForLists(segment);
         rows.finish();
         rowsOfPatterns[first] = rows;
         return rows;
