@@ -85,6 +85,7 @@ import org.apache.cassandra.service.accord.txn.TxnDataKeyValue;
 import org.apache.cassandra.service.accord.txn.TxnQuery;
 import org.apache.cassandra.service.accord.txn.TxnRead;
 import org.apache.cassandra.service.accord.txn.TxnReference;
+import org.apache.cassandra.service.accord.txn.TxnReferenceOperations;
 import org.apache.cassandra.service.accord.txn.TxnResult;
 import org.apache.cassandra.service.accord.txn.TxnUpdate;
 import org.apache.cassandra.service.accord.txn.TxnValidationRejection;
@@ -130,6 +131,13 @@ public class CQL3CasRequest implements CASRequest
     //   1) this allows to keep things sorted to build the read command below
     //   2) this allows to detect when contradictory conditions are set (not exists with some other conditions on the same row)
     private final TreeMap<Clustering<?>, RowCondition> conditions;
+
+    /**
+     * The timestamp of all statements, also those with their own, until Accord's execution time replaces it. It is
+     * later than the drop of any column, so the merge of the statements keeps what they write to one that was added
+     * again.
+     */
+    private static final long STATEMENT_TIMESTAMP = Long.MAX_VALUE;
 
     private final List<RowUpdate> updates = new ArrayList<>();
     private final List<RangeDeletion> rangeDeletions = new ArrayList<>();
@@ -710,17 +718,39 @@ public class CQL3CasRequest implements CASRequest
         for (RowUpdate update : updates)
         {
             // Some operations may need to be modified to run safely in a transaction, see CASSANDRA-18337
-            ModificationStatement modification = update.stmt.asTxnCompatible();
+            ModificationStatement modification = update.stmt.withoutTimestamp().asTxnCompatible();
             QueryOptions options = update.options;
-            fragments.addAll(modification.getTxnWriteFragment(idx++, state, options, partitionKey));
+            fragments.addAll(modification.getTxnWriteFragment(idx++, state, options, partitionKey, STATEMENT_TIMESTAMP));
         }
         for (RangeDeletion rangeDeletion : rangeDeletions)
         {
-            ModificationStatement modification = rangeDeletion.stmt;
+            ModificationStatement modification = rangeDeletion.stmt.withoutTimestamp();
             QueryOptions options = rangeDeletion.options;
-            fragments.addAll(modification.getTxnWriteFragment(idx++, state, options, partitionKey));
+            fragments.addAll(modification.getTxnWriteFragment(idx++, state, options, partitionKey, STATEMENT_TIMESTAMP));
         }
-        return fragments;
+        return fragments.isEmpty() ? fragments : withoutDeletedData(partitionKey, fragments);
+    }
+
+    /**
+     * Merges the base updates, which leaves out the data that their deletions cover, and leaves out the operations on such
+     * data. This must come before the times are normalised, which gives deletions an older timestamp than the data.
+     */
+    private List<TxnWrite.Fragment> withoutDeletedData(PartitionKey partitionKey, List<TxnWrite.Fragment> fragments)
+    {
+        List<PartitionUpdate> baseUpdates = new ArrayList<>(fragments.size());
+        for (TxnWrite.Fragment fragment : fragments)
+            baseUpdates.add(fragment.baseUpdate);
+        PartitionUpdate merged = PartitionUpdate.merge(baseUpdates);
+
+        List<TxnWrite.Fragment> result = new ArrayList<>();
+        result.add(new TxnWrite.Fragment(partitionKey, 0, TxnWrite.Fragment.normaliseBaseUpdateTimes(merged), TxnReferenceOperations.empty(), TxnWrite.NO_TIMESTAMP));
+        for (TxnWrite.Fragment fragment : fragments)
+        {
+            TxnReferenceOperations operations = fragment.referenceOps.withoutDeleted(merged, STATEMENT_TIMESTAMP);
+            if (!operations.isEmpty())
+                result.add(fragment.with(PartitionUpdate.emptyUpdate(metadata, key), operations));
+        }
+        return result;
     }
 
     @Override
