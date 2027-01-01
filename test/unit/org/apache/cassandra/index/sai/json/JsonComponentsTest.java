@@ -42,6 +42,7 @@ import com.datastax.driver.core.exceptions.DriverException;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
+import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.index.Index;
@@ -628,6 +629,29 @@ public class JsonComponentsTest extends JsonSAITester
                 assertThat(found(index)).as("%s, %s", change, isRequired).isEqualTo(isImported ? 10 : 0);
             }
         }
+    }
+
+    @Test
+    public void testImportOfACopyWithoutOrdinaryIndexes() throws Exception
+    {
+        createTableWithOrdinaryIndex();
+        String ordinary = currentIndex();
+        String index = createJsonIndex("docs_" + currentTable());
+        write(10);
+        flush();
+        Map<ComponentsBuildId, Set<IndexComponentType>> builds = onDisk(index, sstable());
+        assertThat(onDisk(ordinary, sstable())).isNotEmpty();
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        table.snapshotWithoutMemtable("copied");
+        String source = Directories.getSnapshotDirectory(table.getDirectories().getCFDirectories().get(0), "copied").absolutePath();
+        table.truncateBlockingWithoutSnapshot();
+        dropIndex("DROP INDEX %s." + ordinary);
+
+        assertThat(table.importNewSSTables(Set.of(source), true, true, true, false, true, false, true, true, true)).isEmpty();
+        // a new build would have another generation
+        assertThat(onDisk(index, sstable())).isEqualTo(builds);
+        assertThat(onDisk(ordinary, sstable())).isEmpty();
+        assertThat(found(index)).isEqualTo(10);
     }
 
     private static int filesOnDisk(String index, SSTableReader sstable)

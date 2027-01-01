@@ -25,11 +25,13 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.locks.Lock;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 
 import org.slf4j.Logger;
@@ -200,9 +202,10 @@ public class SSTableImporter
 
                     File targetDir = getTargetDirectory(dir, oldDescriptor, entry.getValue());
                     Descriptor newDescriptor = cfs.getUniqueDescriptorFor(oldDescriptor, targetDir);
-                    // A table without SAI needs none of its files, which can be of a version this node doesn't know.
+                    // A table without SAI needs none of its files, which can be of a version this node doesn't know. The
+                    // files of a JSON index have such names, too.
                     boolean skipIndexes = options.copyData && StorageAttachedIndexGroup.getIndexGroup(cfs) == null;
-                    Set<Component> components = skipIndexes ? Sets.filter(entry.getValue(), c -> !isIndexComponent(c)) : entry.getValue();
+                    Set<Component> components = skipIndexes ? ImmutableSet.copyOf(Sets.filter(entry.getValue(), c -> !isOfUnknownIndex(c))) : entry.getValue();
                     if (!options.copyData)
                         maybeMutateMetadata(oldDescriptor, options);
                     movedSSTables.add(new MovedSSTable(newDescriptor, oldDescriptor, components));
@@ -674,7 +677,7 @@ public class SSTableImporter
             if (skipIndexes && descriptor.fileFor(Components.TOC).exists())
             {
                 Set<Component> toc = TOCComponent.loadTOC(descriptor, false);
-                if (toc.removeIf(SSTableImporter::isIndexComponent))
+                if (toc.removeIf(this::isOfUnknownIndex))
                     TOCComponent.rewriteTOC(descriptor, toc);
             }
             maybeMutateMetadata(descriptor, options);
@@ -688,6 +691,17 @@ public class SSTableImporter
     private static boolean isIndexComponent(Component component)
     {
         return component.name.startsWith(Version.SAI_DESCRIPTOR);
+    }
+
+    /**
+     * @return whether this is a file of an index that the table doesn't have
+     */
+    private boolean isOfUnknownIndex(Component component)
+    {
+        if (!isIndexComponent(component))
+            return false;
+        Optional<Version.ParsedFileName> parsed = Version.tryParseFileName(component.name);
+        return parsed.isEmpty() || parsed.get().indexName == null || !cfs.metadata().indexes.has(parsed.get().indexName);
     }
 
     public static class Options
