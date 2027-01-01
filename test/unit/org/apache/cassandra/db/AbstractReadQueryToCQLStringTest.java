@@ -487,6 +487,48 @@ public class AbstractReadQueryToCQLStringTest extends CQLTester
     }
 
     @Test
+    public void testMultiColumnRelations() throws Throwable
+    {
+        for (String order : new String[]{ "ASC", "DESC" })
+        {
+            createTable("CREATE TABLE %s (k int, c1 int, c2 int, c3 int, PRIMARY KEY (k, c1, c2, c3)) " +
+                        "WITH CLUSTERING ORDER BY (c1 " + order + ", c2 " + order + ", c3 " + order + ')');
+
+            test("SELECT * FROM %s WHERE k = 0 AND (c1, c2) > (1, 2)");
+            test("SELECT * FROM %s WHERE k = 0 AND (c1, c2, c3) <= (1, 2, 3)");
+            test("SELECT * FROM %s WHERE k = 0 AND c1 = 1 AND (c2, c3) < (2, 3)");
+            test("SELECT * FROM %s WHERE (c1, c2) >= (1, 2) ALLOW FILTERING");
+        }
+    }
+
+    @Test
+    public void testExcludedClusterings() throws Throwable
+    {
+        for (String order : new String[]{ "ASC", "DESC" })
+        {
+            createTable("CREATE TABLE %s (k int, c1 int, c2 int, v int, PRIMARY KEY (k, c1, c2)) " +
+                        "WITH CLUSTERING ORDER BY (c1 " + order + ", c2 " + order + ')');
+
+            test("SELECT * FROM %s WHERE k = 0 AND c1 != 5");
+            test("SELECT * FROM %s WHERE c1 != 5 ALLOW FILTERING");
+            test("SELECT * FROM %s WHERE k = 0 AND c1 > 0 AND c1 != 5");
+            test("SELECT * FROM %s WHERE k = 0 AND c1 < 9 AND c1 != 5");
+            test("SELECT * FROM %s WHERE k = 0 AND c1 = 1 AND c2 != 5");
+            test("SELECT * FROM %s WHERE k = 0 AND c1 IN (1, 2) AND c2 > 0 AND c2 != 5",
+                 "SELECT * FROM %s WHERE k = 0 AND c1 IN " + ("ASC".equals(order) ? "(1, 2)" : "(2, 1)") + " AND c2 > 0 AND c2 != 5");
+            test("SELECT * FROM %s WHERE k = 0 AND (c1, c2) != (1, 2)");
+            test("SELECT * FROM %s WHERE k = 0 AND (c1, c2) > (1, 1) AND (c1, c2) != (1, 2)");
+            test("SELECT * FROM %s WHERE k = 0 AND (c1) != (1) AND (c1, c2) != (2, 3)",
+                 "SELECT * FROM %s WHERE k = 0 AND c1 != 1 AND (c1, c2) != (2, 3)");
+        }
+
+        createTable("CREATE TABLE %s (k int, c1 int, c2 int, v int, PRIMARY KEY (k, c1, c2))");
+        test("SELECT * FROM %s WHERE k = 0 AND c1 NOT IN (5, 7)");
+        test("SELECT * FROM %s WHERE k = 0 AND c1 > 0 AND c1 <= 9 AND c1 NOT IN (5, 7) AND v = 1 ALLOW FILTERING");
+        test("SELECT * FROM %s WHERE k = 0 AND (c1, c2) NOT IN ((1, 2), (1, 3))");
+    }
+
+    @Test
     public void testQuotedNames() throws Throwable
     {
         createKeyspace("CREATE KEYSPACE \"K\" WITH replication={ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
