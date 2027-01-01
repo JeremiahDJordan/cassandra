@@ -290,7 +290,7 @@ public class IndexChunkCacheInvalidationTest
             // Same-named files of the same length, with a corrupted byte in the payload of an index file
             replaceDirectoryContents(staged, importDir);
             corruptLargestIndexFile(importDir);
-            assertThat(importSSTables(importDir, true, false, false)).containsExactly(importDir.path());
+            assertThat(importSSTables(importDir, true, false, true)).containsExactly(importDir.path());
             assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(liveAfterFirst);
             assertThat(filesIn(importDir)).isEmpty();
         }

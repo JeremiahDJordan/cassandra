@@ -294,7 +294,7 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
      * overshoot it. Nesting is identified by enterMemtableWrite() on {@link org.apache.cassandra.db.CassandraWriteContext}.
      * <p>
      * That covers the indexes that write to a table of their own, legacy 2i from
-     * {@code indexer.onInserted()}. An index that keeps its own structures instead, SAI, SASI and the Accord
+     * {@code indexer.commit()}. An index that keeps its own structures instead, SAI, SASI and the Accord
      * route index, reaches the pool through {@link #markExtraOnHeapUsed} rather than through a put, and that
      * call never waits.
      */
@@ -607,6 +607,7 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
      * whether the changes warrant a switch.
      * This will not be called to perform truncation or drop (in that case the memtable is unconditionally dropped),
      * but a flush may nevertheless be requested in that case to prepare a snapshot.
+     * This can be called with the lock of the table's tracker held, and must not block.
      */
     boolean shouldSwitch(ColumnFamilyStore.FlushReason reason, TableMetadata latest);
 

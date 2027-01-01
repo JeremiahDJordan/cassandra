@@ -26,6 +26,7 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
@@ -43,6 +44,9 @@ import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.SkipListMemtable;
 import org.apache.cassandra.db.memtable.TestMemtable;
+import org.apache.cassandra.db.memtable.TrieMemtable;
+import org.apache.cassandra.db.rows.ComplexColumnData;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
 import org.apache.cassandra.exceptions.ConfigurationException;
@@ -308,6 +312,28 @@ public class AlterTest extends CQLTester
                              "ALTER TABLE %s RENAME c3 to v99");
     }
 
+    @Test
+    public void testComplexDeletionAtDropOfReAddedColumnIsNotReturnedFromTrieMemtable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, m map<text, text>) WITH memtable = 'trie';");
+        assertTrue(getCurrentColumnFamilyStore().getTracker().getView().getCurrentMemtable() instanceof TrieMemtable);
+        alterTable("ALTER TABLE %s DROP m USING TIMESTAMP 20000;");
+        alterTable("ALTER TABLE %s ADD m map<text, text>;");
+        // Writing the whole collection deletes what was there one microsecond before the write, i.e. at the drop.
+        execute("INSERT INTO %s (id, m) VALUES (?, ?) USING TIMESTAMP ?", 1, map("a", "1"), 20001L);
+
+        Row row = Util.getOnlyRowUnfiltered(Util.cmd(getCurrentColumnFamilyStore(), 1).build());
+        ComplexColumnData data = row.getComplexColumnData(currentTableMetadata().getColumn(ByteBufferUtil.bytes("m")));
+        assertTrue(data.complexDeletion().isLive());
+        assertEquals(1, data.cellsCount());
+
+        // The sstable reader must agree with the trie memtable.
+        flush();
+        Row flushedRow = Util.getOnlyRowUnfiltered(Util.cmd(getCurrentColumnFamilyStore(), 1).build());
+        ComplexColumnData flushedData = flushedRow.getComplexColumnData(currentTableMetadata().getColumn(ByteBufferUtil.bytes("m")));
+        assertTrue(flushedData.complexDeletion().isLive());
+        assertEquals(data.complexDeletion(), flushedData.complexDeletion());
+    }
 
 
     @Test

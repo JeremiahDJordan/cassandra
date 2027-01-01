@@ -116,6 +116,93 @@ public class SinglePartitionReadCommandCQLTest extends ReadCommandCQLTester<Sing
                           "SELECT * FROM %s WHERE k = 0 AND c = 0 AND v = 0 ALLOW FILTERING",
                           "SELECT * FROM %s WHERE k = ? AND c = ? AND v = ? ALLOW FILTERING");
 
+        // test with disjunctions
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND (v = 0 OR v = 1) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND (v = 0 OR v = 1) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND (v = ? OR v = ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c = 0 AND (v = 0 OR v = 1) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND c = 0 AND (v = 0 OR v = 1) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c = ? AND (v = ? OR v = ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c > 0 AND (c = 5 OR c = 7) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND c > 0 AND (c = 5 OR c = 7) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c > ? AND (c = ? OR c = ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c IN (0, 1) AND (c = 1 OR c = 2) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND c IN (0, 1) AND (c = 1 OR c = 2) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c IN (?, ?) AND (c = ? OR c = ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c > 0 AND (c > 0 OR c = 5) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND c > 0 AND (c > 0 OR c = 5) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c > ? AND (c > ? OR c = ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c > 0 AND v = 0 AND (c > 0 OR c = 5) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND c > 0 AND v = 0 AND (c > 0 OR c = 5) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c > ? AND v = ? AND (c > ? OR c = ?) ALLOW FILTERING");
+        // the second branch can't match, so the first one is all that is left of the disjunction
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c > 0 AND ((c > 2 AND c < 5) OR (v > 3 AND v < 2)) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND c > 0 AND c > 2 AND c < 5 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c > ? AND c > ? AND c < ? ALLOW FILTERING",
+                          "More than one restriction was found for the start bound on c");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c = 3 AND ((c > 4 AND c < 9) OR (v > 3 AND v < 2)) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND c = 3 AND c > 4 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c = ? AND c > ? ALLOW FILTERING",
+                          "c cannot be restricted by more than one relation if it includes an Equal");
+
+        // test with excluded clusterings
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c != 5",
+                          "SELECT * FROM %s WHERE k = 0 AND c != 5 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c != ? ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c NOT IN (5, 7)",
+                          "SELECT * FROM %s WHERE k = 0 AND c NOT IN (5, 7) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c NOT IN (?, ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c > 0 AND c <= 9 AND c != 5",
+                          "SELECT * FROM %s WHERE k = 0 AND c > 0 AND c <= 9 AND c != 5 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c > ? AND c <= ? AND c != ? ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c > 0 AND c NOT IN (5, 7)",
+                          "SELECT * FROM %s WHERE k = 0 AND c > 0 AND c NOT IN (5, 7) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c > ? AND c NOT IN (?, ?) ALLOW FILTERING");
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c)) WITH CLUSTERING ORDER BY (c DESC)");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c != 5",
+                          "SELECT * FROM %s WHERE k = 0 AND c != 5 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c != ? ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c > 0 AND c <= 9 AND c != 5",
+                          "SELECT * FROM %s WHERE k = 0 AND c <= 9 AND c > 0 AND c != 5 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c <= ? AND c > ? AND c != ? ALLOW FILTERING");
+        createTable("CREATE TABLE %s (k int, c1 int, c2 int, PRIMARY KEY (k, c1, c2))");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c1 = 1 AND c2 != 5",
+                          "SELECT * FROM %s WHERE k = 0 AND c1 = 1 AND c2 != 5 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c1 = ? AND c2 != ? ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c1 IN (1, 2) AND c2 > 0 AND c2 != 5",
+                          "SELECT * FROM %s WHERE k = 0 AND c1 IN (1, 2) AND c2 > 0 AND c2 != 5 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c1 IN (?, ?) AND c2 > ? AND c2 != ? ALLOW FILTERING");
+
+        // test with multi-column relations
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND (c1, c2) > (1, 2)",
+                          "SELECT * FROM %s WHERE k = 0 AND (c1, c2) > (1, 2) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND (c1, c2) > (?, ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND (c1, c2) >= (1, 2) AND (c1, c2) < (3, 4)",
+                          "SELECT * FROM %s WHERE k = 0 AND (c1, c2) >= (1, 2) AND (c1, c2) < (3, 4) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND (c1, c2) >= (?, ?) AND (c1, c2) < (?, ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND (c1, c2) != (1, 2)",
+                          "SELECT * FROM %s WHERE k = 0 AND (c1, c2) != (1, 2) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND (c1, c2) != (?, ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND (c1, c2) >= (1, 1) AND (c1, c2) != (1, 2)",
+                          "SELECT * FROM %s WHERE k = 0 AND (c1, c2) >= (1, 1) AND (c1, c2) != (1, 2) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND (c1, c2) >= (?, ?) AND (c1, c2) != (?, ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND (c1) != (1) AND (c1, c2) != (2, 3)",
+                          "SELECT * FROM %s WHERE k = 0 AND c1 != 1 AND (c1, c2) != (2, 3) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c1 != ? AND (c1, c2) != (?, ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND (c1, c2) NOT IN ((1, 2), (1, 3))",
+                          "SELECT * FROM %s WHERE k = 0 AND (c1, c2) NOT IN ((1, 2), (1, 3)) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND (c1, c2) NOT IN ((?, ?), (?, ?)) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND (c1, c2) >= (1, 2) AND (c1, c2) <= (1, 4)",
+                          "SELECT * FROM %s WHERE k = 0 AND c1 = 1 AND c2 >= 2 AND c2 <= 4 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c1 = ? AND c2 >= ? AND c2 <= ? ALLOW FILTERING");
+        createTable("CREATE TABLE %s (k int, c1 int, c2 int, c3 int, PRIMARY KEY (k, c1, c2, c3)) WITH CLUSTERING ORDER BY (c1 DESC, c2 DESC, c3 DESC)");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND (c1, c2) > (1, 2)",
+                          "SELECT * FROM %s WHERE k = 0 AND (c1, c2) > (1, 2) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND (c1, c2) > (?, ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c1 = 1 AND (c2, c3) < (2, 3)",
+                          "SELECT * FROM %s WHERE k = 0 AND c1 = 1 AND (c2, c3) < (2, 3) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c1 = ? AND (c2, c3) < (?, ?) ALLOW FILTERING");
+
         // test clustering-based ORDER BY
         createTable("CREATE TABLE %s (k int, c1 int, c2 int, PRIMARY KEY (k, c1, c2))");
         assertToCQLString("SELECT * FROM %s WHERE k = 0 ORDER BY c1",

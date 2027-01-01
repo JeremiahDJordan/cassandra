@@ -260,6 +260,20 @@ With `commitlog_disk_access_mode: auto`, `disk_optimization_strategy: ssd` and a
 HCD 2.0 releases older than 5.0.X write the commit log with mmap; this release writes it with direct I/O where the file
 system supports it. Set `commitlog_disk_access_mode: mmap` to keep mmap.
 
+UPGRADING FROM HCD 1.2 AFTER DSE 6.8 OR 6.9
+===========================================
+
+Nodes upgraded from DSE 6.8 or 6.9 to HCD 1.2 before 1.2.6:
+    - HCD 1.2 deleted the user-defined types of four tables of DSE's NodeSync and backup service in `system_distributed`
+      and kept the tables. HCD 1.2, 1.2.6 included, then fails to restart with "Unknown type system_distributed.[...]".
+      Upgrade such nodes straight to this version, without a restart on HCD 1.2 first. It doesn't load these tables and
+      logs a warning for each, which needs no action.
+    - A rollback from HCD_1 to HCD 1.2 fails for the same reason, unless the rows of `backup_task_state`,
+      `nodesync_status`, `nodesync_user_validations` and `restore_task_state` of `system_distributed` are deleted from
+      `system_schema.tables` and `system_schema.columns` first, on each node, followed by `nodetool drain`.
+    - Once no node runs DSE or HCD 1.2, the files of the tables that a node warns about can be removed from its
+      `data/system_distributed/<table>-*` directories.
+
 DIFFERENCES FROM APACHE CASSANDRA 5.0 (SAI AND VECTORS)
 =======================================================
 
@@ -1612,6 +1626,11 @@ Upgrading
       written before NONE stays shared, and can expire while another element still holds the value. An element whose key
       is an empty int, uuid, timestamp or similar value (blobAsInt(0x)) keeps sharing the entry written before NONE,
       with its limitation.
+    - nodetool import builds missing storage-attached indexes even when verification is enabled. Use
+      --require-index-components to refuse SSTables without them. Verification leaves damaged index files in the
+      source directory and refuses an SSTable if its index format can't store a missing index. Even with
+      --no-verify, token verification checks the index checksums. Use --no-index-validation to skip them except
+      those of the index metadata, which are checked when an index is opened.
     - Commit logs written with direct or standard I/O, compression or encryption can use up to the new
       `commitlog_buffer_space` (the smaller of 1GiB and 1/8 of the heap by default) for the buffers of segments that
       are not yet synced, instead of `commitlog_max_compression_buffers_in_pool` (3) segments, so writes no longer wait
@@ -1949,6 +1968,31 @@ Upgrading
       Before, only the last function was used, and the rows were grouped by the plain values of c1. These were too
       many groups if the function returns the same for several of the values, and the right ones otherwise.
       GROUP BY k, c1, floor(c2, 1h) returns the same groups as before.
+    - A conditional batch that deletes a partition or a range of rows and also writes in it now deletes what it writes
+      there, as the same batch without conditions does, because all statements of a batch have the same timestamp, at
+      which a deletion wins, in whatever order they are listed. Before, such a batch kept what it wrote, except on
+      tables with the TrieMemtableStage3 memtable. On a table that uses Accord, it still keeps what it writes, also in a
+      single row that it deletes.
+      - On a table without clustering columns, the deletion of a row is the deletion of its partition, so this batch now
+        leaves no row:
+          BEGIN BATCH
+            DELETE FROM t WHERE k = 1;
+            INSERT INTO t (k, v) VALUES (1, 1) IF NOT EXISTS;
+          APPLY BATCH;
+      - On a table with clustering columns, the deletion of a partition also covers what the batch writes to its static
+        columns. Conditional batches that delete a single row and write it, or that overwrite collections, act as
+        before.
+      - To replace a row, partition or range, run two conditional requests, first the deletion and then the inserts,
+        such as DELETE ... IF EXISTS and INSERT ... IF NOT EXISTS. They are not applied as one, so other requests can come
+        between them. A deletion without a condition is not enough, because its timestamp can be later than that of the
+        conditional insert after it, which it then deletes. A partition or range is deleted with a condition in a batch
+        that also has a conditional statement, such as DELETE ... IF EXISTS of one of its rows.
+    - Queries by a legacy secondary index no longer miss rows in these cases: an index on a partition key or clustering
+      column, once the TTL of a row's INSERT had passed, although a later write without a TTL or with a longer one kept
+      the row; an index on a partition key column, for a partition without rows whose static columns were deleted and
+      written again before a flush; an index on the keys of a map, for a key whose value was replaced at the same
+      timestamp. An index that misses such rows already needs to be dropped and created again. nodetool rebuild_index
+      is only enough for the partitions without rows, as it keeps the wrong entries of the other two cases.
     - Trie memtables read clustering keys, range tombstone bounds, set elements and map keys back from their
       byte-comparable form, which can differ from the form written by a skip-list memtable. An empty value of a
       fixed-length type (such as an int written as an empty blob) in a tuple or user type comes back as a null
@@ -2041,6 +2085,9 @@ Upgrading
       that filter first on another column no longer miss rows of a partition whose static row is the first row of an
       index segment.
     - SAI BM25 queries no longer fail with a ClassCastException on a row that was deleted and written again.
+    - SAI queries no longer search SSTables whose first and last token don't overlap a token range that a node is asked
+      for, such as some of those that wait for nodetool cleanup. BM25 scores don't count the rows of these SSTables
+      either, so the order of the results can change, and the sai_sstable_indexes_per_query guardrail leaves them out.
     - SAI ORDER BY queries (ANN, BM25 and generic ORDER BY) with PER PARTITION LIMIT return the best ranked rows of
       each partition, up to LIMIT rows. Earlier releases could return the first rows of a partition in clustering
       order instead, or fewer rows than the limit.
@@ -2192,6 +2239,9 @@ Upgrading
       ambiguity error they gave before.
     - A materialized view's internal SELECT is prepared again when the view's definition changes: a view of every
       column built after its base table gets a column has that column's cells.
+    - CREATE MATERIALIZED VIEW refuses a filter that can't be applied, such as an empty partition key (k = ''), a null
+      (c = null) or GEO_DISTANCE on a clustering column. Every write to the base table of such a view failed until the
+      view was dropped.
     - When more than one index exists on a single column, the new flag `sai_options.prioritize_over_legacy_index` in
       `cassandra.yaml`, or `setPrioritizeSAIOverLegacyIndex(boolean)` in the JMX MBean
       `org.apache.cassandra.db:type=StorageService`, determines whether storage-attached indexes (SAI) or legacy

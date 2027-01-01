@@ -287,6 +287,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         INDEX_REMOVED,
         INDEX_TABLE_FLUSH,
         VIEW_BUILD_STARTED,
+        VIEW_BUILD_COMPLETED,
         INTERNALLY_FORCED,  // explicitly requested flush, necessary for the operation of an internal table
         USER_FORCED, // flush explicitly requested by the user (e.g. nodetool flush)
         STARTUP,
@@ -3425,7 +3426,6 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
 
         viewManager.stopBuild();
 
-        final long truncatedAt;
         final CommitLogPosition replayAfter;
         // before the memtable is flushed or dropped, as only writes that are in it by then are truncated;
         // the store of an index has the id of its base table, which isn't truncated
@@ -3453,19 +3453,13 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
             replayAfter = FBUtilities.waitOnFuture(dumpMemtable());
         }
 
-        long now = currentTimeMillis();
-        // make sure none of our sstables are somehow in the future (clock drift, perhaps)
-        for (ColumnFamilyStore cfs : concatWithIndexes())
-            for (SSTableReader sstable : cfs.getLiveSSTables())
-                now = Math.max(now, sstable.maxDataAge);
-        truncatedAt = now;
         Throwable failure = null;
         try
         {
             // run with sstable reloading disabled so that remote storage does not reload sstables we are discarding
             Boolean[] result = new Boolean[1];
             storageHandler.runWithReloadingDisabled(() -> {
-                result[0] = runWithCompactionsDisabled(() -> runTruncate(truncatedAt, noSnapshot, replayAfter, accordPosition), OperationType.P0, true, true, AbstractTableOperation.StopTrigger.TRUNCATE);
+                result[0] = runWithCompactionsDisabled(() -> runTruncate(getTruncationTime(), noSnapshot, replayAfter, accordPosition), OperationType.P0, true, true, AbstractTableOperation.StopTrigger.TRUNCATE);
             });
             Boolean succeeded = result[0];
             // null means compactions couldn't be disabled, not failure of the truncate work itself
@@ -3491,6 +3485,20 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         maybeFail(failure);
 
         log.log("Truncate of {}.{} is complete", getKeyspaceName(), name);
+    }
+
+    /**
+     * Has to be called with compactions disabled. A compaction of data from before and after the truncation time results
+     * in an sstable that is newer than the truncation, which would keep the old data.
+     */
+    private long getTruncationTime()
+    {
+        long now = currentTimeMillis();
+        // make sure none of our sstables are somehow in the future (clock drift, perhaps)
+        for (ColumnFamilyStore cfs : concatWithIndexes())
+            for (SSTableReader sstable : cfs.getLiveSSTables())
+                now = Math.max(now, sstable.maxDataAge);
+        return now;
     }
 
     private AdaptiveLogger truncateLogger()
@@ -4870,6 +4878,11 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         final Iterable<SSTableReader> compacting;
         private Refs<SSTableReader> overlappingSSTables;
         private OverlapIterator<PartitionPosition, SSTableReader> overlapIterator;
+        // the live sstables before the overlaps were collected
+        private Set<SSTableReader> collectedLiveSSTables;
+        // Those with the last key that were flushed or streamed since then. They are kept apart because the files of the
+        // overlaps can be in use.
+        private Refs<SSTableReader> newSSTables = Refs.tryRef(Collections.<SSTableReader>emptyList());
 
         OverlapTracker(Iterable<SSTableReader> compacting)
         {
@@ -4886,8 +4899,28 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         @Override
         public Collection<? extends CompactionSSTable> overlaps(DecoratedKey key)
         {
+            collectNewSSTables(key);
             overlapIterator.update(key);
-            return overlapIterator.overlaps();
+            return newSSTables.isEmpty() ? overlapIterator.overlaps()
+                                         : Lists.newArrayList(Iterables.concat(overlapIterator.overlaps(), newSSTables));
+        }
+
+        private void collectNewSSTables(DecoratedKey key)
+        {
+            Refs<SSTableReader> refs;
+            do
+            {
+                View view = data.getView();
+                Iterable<SSTableReader> added = compacting == null || view.liveSSTables() == collectedLiveSSTables
+                                                ? Collections.<SSTableReader>emptyList()
+                                                : Iterables.filter(view.liveSSTablesInBounds(key, key),
+                                                                   sstable -> !Iterables.contains(compacting, sstable) && overlappingSSTables.get(sstable) == null);
+                refs = Refs.tryRef(added);
+            }
+            while (refs == null);
+
+            newSSTables.release();
+            newSSTables = refs;
         }
 
         @Override
@@ -4909,6 +4942,8 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         {
             overlapIterator = null;
             overlappingSSTables.release();
+            newSSTables.release();
+            newSSTables = Refs.tryRef(Collections.<SSTableReader>emptyList());
         }
 
         @Override
@@ -4935,6 +4970,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         
         private void collectOverlaps()
         {
+            collectedLiveSSTables = data.getView().liveSSTables();
             if (compacting == null)
                 overlappingSSTables = Refs.tryRef(Collections.<SSTableReader>emptyList());
             else

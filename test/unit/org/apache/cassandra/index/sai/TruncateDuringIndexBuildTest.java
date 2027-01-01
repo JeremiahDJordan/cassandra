@@ -81,19 +81,18 @@ public class TruncateDuringIndexBuildTest extends SAITester
     public void testInitialBuildWhenTruncateKeepsOneOfItsSSTables() throws Throwable
     {
         ColumnFamilyStore cfs = createTableWithSSTables();
-
-        // The truncate has picked its time, before which it removes sstables
-        Injections.Barrier holdTruncate = hold("hold_truncate", ColumnFamilyStore.class, "runWithCompactionsDisabled");
-        CompletableFuture<Void> truncate = CompletableFuture.runAsync(cfs::truncateBlockingWithoutSnapshot);
-        waitUntilHeld(holdTruncate);
-        writeSSTable(2);
-
         Injections.Barrier holdBuild = hold("hold_build", StorageAttachedIndexWriter.class, "startPartition");
         String index = createIndexAsync(String.format(CREATE_INDEX_TEMPLATE, "v"));
         waitUntilHeld(holdBuild);
-        release(holdTruncate);
+
+        Injections.Barrier holdTruncate = hold("hold_truncate", ColumnFamilyStore.class, "runTruncate");
+        CompletableFuture<Void> truncate = CompletableFuture.runAsync(cfs::truncateBlockingWithoutSnapshot);
         waitForStopOfIndexBuild();
         release(holdBuild);
+        // The truncate has picked its time, before which it removes sstables
+        waitUntilHeld(holdTruncate);
+        writeSSTable(2);
+        release(holdTruncate);
         truncate.get(60, TimeUnit.SECONDS);
 
         waitForIndexBuilds(index);
@@ -108,15 +107,15 @@ public class TruncateDuringIndexBuildTest extends SAITester
         String index = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v"));
         waitForTableIndexesQueryable();
 
-        // The truncate has picked its time, before which it removes sstables
-        Injections.Barrier holdTruncate = hold("hold_truncate", ColumnFamilyStore.class, "runWithCompactionsDisabled");
-        CompletableFuture<Void> truncate = CompletableFuture.runAsync(cfs::truncateBlockingWithoutSnapshot);
-        waitUntilHeld(holdTruncate);
-        writeSSTable(2);
-
         Injections.Barrier holdRebuild = hold("hold_rebuild", StorageAttachedIndex.class.getName() + "$StorageAttachedIndexBuildingSupport", "prepareSSTablesToBuild");
         CompletableFuture<Void> rebuild = rebuild(cfs, index);
         waitUntilHeld(holdRebuild);
+
+        Injections.Barrier holdTruncate = hold("hold_truncate", ColumnFamilyStore.class, "runTruncate");
+        CompletableFuture<Void> truncate = CompletableFuture.runAsync(cfs::truncateBlockingWithoutSnapshot);
+        // The truncate has picked its time, before which it removes sstables
+        waitUntilHeld(holdTruncate);
+        writeSSTable(2);
         release(holdTruncate);
         truncate.get(60, TimeUnit.SECONDS);
         assertThat(cfs.getLiveSSTables()).hasSize(1);

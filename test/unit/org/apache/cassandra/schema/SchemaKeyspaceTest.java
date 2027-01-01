@@ -44,6 +44,7 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.FieldIdentifier;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.WhereClause;
@@ -57,6 +58,7 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -76,10 +78,13 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.cql3.QueryProcessor.executeOnceInternal;
+import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 @RunWith(BMUnitRunner.class)
@@ -767,6 +772,34 @@ public class SchemaKeyspaceTest
             assertEquals(1, mutation.getPartitionUpdates().size());
             assertEquals(expected, mutation.getPartitionUpdate(types));
         }
+    }
+
+    @Test
+    public void testSystemDistributedTableOfMissingType()
+    {
+        KeyspaceMetadata loaded = loadWithTableOfMissingType("nodesync_status");
+        assertNull(loaded.getTableOrViewNullable("nodesync_status"));
+        assertNotNull(loaded.getTableOrViewNullable("without_type"));
+
+        assertThatThrownBy(() -> loadWithTableOfMissingType(SystemDistributedKeyspace.REPAIR_HISTORY)).isInstanceOf(InvalidRequestException.class)
+                                                                                                     .hasMessage("Unknown type system_distributed.a_type");
+    }
+
+    /** Loads system_distributed from schema rows without the type that the given table uses. */
+    private static KeyspaceMetadata loadWithTableOfMissingType(String table)
+    {
+        String keyspace = SchemaConstants.DISTRIBUTED_KEYSPACE_NAME;
+        Types types = Types.of(new UserType(keyspace,
+                                            bytes("a_type"),
+                                            Collections.singletonList(FieldIdentifier.forUnquoted("a")),
+                                            Collections.singletonList(Int32Type.instance),
+                                            true));
+        Tables tables = Tables.of(CreateTableStatement.parse("CREATE TABLE " + table + " (k int PRIMARY KEY, v frozen<a_type>)", keyspace, types).build(),
+                                  CreateTableStatement.parse("CREATE TABLE without_type (k int PRIMARY KEY, v int)", keyspace).build());
+        KeyspaceMetadata metadata = KeyspaceMetadata.create(keyspace, KeyspaceParams.simple(1), tables, Views.none(), Types.none(), UserFunctions.none());
+        Collection<Mutation> mutations = SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(Keyspaces.none(), Keyspaces.of(metadata)),
+                                                                                     FBUtilities.timestampMicros());
+        return SchemaKeyspace.fetchKeyspaces(Collections.singleton(keyspace), mutations, true).getNullable(keyspace);
     }
 
     @Test

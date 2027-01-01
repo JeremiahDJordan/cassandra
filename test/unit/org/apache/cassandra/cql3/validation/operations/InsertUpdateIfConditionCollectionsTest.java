@@ -101,6 +101,30 @@ public class InsertUpdateIfConditionCollectionsTest extends CQLTester
                            "UPDATE %1$s SET sl = sl - [1] WHERE k = 0; " +
                            "APPLY BATCH"), row(true));
         assertRows(execute("SELECT c, sl, l FROM %s"), row(0, list(2), list(6)), row(1, list(2), null));
+
+        // the answer doesn't have what is only read for the updates
+        assertRows(execute("BEGIN BATCH " +
+                           "UPDATE %1$s SET l = [7] WHERE k = 0 AND c = 0 IF l = [1]; " +
+                           "UPDATE %1$s SET l = l - [1] WHERE k = 0 AND c = 1; " +
+                           "UPDATE %1$s SET sl = sl - [2] WHERE k = 0; " +
+                           "APPLY BATCH"), row(false, 0, 0, list(6)));
+
+        assertRows(execute("BEGIN BATCH UPDATE %s SET l = l - [1] WHERE k = 0 AND c = 1 IF s = 5; APPLY BATCH"), row(false, 0, 1, 1));
+        assertRows(execute("BEGIN BATCH UPDATE %s SET l = l - [1] WHERE k = 0 AND c = 3 IF s = 5; APPLY BATCH"), row(false, 0, null, 1));
+
+        execute("INSERT INTO %s (k, c, l) VALUES (1, 0, [1])");
+        assertRows(execute("UPDATE %s SET l = l - [1] WHERE k = 1 AND c = 1 IF s = 1"), row(false));
+    }
+
+    @Test
+    public void testAdditionToRowWithoutCondition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, s int static, v int, PRIMARY KEY (k, c))");
+        execute("INSERT INTO %s (k, c, s, v) VALUES (0, 0, 1, 1)");
+        execute("INSERT INTO %s (k, c, v) VALUES (0, 1, 1)");
+
+        assertRows(execute("UPDATE %s SET v = v + 1 WHERE k = 0 AND c = 1 IF s = 1"), row(true));
+        assertRows(execute("SELECT c, v FROM %s"), row(0, 1), row(1, 2));
     }
 
     @Test
@@ -610,10 +634,17 @@ public class InsertUpdateIfConditionCollectionsTest extends CQLTester
                                       ? "frozen<list<text>>"
                                       : "list<text>"));
 
+            assertInvalidMessage("Invalid empty value for list element access",
+                                 "DELETE FROM %s WHERE k=0 IF l[?] = ?", ByteBuffer.allocate(0), null);
+
             execute("INSERT INTO %s(k, l) VALUES (0, ['foo', 'bar', 'foobar'])");
 
             assertInvalidMessage("Invalid null value for list element access",
                                  "DELETE FROM %s WHERE k=0 IF l[?] = ?", null, "foobar");
+            assertInvalidMessage("Invalid unset value for list element access",
+                                 "DELETE FROM %s WHERE k=0 IF l[?] = ?", unset(), "foobar");
+            assertInvalidMessage("Invalid empty value for list element access",
+                                 "DELETE FROM %s WHERE k=0 IF l[?] = ?", ByteBuffer.allocate(0), "foobar");
             assertInvalidMessage("Invalid negative list index -2",
                                  "DELETE FROM %s WHERE k=0 IF l[?] = ?", -2, "foobar");
             assertInvalidSyntax("DELETE FROM %s WHERE k=0 IF l[?] CONTAINS ?", 0, "bar");
@@ -1278,4 +1309,24 @@ public class InsertUpdateIfConditionCollectionsTest extends CQLTester
                              "UPDATE %s SET m = {} WHERE k = 0 IF m CONTAINS KEY ?", (ByteBuffer) null);
     }
 
+    @Test
+    public void testMapElementConditionOnValuesOfOtherTypeThanKeys() throws Throwable
+    {
+        for (boolean frozen : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, m " + (frozen ? "frozen<map<text, int>>" : "map<text, int>") + ")");
+            execute("INSERT INTO %s (k, m) VALUES (0, {'a': -1})");
+            assertRows(execute("UPDATE %s SET v = 1 WHERE k = 0 IF m['a'] > 1"), row(false, map("a", -1)));
+            assertRows(execute("UPDATE %s SET v = 1 WHERE k = 0 IF m['a'] < 1"), row(true));
+
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, m " + (frozen ? "frozen<map<text, decimal>>" : "map<text, decimal>") + ")");
+            execute("INSERT INTO %s (k, m) VALUES (0, {'a': 1.0})");
+            assertRows(execute("UPDATE %s SET v = 1 WHERE k = 0 IF m['a'] = 1.00"), row(true));
+            assertRows(execute("UPDATE %s SET v = 1 WHERE k = 0 IF m['a'] IN (1.00, 2)"), row(true));
+
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v int, m " + (frozen ? "frozen<map<uuid, text>>" : "map<uuid, text>") + ")");
+            execute("INSERT INTO %s (k, m) VALUES (0, {00000000-0000-0000-0000-000000000001: 'bar'})");
+            assertRows(execute("UPDATE %s SET v = 1 WHERE k = 0 IF m[00000000-0000-0000-0000-000000000001] > 'aaaa'"), row(true));
+        }
+    }
 }

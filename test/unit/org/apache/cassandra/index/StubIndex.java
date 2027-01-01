@@ -68,6 +68,7 @@ public class StubIndex implements Index
     public List<Row> rowsInserted = Collections.synchronizedList(new ArrayList<>());
     public List<Row> rowsDeleted = Collections.synchronizedList(new ArrayList<>());
     public List<Pair<Row,Row>> rowsUpdated = Collections.synchronizedList(new ArrayList<>());
+    public List<Row> rowDataRemoved = Collections.synchronizedList(new ArrayList<>());
     public volatile boolean preJoinInvocation;
     private IndexMetadata indexMetadata;
     private ColumnFamilyStore baseCfs;
@@ -77,6 +78,7 @@ public class StubIndex implements Index
         rowsInserted.clear();
         rowsDeleted.clear();
         rowsUpdated.clear();
+        rowDataRemoved.clear();
         partitionDeletions.clear();
         rangeTombstones.clear();
     }
@@ -153,6 +155,11 @@ public class StubIndex implements Index
             public void updateRow(Row oldRowData, Row newRowData)
             {
                 rowsUpdated.add(Pair.create(oldRowData, newRowData));
+            }
+
+            public void removeRowData(Row oldRowData)
+            {
+                rowDataRemoved.add(oldRowData);
             }
 
             public void finish()

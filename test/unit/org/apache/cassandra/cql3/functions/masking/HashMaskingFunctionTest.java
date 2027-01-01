@@ -23,6 +23,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -38,9 +39,15 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQL3Type;
+import org.apache.cassandra.cql3.functions.Arguments;
+import org.apache.cassandra.cql3.functions.NativeFunction;
+import org.apache.cassandra.cql3.functions.ScalarFunction;
 import org.apache.cassandra.db.marshal.DecimalType;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
@@ -120,6 +127,36 @@ public class HashMaskingFunctionTest extends MaskingFunctionTester
             List<Future<?>> requests = new ArrayList<>();
             for (int i = 0; i < 500; i++)
                 requests.add(executor.submit(() -> assertRows(execute("SELECT mask_hash(v) FROM %s"), hashes)));
+            for (Future<?> request : requests)
+                request.get(1, TimeUnit.MINUTES);
+        }
+        finally
+        {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testArgumentsSetByAnotherThread() throws Throwable
+    {
+        NativeFunction function = HashMaskingFunction.factory()
+                                                     .getOrCreateFunction(Arrays.asList(UTF8Type.instance, UTF8Type.instance), null, null, null);
+        ExecutorService executor = Executors.newFixedThreadPool(8);
+        try
+        {
+            List<Future<?>> requests = new ArrayList<>();
+            for (int i = 0; i < 8; i++)
+            {
+                ByteBuffer value = UTF8Type.instance.decompose("value" + i);
+                Arguments arguments = function.newArguments(ProtocolVersion.CURRENT);
+                arguments.set(0, value);
+                arguments.set(1, UTF8Type.instance.decompose("SHA-512"));
+                ByteBuffer hash = ByteBuffer.wrap(MessageDigest.getInstance("SHA-512").digest(ByteBufferUtil.getArray(value)));
+                requests.add(executor.submit(() -> {
+                    for (int j = 0; j < 10000; j++)
+                        Assert.assertEquals(hash, ((ScalarFunction) function).execute(arguments));
+                }));
+            }
             for (Future<?> request : requests)
                 request.get(1, TimeUnit.MINUTES);
         }

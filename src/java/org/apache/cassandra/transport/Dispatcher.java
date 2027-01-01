@@ -525,10 +525,8 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
         }
         catch (Throwable t)
         {
-            // a STARTUP its validation refuses is answered with an error, as processRequest answers other requests
-            JVMStabilityInspector.inspectThrowable(t);
             ClientWarn.instance.resetWarnings();
-            return ImmediateFuture.success(ErrorMessage.fromExceptionNoStreamId(t));
+            return ImmediateFuture.failure(t);
         }
         return response.addCallback((result, ignored) -> {
             try (Closeable close = executorLocals.get())

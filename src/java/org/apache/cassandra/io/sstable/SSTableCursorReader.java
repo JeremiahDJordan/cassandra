@@ -781,9 +781,8 @@ public class SSTableCursorReader implements AutoCloseable
             return;
         }
         dataReader.seek(position - 1);
-        // The exact byte, not isEndOfPartition, which is (b & 1) != 0 and so accepts 128 of the 256
-        // values. The writer emits END_OF_PARTITION alone for this marker, so the stronger test
-        // costs nothing and rejects a mis-sized bound that happens to land on an odd byte.
+        // The writer emits END_OF_PARTITION alone for this marker, so any other byte means that the
+        // bound is mis-sized.
         int marker = dataReader.readUnsignedByte();
         if (marker != UnfilteredSerializer.END_OF_PARTITION)
             throw new IOException("Seeking to a partition at: " + position + " did not land after an end-of-partition marker; found 0x"
@@ -1459,7 +1458,7 @@ public class SSTableCursorReader implements AutoCloseable
                 state = afterPartitionEnd();
                 break;
             case UNFILTERED_END:
-                if (UnfilteredSerializer.isEndOfPartition(basicUnfilteredFlags))
+                if (isEndOfPartition(basicUnfilteredFlags))
                 {
                     state = PARTITION_END;
                 }
@@ -1488,7 +1487,7 @@ public class SSTableCursorReader implements AutoCloseable
     {
         long preFlagsPosition = dataReader.getPosition();
         basicUnfilteredFlags = dataReader.readUnsignedByte();
-        if (UnfilteredSerializer.isEndOfPartition(basicUnfilteredFlags))
+        if (isEndOfPartition(basicUnfilteredFlags))
         {
             state = !autoContinue ? PARTITION_END : afterPartitionEnd();
         }
@@ -1595,9 +1594,22 @@ public class SSTableCursorReader implements AutoCloseable
         return corruptSSTable(new IllegalStateException(message));
     }
 
+    private boolean isEndOfPartition(int flags)
+    {
+        try
+        {
+            return UnfilteredSerializer.isEndOfPartition(flags);
+        }
+        catch (IOException e)
+        {
+            corruptSSTable(e);
+            return false;
+        }
+    }
+
     private int nextStateMidPartition(int basicUnfilteredFlags)
     {
-        if (UnfilteredSerializer.isEndOfPartition(basicUnfilteredFlags))
+        if (isEndOfPartition(basicUnfilteredFlags))
         {
             return afterPartitionEnd();
         }

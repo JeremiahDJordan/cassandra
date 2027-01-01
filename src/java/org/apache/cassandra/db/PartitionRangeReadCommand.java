@@ -612,7 +612,7 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
         return replicatedRanges;
     }
 
-    void setReplicatedRanges(@Nullable Map<String, byte[]> customParams)
+    public void setReplicatedRanges(@Nullable Map<String, byte[]> customParams)
     {
         byte[] ranges = customParams == null ? null : customParams.get(REPLICATED_RANGES_PARAM);
         replicatedRanges = ranges == null ? null : ReplicatedRanges.deserialize(ranges, metadata().partitioner);
@@ -627,6 +627,9 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
     @Override
     public String loggableTokens()
     {
+        if (dataRange.isSinglePartition())
+            return "token=" + dataRange.startKey().getToken();
+
         return "token range: " + (dataRange.keyRange.inclusiveLeft() ? '[' : '(') +
                dataRange.keyRange.left.getToken().toString() + ", " +
                dataRange.keyRange.right.getToken().toString() +

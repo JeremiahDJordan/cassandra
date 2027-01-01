@@ -152,7 +152,10 @@ public abstract class SSTable
         }
     }
 
-    public static void copy(Descriptor tmpdesc, Descriptor newdesc, Set<Component> components)
+    /**
+     * @param beforeData changes the copied files before the sstable is complete
+     */
+    public static void copy(Descriptor tmpdesc, Descriptor newdesc, Set<Component> components, Runnable beforeData)
     {
         components.stream()
                   .filter(c -> !newdesc.getFormat().generatedOnLoadComponents().contains(c))
@@ -160,6 +163,7 @@ public abstract class SSTable
                   .forEach(c -> FileUtils.copyWithConfirm(tmpdesc.fileFor(c), newdesc.fileFor(c)));
 
         clearCommitLogIntervals(newdesc);
+        beforeData.run();
 
         // do -Data last because -Data present should mean the sstable was completely copied before crash
         FileUtils.copyWithConfirm(tmpdesc.fileFor(Components.DATA), newdesc.fileFor(Components.DATA));
@@ -170,14 +174,23 @@ public abstract class SSTable
                   .forEach(c -> FileUtils.copyWithOutConfirm(tmpdesc.fileFor(c), newdesc.fileFor(c)));
     }
 
-    public static void hardlink(Descriptor tmpdesc, Descriptor newdesc, Set<Component> components)
+    /**
+     * Files that can be written in place later are copied.
+     *
+     * @param beforeData changes the files before the sstable is complete, and must not write any in place but the TOC
+     */
+    public static void hardlink(Descriptor tmpdesc, Descriptor newdesc, Set<Component> components, Runnable beforeData)
     {
         components.stream()
                   .filter(c -> !newdesc.getFormat().generatedOnLoadComponents().contains(c))
-                  .filter(c -> !c.equals(Components.DATA))
+                  .filter(c -> !c.equals(Components.DATA) && !c.equals(Components.TOC))
                   .forEach(c -> FileUtils.createHardLinkWithConfirm(tmpdesc.fileFor(c), newdesc.fileFor(c)));
 
+        if (components.contains(Components.TOC))
+            FileUtils.copyWithConfirm(tmpdesc.fileFor(Components.TOC), newdesc.fileFor(Components.TOC));
+
         clearCommitLogIntervals(newdesc);
+        beforeData.run();
 
         // do -Data last because -Data present should mean the sstable was completely copied before crash
         FileUtils.createHardLinkWithConfirm(tmpdesc.fileFor(Components.DATA), newdesc.fileFor(Components.DATA));
@@ -185,7 +198,7 @@ public abstract class SSTable
         // copy it without confirmation because summary can be available for loadNewSSTables but not for closeAndOpenReader
         components.stream()
                   .filter(c -> newdesc.getFormat().generatedOnLoadComponents().contains(c))
-                  .forEach(c -> FileUtils.createHardLinkWithoutConfirm(tmpdesc.fileFor(c), newdesc.fileFor(c)));
+                  .forEach(c -> FileUtils.copyWithOutConfirm(tmpdesc.fileFor(c), newdesc.fileFor(c)));
     }
 
     public abstract PartitionPosition getFirst();

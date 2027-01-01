@@ -24,6 +24,7 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -141,18 +142,19 @@ public class QueryView implements AutoCloseable
 
         private final IndexContext indexContext;
         private final AbstractBounds<PartitionPosition> range;
+        private final Predicate<SSTableReader> isInRanges;
         @Nullable
         private final KeyInFilters keyInFilters;
 
-        Builder(IndexContext indexContext, AbstractBounds<PartitionPosition> range)
-        {
-            this(indexContext, range, null);
-        }
-
-        Builder(IndexContext indexContext, AbstractBounds<PartitionPosition> range, @Nullable KeyInFilters keyInFilters)
+        /**
+         * @param range from the start of the first range of the query to the end of the last one
+         * @param isInRanges whether the bounds of an SSTable that is in {@code range} are also in a range that the query reads
+         */
+        Builder(IndexContext indexContext, AbstractBounds<PartitionPosition> range, Predicate<SSTableReader> isInRanges, @Nullable KeyInFilters keyInFilters)
         {
             this.indexContext = indexContext;
             this.range = range;
+            this.isInRanges = isInRanges;
             this.keyInFilters = keyInFilters;
         }
 
@@ -213,7 +215,7 @@ public class QueryView implements AutoCloseable
                 // These are already referenced because they are referenced by the same view we just referenced.
                 for (var index : saiView.getIndexes())
                 {
-                    if (!indexInRange(index, range, keyInFilters))
+                    if (!indexInRange(index, range, keyInFilters) || !isInRanges.test(index.getSSTable()))
                         continue;
                     sstableIndexes.add(index);
                     sstableReaders.add(index.getSSTable());

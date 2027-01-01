@@ -43,6 +43,7 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import io.netty.util.concurrent.FastThreadLocal;
@@ -86,7 +87,16 @@ public class HashMaskingFunction extends MaskingFunction
     {
         return new FunctionArguments(context,
                                      ArgumentDeserializer.NOOP_DESERIALIZER, // the value to be masked
-                                     (v, b) -> messageDigest(b)); // the algorithm, if any
+                                     HashMaskingFunction::validateAlgorithm); // the algorithm, if any
+    }
+
+    /**
+     * The arguments keep the algorithm and not its digest, as they can be used by another thread than the one that sets them.
+     */
+    private static ByteBuffer validateAlgorithm(ProtocolVersion version, ByteBuffer algorithm)
+    {
+        messageDigest(algorithm);
+        return algorithm;
     }
 
     @Override
@@ -96,11 +106,8 @@ public class HashMaskingFunction extends MaskingFunction
         if (value == null)
             return null;
 
-        MessageDigest digest = arguments.get(1);
-        if (digest == null)
-            digest = messageDigest(DEFAULT_ALGORITHM);
-
-        return HashMaskingFunction.hash(digest, value);
+        ByteBuffer algorithm = arguments.get(1);
+        return HashMaskingFunction.hash(messageDigest(algorithm), value);
     }
 
     @VisibleForTesting

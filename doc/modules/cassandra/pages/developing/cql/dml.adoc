@@ -526,6 +526,14 @@ http://wiki.apache.org/cassandra/FAQ#clocktie[timestamp ties],
 operations may be applied in an order that is different from the order
 they are listed in the `BATCH` statement. To force a particular
 operation ordering, you must specify per-operation timestamps.
+* At the same timestamp, a deletion wins over an insertion or update. A
+batch that deletes a partition, a range of rows or a row therefore also
+deletes what its other statements write there, whatever their order. This
+includes batches with conditions. To replace data with conditions, run two
+conditional requests, first the deletion and then the insertions. They are
+not applied as one, so other requests can come between them. A deletion
+without a condition can have a later timestamp than the conditional
+insertion after it, and then deletes what that inserts.
 * A LOGGED batch to a single partition will be converted to an UNLOGGED
 batch as an optimization.
 

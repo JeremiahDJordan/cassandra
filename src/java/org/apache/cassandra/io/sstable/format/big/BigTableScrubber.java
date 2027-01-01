@@ -208,8 +208,15 @@ public class BigTableScrubber extends SortedTableScrubber<BigTableReader> implem
                     outputHandler.warn("Partition starting at position %d is unreadable; skipping to next", dataStart);
                     badPartitions++;
                     if (currentIndexKey != null)
+                    {
                         if (!seekToNextPartition())
                             break;
+                    }
+                    else if (dataFile.getFilePointer() <= partitionStart)
+                    {
+                        outputHandler.warn("Can't read the data file at position %d and the index has no later partition; skipping the rest", partitionStart);
+                        break;
+                    }
                 }
             }
         }

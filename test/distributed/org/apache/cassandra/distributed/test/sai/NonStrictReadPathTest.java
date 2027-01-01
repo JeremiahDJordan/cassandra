@@ -28,6 +28,8 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DataStorageSpec;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
@@ -157,6 +159,35 @@ public class NonStrictReadPathTest extends TestBaseImpl
 
         SAIUtil.setNonStrictReplicaFiltering(CLUSTER.get(1), true);
         assertThat(reads(query, row(key0, 1))).containsExactly("RANGE_REQ data index nonstrict", "RANGE_REQ data index nonstrict");
+    }
+
+    @Test
+    public void testTokenInReplicaWarning()
+    {
+        String query = "SELECT k, c FROM " + TABLE + " WHERE k = " + key0 + " AND a = 1 AND b = 2";
+
+        setLocalReadSizeWarnThreshold(1);
+        try
+        {
+            for (boolean nonStrict : new boolean[]{ false, true })
+            {
+                SAIUtil.setNonStrictReplicaFiltering(CLUSTER.get(1), nonStrict);
+                assertThat(CLUSTER.coordinator(1).executeWithResult(query, ConsistencyLevel.QUORUM).warnings())
+                    .singleElement().asString().matches(".*local read size warnings.* with token=[^,]+");
+            }
+        }
+        finally
+        {
+            setLocalReadSizeWarnThreshold(-1);
+        }
+    }
+
+    private static void setLocalReadSizeWarnThreshold(long bytes)
+    {
+        CLUSTER.forEach(node -> node.runOnInstance(() -> {
+            DatabaseDescriptor.setReadThresholdsEnabled(bytes >= 0);
+            DatabaseDescriptor.setLocalReadSizeWarnThreshold(bytes < 0 ? null : new DataStorageSpec.LongBytesBound(bytes));
+        }));
     }
 
     /**

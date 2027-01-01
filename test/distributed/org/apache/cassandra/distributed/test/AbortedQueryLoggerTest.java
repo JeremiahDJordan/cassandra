@@ -212,7 +212,8 @@ public class AbortedQueryLoggerTest extends TestBaseImpl
                           "    partitions: 2/1/0",
                           "    rows: 12/2/0");
 
-        // test multiple slow runs of different queries with the same redacted form, it should log the slowest one
+        // test multiple slow runs of different queries with the same redacted form, it should log the slowest one of those
+        // that time out between two reports, which can also be a single one
         mark = node.logs().mark();
         for (int i = 0; i < numPartitions; i++)
         {
@@ -220,7 +221,7 @@ public class AbortedQueryLoggerTest extends TestBaseImpl
         }
         assertLogsContain(mark, node,
                           format("<SELECT \\* FROM %s\\.%s WHERE k = \\? ALLOW FILTERING>"),
-                          "  Slowest fetched/returned/tombstones:",
+                          "  (Slowest fetched|Fetched)/returned/tombstones:",
                           "    partitions: 1/1/0",
                           "    rows: 2/2/0");
 

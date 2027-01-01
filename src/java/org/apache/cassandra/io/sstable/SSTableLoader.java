@@ -97,11 +97,11 @@ public class SSTableLoader implements StreamEventHandler
         this.connectionsPerHost = connectionsPerHost;
     }
 
-    private Multimap<InetAddressAndPort, CassandraOutgoingFile> openSSTables(final Map<InetAddressAndPort, Collection<Range<Token>>> ranges)
+    private void openSSTables(final Map<InetAddressAndPort, Collection<Range<Token>>> ranges,
+                              Multimap<InetAddressAndPort, CassandraOutgoingFile> streamingDetails)
     {
         outputHandler.output("Opening sstables and calculating sections to stream");
 
-        Multimap<InetAddressAndPort, CassandraOutgoingFile> streamingDetails = HashMultimap.create();
         LifecycleTransaction.getFiles(directory.toPath(),
                                       (file, type) ->
                                       {
@@ -168,13 +168,20 @@ public class SSTableLoader implements StreamEventHandler
                                                       continue;
 
                                                   long estimatedKeys = sstable.estimatedKeysForRanges(tokenRanges);
-                                                  Ref<SSTableReader> ref = sstable.ref();
                                                   // sstableloader doesn't know the messaging versions of its targets, a node loading sstables does
                                                   CassandraOutgoingFile.Receiver receiver = DatabaseDescriptor.isClientInitialized()
                                                       ? CassandraOutgoingFile.Receiver.forLoader(client.indexedTables.contains(desc.cfname))
                                                       : CassandraOutgoingFile.Receiver.of(endpoint);
-                                                  CassandraOutgoingFile stream = new CassandraOutgoingFile(StreamOperation.BULK_LOAD, ref, sstableSections, tokenRanges, estimatedKeys, receiver);
-                                                  streamingDetails.put(endpoint, stream);
+                                                  Ref<SSTableReader> ref = sstable.ref();
+                                                  try
+                                                  {
+                                                      streamingDetails.put(endpoint, new CassandraOutgoingFile(StreamOperation.BULK_LOAD, ref, sstableSections, tokenRanges, estimatedKeys, receiver));
+                                                  }
+                                                  catch (Throwable t)
+                                                  {
+                                                      ref.release();
+                                                      throw t;
+                                                  }
                                               }
 
                                               // to conserve heap space when bulk loading
@@ -188,8 +195,6 @@ public class SSTableLoader implements StreamEventHandler
                                           return false;
                                       },
                                       Directories.OnTxnErr.IGNORE);
-
-        return streamingDetails;
     }
 
     public StreamResultFuture stream()
@@ -204,8 +209,22 @@ public class SSTableLoader implements StreamEventHandler
 
         StreamPlan plan = new StreamPlan(StreamOperation.BULK_LOAD, connectionsPerHost, false, null, PreviewKind.NONE).connectionFactory(client.getConnectionFactory());
 
-        Map<InetAddressAndPort, Collection<Range<Token>>> endpointToRanges = client.getEndpointToRangesMap();
-        Multimap<InetAddressAndPort, CassandraOutgoingFile> streamingDetails = openSSTables(endpointToRanges);
+        Map<InetAddressAndPort, Collection<Range<Token>>> endpointToRanges = new HashMap<>(client.getEndpointToRangesMap());
+        toIgnore.forEach(endpointToRanges::remove);
+        Multimap<InetAddressAndPort, CassandraOutgoingFile> streamingDetails = HashMultimap.create();
+        try
+        {
+            openSSTables(endpointToRanges, streamingDetails);
+        }
+        catch (Throwable t)
+        {
+            // there is no stream yet that would release them
+            streamingDetails.values().forEach(CassandraOutgoingFile::finish);
+            releaseReferences();
+            throw t;
+        }
+        // the loader releases the sstables at the end of the plan, also if there is nothing to stream
+        plan.listeners(this, listeners);
         if (streamingDetails.isEmpty())
         {
             // return empty result
@@ -217,15 +236,12 @@ public class SSTableLoader implements StreamEventHandler
         for (Map.Entry<InetAddressAndPort, Collection<Range<Token>>> entry : endpointToRanges.entrySet())
         {
             InetAddressAndPort remote = entry.getKey();
-            if (toIgnore.contains(remote))
-                continue;
 
             // references are acquired when constructing the SSTableStreamingSections above
             List<OutgoingStream> streams = new LinkedList<>(streamingDetails.get(remote));
 
             plan.transferStreams(remote, streams);
         }
-        plan.listeners(this, listeners);
         return plan.execute();
     }
 

@@ -35,6 +35,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -132,15 +133,17 @@ public class BatchlogManager implements BatchlogManagerMBean
     public static final long BATCHLOG_REPLAY_TIMEOUT = BATCHLOG_REPLAY_TIMEOUT_IN_MS.getLong(DatabaseDescriptor.getWriteRpcTimeout(MILLISECONDS) * 2);
 
     private volatile long totalBatchesReplayed = 0; // no concurrency protection necessary as only written by replay thread.
-    private volatile TimeUUID lastReplayedUuid = TimeUUID.minAtUnixMillis(0);
+    // the next replay looks at the batches with an id from this time on
+    private final AtomicLong replayFrom = new AtomicLong();
 
     // Batches whose mutations have completed (applied locally, acknowledged by remote replicas, or
-    // hinted) in an earlier replay cycle but whose interceptor callback failed, mapped to the hosts
-    // hinted for them. On later cycles only the callback is retried, via a point read of the batch:
-    // the mutations are not re-sent and no new hints are written for them, and the hinted hosts are
-    // fsynced again before the batch is finally deleted. Only accessed by the replay thread. Lost
-    // on restart, in which case the batch (whose row sits behind lastReplayedUuid, itself reset by
-    // the restart) is replayed from scratch, which the at-least-once contract already tolerates.
+    // hinted, with the hints on disk) in an earlier replay cycle but whose interceptor callback
+    // failed, mapped to the hosts hinted for them. On later cycles only the callback is retried,
+    // via a point read of the batch: the mutations are not re-sent and no new hints are written for
+    // them, and the hinted hosts are fsynced again before the batch is finally deleted. Only
+    // accessed by the replay thread. Lost on restart, in which case the batch (whose row sits
+    // behind lastReplayedUuid, itself reset by the restart) is replayed from scratch, which the
+    // at-least-once contract already tolerates.
     private final Map<TimeUUID, Set<UUID>> batchesAwaitingInterceptor = new HashMap<>();
 
     // In a DSE mode, the batches kept for the next replay (ReplayingBatch#isKept), mapped to the replicas they
@@ -266,6 +269,17 @@ public class BatchlogManager implements BatchlogManagerMBean
                .appendAll("mutations", mutations);
 
         builder.buildAsMutation().apply(writeOptions);
+        instance.replayFrom(batch.id.unix(MILLISECONDS));
+    }
+
+    /**
+     * The id of a batch has the time of the coordinator's clock, which can be behind the time up to which this node has
+     * replayed.
+     */
+    private void replayFrom(long timestamp)
+    {
+        if (timestamp < replayFrom.get())
+            replayFrom.accumulateAndGet(timestamp, Math::min);
     }
 
     @VisibleForTesting
@@ -303,7 +317,7 @@ public class BatchlogManager implements BatchlogManagerMBean
     @VisibleForTesting
     void resetLastReplayedUuid()
     {
-        lastReplayedUuid = TimeUUID.minAtUnixMillis(0);
+        replayFrom.set(0);
     }
 
     public void forceBatchlogReplay() throws Exception
@@ -453,7 +467,7 @@ public class BatchlogManager implements BatchlogManagerMBean
         }
         setRate(DatabaseDescriptor.getBatchlogReplayThrottleInKiB());
 
-        TimeUUID limitUuid = TimeUUID.maxAtUnixMillis(currentTimeMillis() - getBatchlogTimeout());
+        long limit = currentTimeMillis() - getBatchlogTimeout();
         ColumnFamilyStore store = Keyspace.open(SchemaConstants.SYSTEM_KEYSPACE_NAME).getColumnFamilyStore(SystemKeyspace.BATCHES);
         int pageSize = calculatePageSize(store);
         // The only live content where token(id) <= token(lastReplayedUuid) are batches retained because
@@ -466,9 +480,21 @@ public class BatchlogManager implements BatchlogManagerMBean
         String query = String.format("SELECT id, mutations, version FROM %s.%s WHERE token(id) > token(?) AND token(id) <= token(?)",
                                      SchemaConstants.SYSTEM_KEYSPACE_NAME,
                                      SystemKeyspace.BATCHES);
-        UntypedResultSet batches = executeInternalWithPaging(query, PageSize.inRows(pageSize), lastReplayedUuid, limitUuid);
-        TimeUUID retainedFrom = processBatchlogEntries(batches, pageSize, rateLimiter);
-        lastReplayedUuid = retainedFrom != null ? retainedFrom : limitUuid;
+        // set before the query, so that a batch stored during the replay can still move it back
+        long previous = replayFrom.getAndSet(limit);
+        try
+        {
+            TimeUUID lastReplayedUuid = TimeUUID.minAtUnixMillis(previous);
+            UntypedResultSet batches = executeInternalWithPaging(query, PageSize.inRows(pageSize), lastReplayedUuid, TimeUUID.maxAtUnixMillis(limit));
+            TimeUUID firstRetained = processBatchlogEntries(batches, pageSize, rateLimiter);
+            if (firstRetained != null)
+                replayFrom(firstRetained.unix(MILLISECONDS));
+        }
+        catch (Throwable t)
+        {
+            replayFrom(previous);
+            throw t;
+        }
         if (!batchesAwaitingInterceptor.isEmpty())
             NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.MINUTES,
                              "{} batches whose mutations were replayed are retained in the batchlog awaiting successful interceptor callbacks",
@@ -540,15 +566,14 @@ public class BatchlogManager implements BatchlogManagerMBean
     }
 
     /**
-     * @return the position to scan the next cycle from, so it reads again the first batch this node couldn't decode with
-     * its schema and the first batch kept for a refused hint ({@link ReplayingBatch#isKept()}), or null if there is none
+     * @return the first batch that the next cycle reads again, as this node couldn't decode it with its schema or kept it
+     * for a refused hint ({@link ReplayingBatch#isKept()}), or null if there is none
      * @throws UndecodableBatchException at a batch that fails to decode, once the batches sent before it are
      * finished: the scan bound does not advance
      */
     private TimeUUID processBatchlogEntries(UntypedResultSet batches, int pageSize, RateLimiter rateLimiter)
     {
-        TimeUUID previous = lastReplayedUuid;
-        TimeUUID retainedFrom = null;
+        TimeUUID firstRetained = null;
         int positionInPage = 0;
         Map<TimeUUID, Set<InetAddressAndPort>> keptBefore = keptForHints;
         keptForHints = new HashMap<>();
@@ -557,13 +582,13 @@ public class BatchlogManager implements BatchlogManagerMBean
 
         Set<UUID> hintedNodes = new HashSet<>();
         Set<TimeUUID> replayedBatches = new HashSet<>();
+        Map<TimeUUID, Set<UUID>> failedCallbacks = new HashMap<>();
         Exception caughtException = null;
         int skipped = 0;
         UndecodableBatchException decodeFailure = null;
 
-        // Snapshot before the scan: only batches memoized by EARLIER cycles get their callbacks
-        // retried in this cycle. A callback failing during this cycle's scan is retried on the
-        // next cycle, per the interceptor contract, not immediately.
+        // A copy, as the retry removes batches from the map. A callback that fails in this cycle's scan is
+        // retried on the next cycle, per the interceptor contract, not immediately.
         List<Map.Entry<TimeUUID, Set<UUID>>> awaitingInterceptorRetry = new ArrayList<>(batchesAwaitingInterceptor.entrySet());
 
         // Sending out batches for replay without waiting for them, so that one stuck batch doesn't affect others
@@ -604,8 +629,8 @@ public class BatchlogManager implements BatchlogManagerMBean
                     // older types (see PartitionUpdate#validateDecoded).
                     NoSpamLogger.log(logger, NoSpamLogger.Level.INFO, 1, TimeUnit.MINUTES,
                                      "Kept batch {} for a later replay, as this node is behind on the schema of its tables: {}", id, e.getMessage());
-                    if (retainedFrom == null)
-                        retainedFrom = previous;
+                    if (firstRetained == null)
+                        firstRetained = id;
                 }
                 else
                 {
@@ -615,20 +640,19 @@ public class BatchlogManager implements BatchlogManagerMBean
                     ++skipped;
                 }
             }
-            previous = id;
 
             if (++positionInPage == pageSize)
             {
                 // We have reached the end of a batch. To avoid keeping more than a page of mutations in memory,
                 // finish processing the page before requesting the next row.
-                finishAndClearBatches(unfinishedBatches, hintedNodes, replayedBatches);
+                finishAndClearBatches(unfinishedBatches, hintedNodes, replayedBatches, failedCallbacks);
                 positionInPage = 0;
             }
         }
 
         // finalize the incomplete last page of batches
         if (positionInPage > 0)
-            finishAndClearBatches(unfinishedBatches, hintedNodes, replayedBatches);
+            finishAndClearBatches(unfinishedBatches, hintedNodes, replayedBatches, failedCallbacks);
         else
             logger.trace("Had no batches to replay");
 
@@ -645,18 +669,10 @@ public class BatchlogManager implements BatchlogManagerMBean
             keptBefore.forEach(keptForHints::putIfAbsent);
 
         // to preserve batch guarantees, we must ensure that hints (if any) have made it to disk, before deleting the batches
-        try
-        {
-            HintsService.instance.flushAndFsyncBlockingly(hintedNodes, failedDiskWrites);
-        }
-        catch (Throwable t)
-        {
-            // the hints of these batches can be lost, so the next cycle has to replay them, and not only their callbacks
-            Set<TimeUUID> hintedBefore = new HashSet<>();
-            awaitingInterceptorRetry.forEach(entry -> hintedBefore.add(entry.getKey()));
-            batchesAwaitingInterceptor.keySet().retainAll(hintedBefore);
-            throw t;
-        }
+        HintsService.instance.flushAndFsyncBlockingly(hintedNodes, failedDiskWrites);
+
+        // only now, as a batch whose hints are lost has to be replayed in full
+        batchesAwaitingInterceptor.putAll(failedCallbacks);
 
         // Once all generated hints are fsynced, actually delete the batches. A batch awaiting its
         // interceptor is forgotten right when its row is deleted (and only counts as replayed now):
@@ -673,10 +689,12 @@ public class BatchlogManager implements BatchlogManagerMBean
         // the scan bound does not advance: the next cycle starts again before the batch that failed to decode
         if (decodeFailure != null)
             throw decodeFailure;
-        if (keptForHints.isEmpty())
-            return retainedFrom;
-        TimeUUID beforeFirstKept = TimeUUID.maxAtUnixMillis(Collections.min(keptForHints.keySet()).unix(MILLISECONDS) - 1);
-        return retainedFrom == null || beforeFirstKept.compareTo(retainedFrom) < 0 ? beforeFirstKept : retainedFrom;
+        for (TimeUUID id : keptForHints.keySet())
+        {
+            if (firstRetained == null || id.compareTo(firstRetained) < 0)
+                firstRetained = id;
+        }
+        return firstRetained;
     }
 
     /** True when every endpoint is a joined member of the ring that is down. */
@@ -846,7 +864,10 @@ public class BatchlogManager implements BatchlogManagerMBean
         return StorageCompatibilityMode.current().isDse51() ? "DSE 5.1" : "DSE 6";
     }
 
-    private void finishAndClearBatches(ArrayList<ReplayingBatch> batches, Set<UUID> hintedNodes, Set<TimeUUID> replayedBatches)
+    private void finishAndClearBatches(ArrayList<ReplayingBatch> batches,
+                                       Set<UUID> hintedNodes,
+                                       Set<TimeUUID> replayedBatches,
+                                       Map<TimeUUID, Set<UUID>> failedCallbacks)
     {
         // schedule hints for timed out deliveries
         for (ReplayingBatch batch : batches)
@@ -884,7 +905,7 @@ public class BatchlogManager implements BatchlogManagerMBean
                 // completed though, so remember that (along with the hosts hinted for it) and let
                 // later cycles retry the callback alone instead of replaying the whole batch
                 // (and writing another round of hints).
-                batchesAwaitingInterceptor.put(batch.id, batchHintedNodes);
+                failedCallbacks.put(batch.id, batchHintedNodes);
             }
         }
 

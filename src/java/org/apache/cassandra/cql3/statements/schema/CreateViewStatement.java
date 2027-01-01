@@ -34,6 +34,7 @@ import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.WhereClause;
@@ -43,7 +44,9 @@ import org.apache.cassandra.cql3.selection.RawSelector;
 import org.apache.cassandra.cql3.selection.Selectable;
 import org.apache.cassandra.cql3.statements.RawKeyspaceAwareStatement;
 import org.apache.cassandra.cql3.statements.StatementType;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.filter.IndexHints;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.ReversedType;
@@ -63,6 +66,7 @@ import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.DseUpgradeGuards;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.serialization.Version;
+import org.apache.cassandra.tcm.transformations.AlterSchema;
 import org.apache.cassandra.transport.Event.SchemaChange;
 import org.apache.cassandra.transport.Event.SchemaChange.Change;
 import org.apache.cassandra.transport.Event.SchemaChange.Target;
@@ -390,11 +394,38 @@ public final class CreateViewStatement extends AlterSchemaStatement
         // masks copied from the base table are refused as new ones are, where the statement is submitted
         if (state != null && Iterables.any(view.metadata.columns(), ColumnMetadata::isMasked))
             ColumnMask.validateStorageCompatibility();
+        validateReadQuery(view, table);
 
         expandedCql = view.toCqlStringWithAllOptions(attrs.hasProperty(TableAttributes.ID), ifNotExists);
         verifyExpandedCql(expandedCql);
 
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.views.with(view)));
+    }
+
+    /**
+     * Each write to the base table filters the view with this query, and fails if the filter has, for example, an empty
+     * partition key or a null, or GEO_DISTANCE on a clustering column. Only checked where the statement is submitted, as the log has to accept the views
+     * it holds. The base table might not exist in the current schema when a schema is restored.
+     */
+    private void validateReadQuery(ViewMetadata view, TableMetadata table)
+    {
+        if (AlterSchema.isExecuting())
+            return;
+        ColumnFamilyStore baseCfs = ColumnFamilyStore.getIfExists(table.id);
+        if (baseCfs == null)
+            return;
+        try
+        {
+            for (RowFilter.Expression expression : new View(view, baseCfs).getReadQuery().rowFilter().expressions())
+            {
+                if (expression.operator() == Operator.BOUNDED_ANN && expression.column().isClusteringColumn())
+                    throw new UnsupportedOperationException();
+            }
+        }
+        catch (UnsupportedOperationException e)
+        {
+            throw ire("Materialized view '%s' has an unsupported restriction on a primary key column of its base table", viewName);
+        }
     }
 
     @Override

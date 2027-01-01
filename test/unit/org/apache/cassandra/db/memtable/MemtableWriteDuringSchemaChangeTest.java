@@ -15,10 +15,12 @@
  */
 package org.apache.cassandra.db.memtable;
 
+import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -35,6 +37,7 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.Mutation;
+import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.BTreeRow;
@@ -273,6 +276,48 @@ public class MemtableWriteDuringSchemaChangeTest extends CQLTester
 
         assertCurrentMemtableIs(other);
         assertRows(execute("SELECT pk, ck, b, d FROM %s"), row(0, 1, 2, 4));
+    }
+
+    /** A flush that creates its new memtable before the change, and installs it before the change can switch it. */
+    @Test
+    public void testFlushDuringAChangeOfTheMemtableClass() throws Throwable
+    {
+        String other = memtable.equals("trie") ? "skiplist" : "trie";
+        createTable();
+        execute("INSERT INTO %s (pk, ck, b, d) VALUES (0, 1, 2, 4)");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+
+        Injections.Hold beforeInstall = Injections.newHold("before_install")
+                                                  .add(InvokePointBuilder.newInvokePoint().onClass(Tracker.class).onMethod("switchMemtable"))
+                                                  .build();
+        Injections.inject(beforeInstall);
+        try
+        {
+            CompletableFuture<Void> flush = CompletableFuture.runAsync(this::flush);
+            beforeInstall.awaitHeld();
+            CompletableFuture<Void> change = CompletableFuture.runAsync(() -> execute("ALTER TABLE %s WITH memtable = '" + other + '\''));
+            await().atMost(30, TimeUnit.SECONDS).until(() -> isWaitedFor(cfs.getTracker()));
+            beforeInstall.release();
+            flush.get(1, TimeUnit.MINUTES);
+            change.get(1, TimeUnit.MINUTES);
+        }
+        finally
+        {
+            Injections.Hold.releaseAll();
+            beforeInstall.disable();
+        }
+
+        assertCurrentMemtableIs(other);
+        assertRows(execute("SELECT pk, ck, b, d FROM %s"), row(0, 1, 2, 4));
+    }
+
+    /** Whether a thread is blocked on the monitor of the given object. */
+    private static boolean isWaitedFor(Object monitor)
+    {
+        return Arrays.stream(ManagementFactory.getThreadMXBean().dumpAllThreads(false, false))
+                     .anyMatch(thread -> thread.getThreadState() == Thread.State.BLOCKED
+                                         && thread.getLockInfo() != null
+                                         && thread.getLockInfo().getIdentityHashCode() == System.identityHashCode(monitor));
     }
 
     private void assertCurrentMemtableIs(String memtable)

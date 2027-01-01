@@ -59,6 +59,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
+import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QualifiedName;
@@ -794,6 +795,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         RowFilter rowFilter = SystemKeyspacesFiltering.filter(restrictions.getRowFilter(indexRegistry, options, state, selectOptions), table, state);
         checkUnavailableAnalyzers(rowFilter, indexRegistry);
         DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
+        if (restrictions.hasIndexBasedOrdering())
+        {
+            // The replicas return the rows in the order of their keys, so a limit on their size could leave out the best ones.
+            // It is applied to the result, see limitPageWeight.
+            dataLimits = dataLimits.withBytesLimit(NO_LIMIT);
+        }
 
         // A top-K read is downgraded to a consistency level without reconciliation below. If its filter is strict, it
         // reads the same way with the filter of the downgraded level, so it's built with that filter from the start.
@@ -852,11 +859,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
             // We don't support aggregation for top-k queries because we don't support paging.
             checkFalse(aggregationSpec != null, TOPK_AGGREGATION_ERROR);
-        }
-        else if (queryFilter != rowFilter && !query.isEmpty())
-        {
-            // an ordering that no index serves isn't top-K, so the read keeps the filter of its consistency level
-            query = getReadQuery(options, state, columnFilter, rowFilter, dataLimits, nowInSec, indexRegistry, potentialTxnConflicts, readsByPartitionKey);
         }
 
         // Reject the DataStax-only parts of the filter (operators, OR...) while there are nodes that can't
@@ -970,6 +972,26 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         return false;
     }
 
+    /**
+     * Applies the page weight limit to the rows of a top-K query, in the order of the query.
+     */
+    private PartitionIterator limitPageWeight(ReadQuery query, PartitionIterator rows, ClientState state)
+    {
+        int bytesLimit = query.isTopK() ? getPageWeightLimit(state) : NO_LIMIT;
+        return bytesLimit == NO_LIMIT
+               ? rows
+               : query.limits().withBytesLimit(bytesLimit).filter(rows, query.nowInSec(), query.selectsFullPartition(), table.enforceStrictLiveness());
+    }
+
+    private static int getPageWeightLimit(ClientState state)
+    {
+        if (!Guardrails.pageWeight.enabled(state))
+            return NO_LIMIT;
+
+        DataStorageSpec.IntBytesBound threshold = GuardrailsConfigProvider.instance.getOrCreate(state).getPageWeightFailThreshold();
+        return threshold == null ? NO_LIMIT : threshold.toBytes();
+    }
+
     private ResultMessage.Rows execute(ReadQuery query,
                                        QueryOptions options,
                                        ClientState state,
@@ -982,7 +1004,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                                        boolean unmask)
     {
         ResultMessage.Rows msg;
-        try (PartitionIterator data = withBytesLimit(query, query.execute(options.getConsistency(), state, requestTime)))
+        try (PartitionIterator data = limitPageWeight(query, withBytesLimit(query, query.execute(options.getConsistency(), state, requestTime)), state))
         {
             msg = processResults(data, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state);
         }
@@ -1232,7 +1254,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         {
             if (aggregationSpec == null && canSkipPaging(query.limits(), pageSize, options.getPagingState(), query.isTopK()))
             {
-                try (PartitionIterator data = query.executeInternal(executionController))
+                try (PartitionIterator data = limitPageWeight(query, query.executeInternal(executionController), state.getClientState()))
                 {
                     return processResults(data, options, selectors, nowInSec, userLimit, userOffset, null, unmask, state.getClientState());
                 }
@@ -1317,7 +1339,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         Map<DecoratedKey, List<Row>> result = Collections.emptyMap();
         try (ReadExecutionController executionController = query.executionController())
         {
-            try (PartitionIterator data = query.executeInternal(executionController))
+            try (PartitionIterator data = limitPageWeight(query, query.executeInternal(executionController), state))
             {
                 while (data.hasNext())
                 {
@@ -1661,8 +1683,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
             // want to limit the number of rows returned to the user
             if (Guardrails.pageWeight.enabled(clientState))
             {
-                DataStorageSpec.IntBytesBound pageWeightFailThreshold = GuardrailsConfigProvider.instance.getOrCreate(clientState).getPageWeightFailThreshold();
-                int bytesLimit = pageWeightFailThreshold == null ? NO_LIMIT : pageWeightFailThreshold.toBytes();
+                int bytesLimit = getPageWeightLimit(clientState);
                 String limitStr = USAGE_WARNING_PAGE_WEIGHT + FBUtilities.prettyPrintMemory(bytesLimit);
                 ClientWarn.instance.warn(limitStr);
                 logger.trace(limitStr);
@@ -2780,7 +2801,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
     private String loggableTokens(QueryOptions options, ClientState state)
     {
-        if (isPartitionRangeQuery())
+        if (restrictions.isKeyRange())
         {
             AbstractBounds<PartitionPosition> bounds = restrictions.getPartitionKeyBounds(options);
             return "token range: " + (bounds.inclusiveLeft() ? '[' : '(') +
@@ -2821,7 +2842,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
         sb.append("SELECT ").append(queriedColumns().toCQLString(Redaction.REDACT));
         sb.append(" FROM ").append(table.keyspace).append('.').append(table.name);
-        if (isPartitionRangeQuery())
+        if (restrictions.isKeyRange())
         {
             // partition range
             ClusteringIndexFilter clusteringIndexFilter = makeClusteringIndexFilter(options, state, columnFilter);
@@ -2838,19 +2859,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
             DataRange dataRange = new DataRange(keyBounds, clusteringIndexFilter);
 
-            if (!dataRange.isUnrestricted(table) || !rowFilter.isEmpty())
-            {
-                sb.append(" WHERE ");
-                // We put the row filter first because the data range can end by "ORDER BY"
-                if (!rowFilter.isEmpty())
-                {
-                    sb.append(rowFilter.toCQLString(Redaction.REDACT));
-                    if (!dataRange.isUnrestricted(table))
-                        sb.append(" AND ");
-                }
-                if (!dataRange.isUnrestricted(table))
-                    sb.append(dataRange.toCQLString(table, rowFilter, Redaction.REDACT));
-            }
+            // the text of the data range doesn't have the clustering filter, which appends the row filter
+            String rangeString = dataRange.isUnrestricted(table) ? "" : dataRange.toCQLString(table, rowFilter, Redaction.REDACT);
+            String filterString = clusteringIndexFilter.toCQLString(table, rowFilter, Redaction.REDACT);
+            sb.append(new CqlBuilder().appendRestrictions(rangeString, false)
+                                      .appendRestrictions(filterString, !rangeString.isEmpty()));
         }
         else
         {
@@ -2893,13 +2906,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
                 sb.append(')');
             }
 
-            RowFilter rowFilter = getRowFilter(options, state);
-            if (!rowFilter.isEmpty())
-                sb.append(" AND ").append(rowFilter.toCQLString(Redaction.REDACT));
-
-            String filterString = filter.toCQLString(table, rowFilter, Redaction.REDACT);
-            if (!filterString.isEmpty())
-                sb.append(" AND ").append(filterString);
+            // the clustering filter appends the row filter
+            String filterString = filter.toCQLString(table, getRowFilter(options, state), Redaction.REDACT);
+            sb.append(new CqlBuilder().appendRestrictions(filterString, true));
         }
 
         DataLimits limits = getDataLimits(state, getLimit(options), getPerPartitionLimit(options), getOffset(options), getAggregationSpec(options));

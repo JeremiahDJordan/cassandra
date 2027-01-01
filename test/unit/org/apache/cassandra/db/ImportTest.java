@@ -31,7 +31,9 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -56,9 +58,11 @@ import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.dht.BootStrapper;
+import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.StorageAttachedIndexBuilder;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.FileUtils;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.Component;
@@ -67,6 +71,7 @@ import org.apache.cassandra.io.sstable.SSTableUtils;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PathUtils;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -82,6 +87,7 @@ import org.apache.cassandra.tcm.transformations.UnsafeJoin;
 import org.apache.cassandra.tools.ToolRunner;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.JVMKiller;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.KillerForTests;
@@ -1522,6 +1528,226 @@ public class ImportTest extends CQLTester
         args.addAll(options.srcPaths);
 
         return ToolRunner.invokeNodetoolInJvm(args.toArray(new String[0]));
+    }
+
+    @Test
+    public void testVerifiedCopyOfSSTableWithoutFilterKeepsSource() throws Throwable
+    {
+        File backupDir = prepareIndexedBackup();
+        onlyFile(backupDir, "-Filter.db").delete();
+        Map<String, String> files = contents(backupDir);
+        SSTableImporter.Options options = SSTableImporter.Options.options(backupDir.toString()).copyData(true).verifySSTables(true).failOnMissingIndex(true).build();
+        assertTrue(importSSTables(options, 10).isEmpty());
+        assertEquals(files, contents(backupDir));
+    }
+
+    @Test
+    public void testVerifiedImportWithoutIndexFiles() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        File backupDir = moveNewSSTableToBackupDir();
+        createIndex("CREATE INDEX ON %s (d) USING 'sai'");
+
+        assertFalse(importSSTables(SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).failOnMissingIndex(true).build(), 0).isEmpty());
+
+        assertTrue(importSSTables(SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).build(), 10).isEmpty());
+        assertEquals(10, execute("SELECT * FROM %s WHERE d >= 0").size());
+    }
+
+    @Test
+    public void testVerifiedImportWithWrongIndexChecksum() throws Throwable
+    {
+        File backupDir = prepareIndexedBackup();
+        breakIndexChecksum(backupDir, "+KDTree.db");
+
+        assertTrue(importSSTables(SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).validateIndexChecksum(false).build(), 10).isEmpty());
+        assertEquals(10, execute("SELECT * FROM %s WHERE d >= 0").size());
+    }
+
+    @Test
+    public void testVerifiedImportWithDamagedIndex() throws Throwable
+    {
+        File backupDir = prepareIndexedBackup();
+        breakIndexChecksum(backupDir, "+KDTree.db");
+        Map<String, String> files = contents(backupDir);
+
+        assertFalse(importSSTables(SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).build(), 0).isEmpty());
+        assertFalse(importSSTables(SSTableImporter.Options.options(backupDir.toString()).verifyTokens(true).build(), 0).isEmpty());
+        assertEquals(files, contents(backupDir));
+    }
+
+    /**
+     * The checksum of these files is compared whenever the index is opened.
+     */
+    @Test
+    public void testVerifiedImportWithDamagedIndexMetadata() throws Throwable
+    {
+        for (String component : new String[]{ "+GroupMeta.db", "+Meta.db" })
+        {
+            File backupDir = prepareIndexedBackup();
+            breakIndexChecksum(backupDir, component);
+            Map<String, String> files = contents(backupDir);
+
+            assertFalse(importSSTables(SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).validateIndexChecksum(false).build(), 0).isEmpty());
+            assertEquals(files, contents(backupDir));
+        }
+    }
+
+    @Test
+    public void testVerifiedImportWithVersionThatCannotHoldVectors() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int, e int, v vector<float, 2>)");
+        File backupDir;
+        SAIUtil.setCurrentVersion(Version.BA);
+        try
+        {
+            createIndex("CREATE INDEX ON %s (d) USING 'sai'");
+            backupDir = moveNewSSTableToBackupDir();
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
+        }
+        createIndex("CREATE INDEX ON %s (e) USING 'sai'");
+        SSTableImporter.Options options = SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).copyData(true).build();
+        assertTrue(importSSTables(options, 10).isEmpty());
+
+        execute("TRUNCATE %s");
+        createIndex("CREATE INDEX ON %s (v) USING 'sai'");
+        Map<String, String> files = contents(backupDir);
+
+        assertFalse(importSSTables(options, 0).isEmpty());
+        assertEquals(files, contents(backupDir));
+    }
+
+    private static void breakIndexChecksum(File directory, String component) throws IOException
+    {
+        File file = onlyFile(directory, component);
+        byte[] bytes = Files.readAllBytes(file.toPath());
+        bytes[bytes.length - 1] ^= 1;
+        Files.write(file.toPath(), bytes);
+    }
+
+    @Test
+    public void testCopyOfSSTableWithoutIndexFilesKeepsSource() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        File backupDir = moveNewSSTableToBackupDir();
+        createIndex("CREATE INDEX ON %s (d) USING 'sai'");
+
+        importCopyAndCompareSource(backupDir);
+    }
+
+    @Test
+    public void testCopyOfSSTableWithoutFilterKeepsSource() throws Throwable
+    {
+        File backupDir = prepareIndexedBackup();
+        onlyFile(backupDir, "-Filter.db").delete();
+
+        importCopyAndCompareSource(backupDir);
+    }
+
+    @Test
+    public void testCopyWithIndexFilesOfUnknownVersion() throws Throwable
+    {
+        File backupDir = prepareIndexedBackup();
+        File known = onlyFile(backupDir, "+GroupMeta.db");
+        known.move(new File(backupDir, known.name().replaceFirst("SAI\\+..\\+", "SAI+zz+")));
+        Map<String, String> files = contents(backupDir);
+
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        assertTrue(importSSTables(SSTableImporter.Options.options(backupDir.toString()).copyData(true).build(), 10).isEmpty());
+        assertEquals(files, contents(backupDir));
+        Descriptor imported = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next().descriptor;
+        assertEquals(0, imported.directory.tryList(f -> f.name().contains("SAI")).length);
+        assertEquals(TOCComponent.loadTOC(imported, false), TOCComponent.loadTOC(imported));
+    }
+
+    @Test
+    public void testFailureToChangeMetadataOfCopy() throws Throwable
+    {
+        File backupDir = prepareIndexedBackup();
+        Descriptor source = Descriptor.fromFile(onlyFile(backupDir, "-Data.db"));
+        source.getMetadataSerializer().mutateLevel(source, 2);
+        Map<String, String> files = contents(backupDir);
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        List<Descriptor> copies = new ArrayList<>();
+        ColumnFamilyStore mock = new MockCFS(cfs, cfs.getDirectories())
+        {
+            @Override
+            Descriptor getUniqueDescriptorFor(Descriptor descriptor, File targetDirectory)
+            {
+                Descriptor copy = super.getUniqueDescriptorFor(descriptor, targetDirectory);
+                // in the way of the new metadata file
+                copy.tmpFileFor(Components.STATS).tryCreateDirectory();
+                copies.add(copy);
+                return copy;
+            }
+        };
+
+        SSTableImporter.Options options = SSTableImporter.Options.options(backupDir.toString()).copyData(true).resetLevel(true).build();
+        assertEquals(1, new SSTableImporter(mock).importNewSSTables(options).size());
+        assertEquals(files, contents(backupDir));
+        assertEquals(1, copies.size());
+        for (Component component : TOCComponent.loadTOC(source))
+            assertFalse(component.name, copies.get(0).fileFor(component).exists());
+    }
+
+    @Test
+    public void testCopyOfRepairedSSTableKeepsSource() throws Throwable
+    {
+        File backupDir = prepareIndexedBackup();
+        Descriptor source = Descriptor.fromFile(onlyFile(backupDir, "-Data.db"));
+        source.getMetadataSerializer().mutateRepairMetadata(source, 1, null, false);
+        source.getMetadataSerializer().mutateLevel(source, 2);
+
+        importCopyAndCompareSource(backupDir);
+        SSTableReader imported = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+        assertFalse(imported.isRepaired());
+        assertEquals(0, imported.getSSTableLevel());
+    }
+
+    private void importCopyAndCompareSource(File backupDir) throws Throwable
+    {
+        Map<String, String> files = contents(backupDir);
+        assertTrue(importSSTables(SSTableImporter.Options.options(backupDir.toString()).copyData(true).resetLevel(true).clearRepaired(true).build(), 10).isEmpty());
+        assertEquals(10, execute("SELECT * FROM %s WHERE d >= 0").size());
+        assertEquals(files, contents(backupDir));
+
+        Descriptor imported = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next().descriptor;
+        assertEquals(TOCComponent.loadTOC(imported, false), TOCComponent.loadTOC(imported));
+    }
+
+    private File prepareIndexedBackup() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, d int)");
+        createIndex("CREATE INDEX ON %s (d) USING 'sai'");
+        return moveNewSSTableToBackupDir();
+    }
+
+    private static File onlyFile(File directory, String suffix)
+    {
+        File[] files = directory.tryList(f -> f.name().endsWith(suffix));
+        assertEquals(1, files.length);
+        return files[0];
+    }
+
+    private static Map<String, String> contents(File directory) throws IOException
+    {
+        Map<String, String> contents = new TreeMap<>();
+        for (File file : directory.tryList())
+            contents.put(file.name(), Hex.bytesToHex(Files.readAllBytes(file.toPath())));
+        return contents;
+    }
+
+    private File moveNewSSTableToBackupDir() throws Throwable
+    {
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (id, d) VALUES (?, ?)", i, i);
+        flush();
+        Set<SSTableReader> sstables = getCurrentColumnFamilyStore().getLiveSSTables();
+        getCurrentColumnFamilyStore().clearUnsafe();
+        return moveToBackupDir(sstables);
     }
 
     private static class MockCFS extends ColumnFamilyStore

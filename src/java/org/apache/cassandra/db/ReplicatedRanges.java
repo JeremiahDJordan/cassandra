@@ -93,13 +93,30 @@ public final class ReplicatedRanges
 
     public boolean contains(Token token)
     {
+        return precedingBounds(token) % 2 == 1;
+    }
+
+    /**
+     * @return whether a range has a token from {@code first} to {@code last}, both included
+     */
+    public boolean intersects(Token first, Token last)
+    {
+        int preceding = precedingBounds(first);
+        // otherwise the next bound is the start of a range, which isn't in it
+        return preceding % 2 == 1 || preceding < bounds.size() && bounds.get(preceding).compareTo(last) < 0;
+    }
+
+    /**
+     * @return the number of bounds before a token, which is odd if the token is in a range
+     */
+    private int precedingBounds(Token token)
+    {
         int size = bounds.size();
         if (size > 0 && bounds.get(size - 1).isMinimum())
             size--;
         int before = Collections.binarySearch(bounds.subList(0, size), token);
         // a token that is an end belongs to the range before it
-        int preceding = before >= 0 ? before : -before - 1;
-        return preceding % 2 == 1;
+        return before >= 0 ? before : -before - 1;
     }
 
     /**

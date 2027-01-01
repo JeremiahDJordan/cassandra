@@ -46,6 +46,7 @@ import org.apache.cassandra.config.ParameterizedClass;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.compress.LZ4Compressor;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.metrics.HintsServiceMetrics;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertArrayEquals;
@@ -242,6 +243,26 @@ public class HintsWriteExecutorTest
         byte[] bytes = { 1, 2, 3, 4, 5 };
         new HintsWriter(null, null, null, channel, -1, new CRC32()).writeBuffer(ByteBuffer.wrap(bytes));
         assertArrayEquals(bytes, written.toByteArray());
+    }
+
+    @Test
+    public void testHintsOnDiskAfterFailedStatisticsWrite() throws Exception
+    {
+        File directory = new File(temporaryFolder.newFolder().toPath());
+        HintsCatalog catalog = HintsCatalog.load(directory, ImmutableMap.of());
+        HintsWriteExecutor executor = new HintsWriteExecutor(catalog);
+        HintsBufferPool pool = new HintsBufferPool(1024, executor::flushBuffer);
+        HintsStore store = catalog.get(UUID.randomUUID());
+        long hintsOnDisk = HintsServiceMetrics.hintsOnDisk.getCount();
+        // the statistics can't be written to a directory
+        assertTrue(new File(directory, store.getOrOpenWriter().descriptor().statisticsFileName()).tryCreateDirectory());
+
+        assertThatThrownBy(() -> writeAndFlush(executor, pool, store, 0)).hasCauseInstanceOf(FSWriteError.class);
+        executor.shutdownBlocking();
+
+        assertEquals(hintsOnDisk + 1, HintsServiceMetrics.hintsOnDisk.getCount());
+        store.delete(store.poll());
+        assertEquals(hintsOnDisk, HintsServiceMetrics.hintsOnDisk.getCount());
     }
 
     @SuppressWarnings("unused") // called by Byteman
