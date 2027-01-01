@@ -17,7 +17,6 @@
 package org.apache.cassandra.db;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -181,14 +180,32 @@ public final class ReplicatedRanges
             List<Token> bounds = new ArrayList<>();
             for (int i = 0; i < count; i++)
             {
-                ByteBuffer bound = ByteBufferUtil.read(in, size == 0 ? in.readUnsignedVInt32() : size);
-                bounds.add(factory.fromByteArray(bound));
+                int length = size == 0 ? in.readUnsignedVInt32() : size;
+                checkArgument(length >= 0 && length <= in.available(), "Replicated ranges with fewer bytes than they need");
+                Token bound = factory.fromByteArray(ByteBufferUtil.read(in, length));
+                checkArgument(factory.byteSize(bound) == length, "A token of %s bytes", length);
+                bounds.add(bound);
             }
+            checkArgument(in.available() == 0, "Replicated ranges with more bytes than they need");
+            checkOrder(bounds);
             return new ReplicatedRanges(bounds);
         }
         catch (IOException e)
         {
             throw new IllegalArgumentException("Invalid replicated ranges", e);
+        }
+    }
+
+    private static void checkOrder(List<Token> bounds)
+    {
+        // without a range everything would be left out
+        checkArgument(!bounds.isEmpty() && bounds.size() % 2 == 0, "A range of %s has no end", bounds);
+        for (int i = 1; i < bounds.size(); i++)
+        {
+            boolean isEndOfRing = i == bounds.size() - 1 && bounds.get(i).isMinimum();
+            int order = isEndOfRing ? -1 : bounds.get(i - 1).compareTo(bounds.get(i));
+            // a range can start where the one before it ends
+            checkArgument(order < 0 || order == 0 && i % 2 == 0, "Ranges out of order: %s", bounds);
         }
     }
 
