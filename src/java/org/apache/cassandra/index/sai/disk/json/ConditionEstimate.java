@@ -52,23 +52,23 @@ public final class ConditionEstimate
     private interface KeyCounts
     {
         /**
-         * @param key greater than the one before it
+         * @param keys in ascending order, which are asked for one after the other
          * @return the number of rows with the key
          */
-        int count(byte[] key, boolean isFirst) throws IOException;
+        int count(List<byte[]> keys, int index) throws IOException;
     }
 
     public static ConditionEstimate of(SegmentReader segment, SegmentCondition condition) throws IOException
     {
         try (SegmentCursor cursor = segment.cursor())
         {
-            return of(condition, (key, isFirst) -> cursor.findNext(key, isFirst) ? cursor.count() : 0, segment.documents());
+            return of(condition, (keys, index) -> cursor.findNext(keys, index) ? cursor.count() : 0, segment.documents());
         }
     }
 
     public static ConditionEstimate of(MemorySearch.Shard shard, SegmentCondition condition) throws IOException
     {
-        return of(condition, (key, isFirst) -> shard.count(key), shard.rowCount());
+        return of(condition, (keys, index) -> shard.count(keys.get(index)), shard.rowCount());
     }
 
     /**
@@ -168,7 +168,7 @@ public final class ConditionEstimate
             case ANY_OF:
                 return new ConditionEstimate(shareOfKeys(condition.keys, counts, documents), Kind.EXACT);
             case EXISTS:
-                return new ConditionEstimate((double) counts.count(SegmentMatches.withKind(condition.prefix, SegmentKeys.PATH), true) / documents, Kind.EXACT);
+                return new ConditionEstimate((double) counts.count(List.of(SegmentMatches.withKind(condition.prefix, SegmentKeys.PATH)), 0) / documents, Kind.EXACT);
             case NOT:
                 ConditionEstimate member = of(condition.members.get(0), counts, documents);
                 return new ConditionEstimate(member.kind == Kind.EXACT ? 1 - member.share : 1, member.kind == Kind.EXACT ? Kind.EXACT : Kind.UNKNOWN);
@@ -206,7 +206,7 @@ public final class ConditionEstimate
         for (int i = 0; i < keys.size(); i++)
         {
             // in memory the replaced documents are counted as well
-            shareOfOthers *= Math.max(0, 1 - (double) counts.count(keys.get(i), i == 0) / documents);
+            shareOfOthers *= Math.max(0, 1 - (double) counts.count(keys, i) / documents);
         }
         return 1 - shareOfOthers;
     }
