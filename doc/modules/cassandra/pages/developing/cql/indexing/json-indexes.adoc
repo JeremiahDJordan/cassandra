@@ -1280,7 +1280,7 @@ A search whose filter would take too much memory or too many steps is refused, b
 
 | `cassandra.index.json.statistics_validity_in_ms`
 | `10000`
-| How long a coordinator reuses word statistics for equal ranked searches.
+| How long a coordinator reuses word statistics for equal ranked searches. `json_index_word_counts_cache_size` in `cassandra.yaml` is the heap for them on a node, by default 1% of it and at most 64 MiB.
 |===
 
 === Virtual tables

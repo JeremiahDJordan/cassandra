@@ -26,8 +26,8 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 
 import org.apache.cassandra.concurrent.ImmediateExecutor;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.index.json.search.StatisticsRequest.Question;
-import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableId;
 
@@ -42,7 +42,8 @@ final class RecentAnswers
 {
     static final RecentAnswers instance = new RecentAnswers();
 
-    private static final long MAX_BYTES = 64 << 20;
+    /** Of an answer without words, with its key. */
+    private static final int BYTES_OF_ENTRY = 500;
 
     static final class Key
     {
@@ -89,14 +90,19 @@ final class RecentAnswers
 
     private final Cache<Key, Entry> entries = Caffeine.newBuilder()
                                                       .expireAfterWrite(1, TimeUnit.MINUTES)
-                                                      .maximumWeight(MAX_BYTES)
+                                                      .maximumWeight(DatabaseDescriptor.getJsonIndexWordCountsCacheSizeInMiB() << 20)
                                                       .weigher(RecentAnswers::bytes)
                                                       .executor(ImmediateExecutor.INSTANCE)
                                                       .build();
 
     private static int bytes(Key key, Entry entry)
     {
-        return key.content.remaining() + Math.toIntExact(StatisticsAnswer.serializer.serializedSize(entry.answer, MessagingService.current_version));
+        long bytes = BYTES_OF_ENTRY + key.content.remaining();
+        if (entry.answer.statistics != null)
+            bytes += entry.answer.statistics.bytesOnHeap();
+        if (entry.answer.words != null)
+            bytes += entry.answer.words.bytesOnHeap();
+        return (int) Math.min(Integer.MAX_VALUE, bytes);
     }
 
     static long validityNanos()

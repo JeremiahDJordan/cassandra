@@ -914,6 +914,8 @@ New features
       nothing is kept, and each page of a pattern looks for its rows again. nodetool setcachecapacity changes it at
       runtime. A search that is refused because its filter is too large or too expensive can succeed later, when these
       rows are kept.
+    - json_index_word_counts_cache_size in cassandra.yaml is the heap for the counts of words that a coordinator of ranked
+      searches on JSON indexes keeps for some seconds, by default 1% of it and at most 64 MiB, and 0 turns that off.
     - JSON indexes need the Murmur3Partitioner and storage_compatibility_mode UPGRADING or NONE. They count together with
       storage-attached indexes for the thresholds sai_indexes_per_table and sai_indexes_total. Their files are components
       of the SSTables, and the virtual tables system_views.indexes, sai_column_indexes, sstable_indexes and

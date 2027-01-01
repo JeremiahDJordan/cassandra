@@ -18,6 +18,7 @@ package org.apache.cassandra.index.json.text;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -60,6 +61,11 @@ public final class TextStatistics
     private static final int WORDS_OF_START = 8;
     /** Of what a node answers, if the terms of the query alone don't take more. */
     static final int MAX_BYTES = 256 << 10;
+
+    /** On the heap, without the term and its counts: the two arrays and the entry of the map. */
+    private static final int BYTES_OF_TERM = 88;
+    /** The maps and arrays of a word of the query. */
+    static final int BYTES_OF_WORD = 400;
 
     private final long[] documents;
     private final long[] lengths;
@@ -107,6 +113,32 @@ public final class TextStatistics
         terms = new ArrayList<>(words);
         for (int i = 0; i < words; i++)
             terms.add(new TreeMap<>(Arrays::compareUnsigned));
+    }
+
+    /**
+     * @return about how much heap it takes
+     */
+    public long bytesOnHeap()
+    {
+        long bytes = 0;
+        for (SortedMap<byte[], long[]> ofWord : terms)
+            bytes += bytesOnHeap(ofWord.keySet(), documents.length);
+        for (SortedSet<byte[]> ofWord : allTerms)
+            bytes += ofWord == null ? 0 : bytesOnHeap(ofWord, 0);
+        for (int i = 0; unknown != null && i < unknown.size(); i++)
+            bytes += bytesOnHeap(unknown.get(i).keySet(), documents.length);
+        return bytes + (long) terms.size() * (BYTES_OF_WORD + (long) documents.length * Long.BYTES);
+    }
+
+    /**
+     * @param counts of each term
+     */
+    static long bytesOnHeap(Collection<byte[]> terms, int counts)
+    {
+        long bytes = (long) terms.size() * (BYTES_OF_TERM + (long) counts * Long.BYTES);
+        for (byte[] term : terms)
+            bytes += term.length;
+        return bytes;
     }
 
     /**

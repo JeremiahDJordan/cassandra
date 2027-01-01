@@ -80,6 +80,17 @@ public final class ChosenWords
             termBytes += ByteArrayUtil.serializedSizeWithVIntLength(term);
     }
 
+    /**
+     * @return about how much heap it takes
+     */
+    public long bytesOnHeap()
+    {
+        long bytes = 0;
+        for (SortedSet<byte[]> ofWord : terms)
+            bytes += TextStatistics.BYTES_OF_WORD + TextStatistics.bytesOnHeap(ofWord, 0);
+        return bytes;
+    }
+
     List<byte[]> of(int word)
     {
         return new ArrayList<>(terms.get(word));
