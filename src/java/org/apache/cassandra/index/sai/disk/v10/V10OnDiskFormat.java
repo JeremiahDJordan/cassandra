@@ -46,6 +46,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.IndexInput;
@@ -127,9 +128,37 @@ public class V10OnDiskFormat extends V9OnDiskFormat
                                                                                                 IndexComponentType.DOC_LENGTHS);
 
     public static final V10OnDiskFormat instance = new V10OnDiskFormat();
+
+    private static final IndexFeatureSet v10IndexFeatureSet = new IndexFeatureSet()
+    {
+        @Override
+        public boolean isRowAware()
+        {
+            return true;
+        }
+
+        @Override
+        public boolean hasTermsHistogram()
+        {
+            return true;
+        }
+
+        @Override
+        public boolean usesTermsHistogramByDefault()
+        {
+            return true;
+        }
+    };
+
     public static final String EXACT_COUNT = "exact_count";
     public static final String NO_SHADOWED_ROWS = "no_shadowed_rows";
     public static final String NO_COVERING_DELETIONS = "no_covering_deletions";
+
+    @Override
+    public IndexFeatureSet indexFeatureSet()
+    {
+        return v10IndexFeatureSet;
+    }
 
     public static boolean supportsCount(IndexContext context)
     {
