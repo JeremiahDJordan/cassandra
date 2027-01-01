@@ -1035,12 +1035,13 @@ public enum CassandraRelevantProperties
      * If enabled, the query optimizer uses, if present, the term statistics stored
      * with the help of histograms in the metadata component of each SSTable index.
      * Using terms statistics is significantly less costly but less precise.
+     * If not set, it's enabled for queries that only read indexes of format JA or later, and disabled for the others.
      * <p>
      * This property is read on every query execution and is therefore dynamically updatable at runtime
      * without a JVM restart. It can also be overridden per-query via the {@code use_term_statistics}
      * key in the CQL {@code WITH optimizer_options = {...}} clause.
      */
-    SAI_QUERY_OPTIMIZATION_USE_TERM_STATISTICS("cassandra.sai.query_optimization.use_term_statistics", "false"),
+    SAI_QUERY_OPTIMIZATION_USE_TERM_STATISTICS("cassandra.sai.query_optimization.use_term_statistics"),
 
     /**
      * Controls the SAI query optimizer level: 0 disables the optimizer, 1 enables it.

@@ -100,7 +100,7 @@ public class OptimizerOptionsTest extends SAITester
         assertThat(opts).isNotSameAs(OptimizerOptions.NONE);
         assertThat(opts.queryOptimizationLevel()).isEqualTo(0);
         assertThat(opts.intersectionClauseLimit()).isEqualTo(5);
-        assertThat(opts.useTermStatistics()).isFalse();
+        assertThat(opts.useTermStatistics(true)).isFalse();
         assertThat(opts.hybridSortOrder()).isEqualTo(OptimizerOptions.HybridSortOrder.SORT_THEN_FILTER);
     }
 

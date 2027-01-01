@@ -43,6 +43,14 @@ public interface IndexFeatureSet
     boolean hasTermsHistogram();
 
     /**
+     * @return true if queries estimate with the terms histograms unless they or the node say otherwise
+     */
+    default boolean usesTermsHistogramByDefault()
+    {
+        return false;
+    }
+
+    /**
      * The {@code Accumulator} is used to accumulate the {@link IndexFeatureSet} responses from
      * multiple sources. This will include all the SSTables included in a query and all the indexes
      * attached to those SSTables, added using {@link Accumulator#accumulate}.
@@ -59,6 +67,7 @@ public interface IndexFeatureSet
     {
         boolean isRowAware = true;
         boolean hasTermsHistogram = true;
+        boolean usesTermsHistogramByDefault = true;
         boolean complete = false;
 
         public Accumulator()
@@ -82,6 +91,8 @@ public interface IndexFeatureSet
                 isRowAware = false;
             if (!indexFeatureSet.hasTermsHistogram())
                 hasTermsHistogram = false;
+            if (!indexFeatureSet.usesTermsHistogramByDefault())
+                usesTermsHistogramByDefault = false;
         }
 
         /**
@@ -105,6 +116,12 @@ public interface IndexFeatureSet
                 public boolean hasTermsHistogram()
                 {
                     return hasTermsHistogram;
+                }
+
+                @Override
+                public boolean usesTermsHistogramByDefault()
+                {
+                    return usesTermsHistogramByDefault;
                 }
             };
         }
