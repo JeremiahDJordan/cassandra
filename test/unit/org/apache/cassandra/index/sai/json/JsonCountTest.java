@@ -24,6 +24,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -578,14 +579,20 @@ public class JsonCountTest extends JsonSAITester
     {
         create("standard");
         alterTable("ALTER TABLE %s WITH default_time_to_live = 600");
-        assertRead("{}", 0, "the table has a default TTL");
+        write("a", 10, "{\"title\": \"red\"}");
+        assertCount(RED, 1, 0);
+        flush();
+        assertCount(RED, 1, 0);
+        execute("TRUNCATE %s");
         alterTable("ALTER TABLE %s WITH default_time_to_live = 0");
         boolean masking = DatabaseDescriptor.getDynamicDataMaskingEnabled();
         try
         {
             DatabaseDescriptor.setDynamicDataMaskingEnabled(true);
             alterTable("ALTER TABLE %s ADD note text MASKED WITH DEFAULT");
-            assertRead("{}", 0, "the table has a mask");
+            write("a", 10, "{\"title\": \"red\"}");
+            assertCount(RED, 1, 0);
+            execute("TRUNCATE %s");
             alterTable("ALTER TABLE %s DROP note");
         }
         finally
@@ -596,7 +603,7 @@ public class JsonCountTest extends JsonSAITester
         alterTable("ALTER TABLE %s DROP doc");
         alterTable("ALTER TABLE %s ADD doc text");
         index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "'");
-        assertRead("{}", 0, "the table has a mask or the indexed column was dropped");
+        assertRead("{}", 0, "the indexed column was dropped");
     }
 
     @Test
@@ -704,12 +711,23 @@ public class JsonCountTest extends JsonSAITester
         }
         assertCount(RED, 1, 0);
         assertThat(count("{\"title\": {\"$like\": \"r%\"}}")).isOne();
-        execute("UPDATE %s USING TTL 600 SET doc = '{\"title\": \"red\"}' WHERE id = 'b'");
-        assertThat(count(RED)).isEqualTo(2);
-        flush();
-        assertThat(count(RED)).isEqualTo(2);
-        assertThat(metric("CountedByReading")).isEqualTo(4);
+        assertThat(metric("CountedByReading")).isEqualTo(2);
         assertThat(metric("CountedFromLists")).isOne();
+    }
+
+    /**
+     * The rows are read only when something can have expired.
+     */
+    @Test
+    public void testDocumentsThatExpire() throws Throwable
+    {
+        create("standard");
+        write("a", 10, "{\"title\": \"red\"}");
+        execute("UPDATE %s USING TTL 600 SET doc = '{\"title\": \"red\"}' WHERE id = 'b'");
+        beforeAndAfterFlush(() -> assertCount(RED, 2, 0));
+        execute("UPDATE %s USING TTL 1 SET doc = '{\"title\": \"red\"}' WHERE id = 'c'");
+        Uninterruptibles.sleepUninterruptibly(2, TimeUnit.SECONDS);
+        beforeAndAfterFlush(() -> assertRead(RED, 2, "some data can have expired"));
     }
 
     private static List<String> phrases(String phrase)
