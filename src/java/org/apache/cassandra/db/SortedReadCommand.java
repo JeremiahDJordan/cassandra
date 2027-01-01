@@ -131,6 +131,9 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
     private final long maxRowBytes;
     /** By which the coordinator knows the page that this is for. */
     private final long page;
+    /** {@code null} for rows, which are all given. */
+    @Nullable
+    private final ReadAccount account;
     private volatile boolean isStopped;
 
     private SortedReadCommand(Form form,
@@ -164,6 +167,7 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
         this.after = after;
         this.maxRowBytes = maxRowBytes;
         this.page = page;
+        this.account = form == Form.ROWS ? null : new ReadAccount(nowInSec, metadata.rowPurger());
     }
 
     /**
@@ -247,6 +251,13 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
     public ReplicatedRanges replicatedRanges()
     {
         return ranges;
+    }
+
+    @Override
+    @Nullable
+    public ReadAccount readAccount()
+    {
+        return account;
     }
 
     public long maxRowBytes()
@@ -465,10 +476,21 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
     @Override
     public UnfilteredPartitionIterator executeLocally(ReadExecutionController executionController)
     {
-        if (form != Form.ROWS)
+        if (form == Form.ROWS)
+        {
+            RowsByKey rows = new RowsByKey(executionController);
+            return withExecutionInfo(countAsRead(rows, rows::withoutPurgeable));
+        }
+        try
+        {
             return super.executeLocally(executionController);
-        RowsByKey rows = new RowsByKey(executionController);
-        return countAsRead(rows, rows::withoutPurgeable);
+        }
+        catch (Throwable t)
+        {
+            // the search reads the first rows before they are counted
+            recordRowsOfFailedRead();
+            throw t;
+        }
     }
 
     @Override
@@ -499,7 +521,7 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
         while (found.size() < hits && placeBytes < maxPlaceBytes)
         {
             if (!partitions.hasNext())
-                return SortedReadResponse.ofHits(found, true);
+                return SortedReadResponse.ofHits(found, true, account.rows());
 
             try (UnfilteredRowIterator partition = partitions.next())
             {
@@ -516,7 +538,7 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
                 placeBytes += place.serializedSize();
             }
         }
-        return SortedReadResponse.ofHits(found, false);
+        return SortedReadResponse.ofHits(found, false, account.rows());
     }
 
     private SortedReadResponse rows(UnfilteredPartitionIterator partitions, boolean isLocal)
