@@ -90,6 +90,16 @@ public interface TextSource
         int frequency() throws IOException;
 
         /**
+         * Gives the current row again and those after it, as far as they are decoded already and there is space. Doesn't move.
+         *
+         * @return the number of rows, 0 if the source can't tell
+         */
+        default int decodedRows(int[] to)
+        {
+            return 0;
+        }
+
+        /**
          * Adds the positions of the word in the text of the row, in the form of {@link WordPositions}. At most once for a row, and only for a path that keeps them.
          */
         default void writePositions(DataOutputBuffer out) throws IOException

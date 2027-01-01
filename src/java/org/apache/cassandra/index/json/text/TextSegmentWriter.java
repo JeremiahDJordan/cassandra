@@ -24,6 +24,7 @@ import javax.annotation.Nullable;
 import com.google.common.io.Closer;
 import com.google.common.primitives.Longs;
 
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
@@ -312,6 +313,10 @@ public final class TextSegmentWriter
         TextSource.WordRows source;
         /** Of the output. */
         int row;
+        /** The rows of the output for the next ones of the source, or {@link RowMap#DROPPED}. Found together, so that the processor waits for several at the same time. */
+        private final int[] outputRows = new int[V10PostingsWriter.BP128_SIZE];
+        private int place;
+        private int count;
 
         private Input(TextSource.SourceWords words, RowMap map, int first, int last)
         {
@@ -324,6 +329,7 @@ public final class TextSegmentWriter
         boolean start() throws IOException
         {
             source = words.rows();
+            place = count = 0;
             return find(first == 0 ? source.next() : source.advance(first));
         }
 
@@ -337,12 +343,27 @@ public final class TextSegmentWriter
             while (sourceRow <= last)
             {
                 step();
-                row = map.outputRow(sourceRow);
+                row = outputRow(sourceRow);
                 if (row != RowMap.DROPPED)
                     return true;
                 sourceRow = source.next();
             }
             return false;
+        }
+
+        private int outputRow(int sourceRow)
+        {
+            if (place == count)
+            {
+                place = 0;
+                count = source.decodedRows(outputRows);
+                if (count == 0)
+                    return map.outputRow(sourceRow);
+                assert outputRows[0] == sourceRow;
+                for (int i = 0; i < count; i++)
+                    outputRows[i] = map.outputRow(outputRows[i]);
+            }
+            return outputRows[place++];
         }
 
         int frequency() throws IOException
@@ -393,9 +414,6 @@ public final class TextSegmentWriter
             for (int sourceRow = source.advance(first); sourceRow <= last; sourceRow = source.next())
             {
                 step();
-                int outputRow = map.outputRow(sourceRow);
-                if (outputRow == RowMap.DROPPED)
-                    continue;
                 if (size == sorted.length)
                     sorted = Arrays.copyOf(sorted, 2 * size);
                 int inLowerHalf = source.frequency();
@@ -411,11 +429,27 @@ public final class TextSegmentWriter
                     offsets[size + 1] = positions.getLength();
                     inLowerHalf = size;
                 }
-                sorted[size++] = (long) outputRow << Integer.SIZE | inLowerHalf;
+                sorted[size++] = (long) sourceRow << Integer.SIZE | inLowerHalf;
             }
+            mapRows();
             Arrays.sort(sorted, 0, size);
             current = -1;
             return next();
+        }
+
+        /**
+         * After all were read, so that the processor waits for several numbers at the same time.
+         */
+        private void mapRows()
+        {
+            int kept = 0;
+            for (int i = 0; i < size; i++)
+            {
+                int outputRow = map.outputRow((int) (sorted[i] >>> Integer.SIZE));
+                if (outputRow != RowMap.DROPPED)
+                    sorted[kept++] = (long) outputRow << Integer.SIZE | sorted[i] & 0xFFFFFFFFL;
+            }
+            size = kept;
         }
 
         @Override

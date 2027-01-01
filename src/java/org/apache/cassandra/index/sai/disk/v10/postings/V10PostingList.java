@@ -1351,6 +1351,20 @@ public final class V10PostingList implements PostingList
         return nextBlockPosting();
     }
 
+    /**
+     * Gives the current row again and those after it in its block, as far as there is space. Doesn't move.
+     *
+     * @return the number of rows
+     */
+    public int decodedRows(int[] to)
+    {
+        if (rowPos == 0)
+            return 0;
+        int count = Math.min(rowLimit - rowPos + 1, to.length);
+        System.arraycopy(rows, rowPos - 1, to, 0, count);
+        return count;
+    }
+
     private int nextBlockPosting() throws IOException
     {
         if (exhausted)
