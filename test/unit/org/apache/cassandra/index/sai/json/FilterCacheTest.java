@@ -29,8 +29,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
+import com.google.common.hash.HashCode;
+import com.google.common.hash.Hashing;
 import org.awaitility.Awaitility;
 import org.junit.After;
 import org.junit.Before;
@@ -199,6 +202,48 @@ public class FilterCacheTest extends JsonIndexTester
             writeRow(random, pk);
         flush();
         assertSameWithCache(searches, "after the truncate");
+    }
+
+    /**
+     * The conditions that fill the cache were used often. One that is asked for from now on gets in after some searches, and those that are asked for once don't push it out.
+     */
+    @Test
+    public void testNewConditionInFullCache()
+    {
+        FilterCache.instance.setCapacity(64 << 20);
+        long[] segments = LongStream.generate(FilterCache::nextSegment).limit(10).toArray();
+        for (int use = 0; use < 12; use++)
+        {
+            for (int other = 0; other < 300; other++)
+                find(other, segments);
+        }
+        for (int use = 0; use < 30; use++)
+            find(1000, segments);
+        assertThat(find(1000, segments)).isEqualTo(segments.length);
+        for (int once = 2000; once < 5000; once++)
+        {
+            find(once, segments);
+            if (once % 10 == 0)
+                assertThat(find(1000, segments)).isEqualTo(segments.length);
+        }
+    }
+
+    /**
+     * @return in how many segments the cache has the rows. They are found and kept in the others, as a search does it
+     */
+    private static int find(int condition, long[] segments)
+    {
+        HashCode id = Hashing.sha256().hashInt(condition);
+        int known = 0;
+        FilterCache.instance.use(id);
+        for (long segment : segments)
+        {
+            if (FilterCache.instance.get(segment, id) != null)
+                known++;
+            else if (FilterCache.instance.isWanted(id, 40_000))
+                FilterCache.instance.put(segment, id, () -> 40_000);
+        }
+        return known;
     }
 
     /**
