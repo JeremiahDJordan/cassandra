@@ -638,7 +638,7 @@ public class BatchStatement implements CQLStatement.CompositeCQLStatement
 
                 for (Slice slice : slices)
                 {
-                    casRequest.addRangeDeletion(slice, statement, statementOptions, timestamp, nowInSeconds);
+                    casRequest.addRangeDeletion(slice, statement, statementOptions, nowInSeconds);
                 }
 
             }
