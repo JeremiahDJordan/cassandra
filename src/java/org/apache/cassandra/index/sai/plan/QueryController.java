@@ -47,6 +47,7 @@ import javax.annotation.Nullable;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ArrayListMultimap;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Multimap;
 
@@ -243,6 +244,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * again. In order to avoid recreating them, which would be costly, we just keep them here in this map.
      */
     private final Multimap<Pair<IndexContext, Pair<Expression, Plan.DataScope>>, KeyRangeIterator> keyIterators = ArrayListMultimap.create();
+
+    // how many memtables and sstables the search of each estimated predicate merges
+    private final Map<Pair<IndexContext, Pair<Expression, Plan.DataScope>>, Integer> mergedKeySources = new HashMap<>();
 
     private final Map<IndexContext, QueryView> queryViews = new HashMap<>();
     private boolean queryViewsClosed;
@@ -2906,15 +2910,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             case GEO:
                 if (optimizerOptions.useTermStatistics() && hasTermsHistograms(predicate.context, scope))
                     return estimateMatchingRowCountUsingHistograms(predicate, scope);
-                if (isPrefixlessAutomaton(predicate))
-                {
-                    Collection<KeyRangeIterator> cached = keyIterators.get(keyIteratorsKey(predicate, scope));
-                    if (!cached.isEmpty())
-                        return scaleRowCount(cached.iterator().next().getMaxKeys(), indexIteratorRangeFraction(predicate, scope));
-                    QueryView queryView = getQueryView(predicate.context).forScope(scope);
-                    if (allSSTablesSupportAutomatonSampling(queryView))
-                        return estimatePrefixlessAutomatonRowCount(predicate, queryView);
-                }
+                if (isPrefixlessAutomaton(predicate)
+                    && !hasCachedKeyIterator(predicate, scope)
+                    && allSSTablesSupportAutomatonSampling(getQueryView(predicate.context).forScope(scope)))
+                    return estimatePrefixlessAutomatonRowCount(predicate, scope);
                 return estimateMatchingRowCountUsingIndex(predicate, scope);
             default:
                 return estimateMatchingRowCountUsingIndex(predicate, scope);
@@ -2947,47 +2946,84 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * Estimates matching rows for a prefixless automaton predicate across format JA literal segments by
      * sampling up to 4 leaf blocks per segment, avoiding a full-dictionary scan during planning.
      */
-    private long estimatePrefixlessAutomatonRowCount(Expression predicate, QueryView queryView)
+    private long estimatePrefixlessAutomatonRowCount(Expression predicate, Plan.DataScope scope)
     {
-        long rowCount = 0L;
+        return sumMatchingRows(predicate, scope, index -> estimateMemtableRows(predicate, index), index -> sampleMatchingRows(predicate, index));
+    }
+
+    private long sampleMatchingRows(Expression predicate, SSTableIndex index)
+    {
+        long sstableSampled = 0L;
+        long intersectingSegRows = 0L;
+        for (Segment segment : index.getSegments())
+        {
+            if (!segment.intersects(mergeRange))
+                continue;
+            intersectingSegRows += segment.metadata.numRows;
+            V10LiteralIndexSearcher searcher = (V10LiteralIndexSearcher) segment.getIndexSearcher();
+            try
+            {
+                sstableSampled += searcher.sampleAutomatonSelectivity(predicate, queryContext);
+            }
+            catch (AbortedOperationException e)
+            {
+                throw e;
+            }
+            catch (IOException | RuntimeException | AssertionError e)
+            {
+                queryContext.addEstimateFailure();
+                long allRows = segment.metadata.numRows;
+                noSpamLogger.warn("Failed to estimate the number of rows of {} matching {}, assuming all its {} rows match",
+                                  index, predicate, allRows, e);
+                sstableSampled += allRows;
+            }
+        }
+        return scaleRowCount(sstableSampled, intersectingSegmentRangeFraction(index.getSSTable(), intersectingSegRows));
+    }
+
+    /**
+     * Adds up the rows that each memtable and sstable of the predicate's index is estimated to match, and records how
+     * many of these the search merges: those with matches, but sstables whose keys don't overlap are read one after
+     * another, like one.
+     */
+    long sumMatchingRows(Expression predicate, Plan.DataScope scope, ToLongFunction<MemtableIndex> memtableRows, ToLongFunction<SSTableIndex> sstableRows)
+    {
+        QueryView queryView = getQueryView(predicate.context).forScope(scope);
+        long rowCount = 0;
+        int memtables = 0;
         for (MemtableIndex index : queryView.memtableIndexes)
         {
-            long count = estimateOrAssumeAllRows(predicate, index, index::estimateMatchingRowsCount, index::getRowCount);
-            rowCount += scaleRowCount(count, memtableRangeFraction);
+            long count = memtableRows.applyAsLong(index);
+            rowCount += count;
+            if (count > 0)
+                memtables++;
         }
 
+        List<SSTableIndex> sstables = new ArrayList<>();
         for (SSTableIndex index : queryView.sstableIndexes)
         {
             queryContext.checkpoint();
-            long sstableSampled = 0L;
-            long intersectingSegRows = 0L;
-            for (Segment segment : index.getSegments())
-            {
-                if (!segment.intersects(mergeRange))
-                    continue;
-                intersectingSegRows += segment.metadata.numRows;
-                V10LiteralIndexSearcher searcher = (V10LiteralIndexSearcher) segment.getIndexSearcher();
-                try
-                {
-                    sstableSampled += searcher.sampleAutomatonSelectivity(predicate, queryContext);
-                }
-                catch (AbortedOperationException e)
-                {
-                    throw e;
-                }
-                catch (IOException | RuntimeException | AssertionError e)
-                {
-                    queryContext.addEstimateFailure();
-                    long allRows = segment.metadata.numRows;
-                    noSpamLogger.warn("Failed to estimate the number of rows of {} matching {}, assuming all its {} rows match",
-                                      index, predicate, allRows, e);
-                    sstableSampled += allRows;
-                }
-            }
-            double scale = intersectingSegmentRangeFraction(index.getSSTable(), intersectingSegRows);
-            rowCount += scaleRowCount(sstableSampled, scale);
+            long count = sstableRows.applyAsLong(index);
+            rowCount += count;
+            if (count > 0)
+                sstables.add(index);
         }
+
+        boolean isMerged = memtables > 0 || overlap(sstables);
+        mergedKeySources.put(keyIteratorsKey(predicate, scope), isMerged ? memtables + sstables.size() : 1);
         return rowCount;
+    }
+
+    private static boolean overlap(List<SSTableIndex> indexes)
+    {
+        indexes.sort((a, b) -> a.getSegments().get(0).metadata.minKey.compareTo(b.getSegments().get(0).metadata.minKey));
+        for (int i = 1; i < indexes.size(); i++)
+        {
+            List<Segment> previous = indexes.get(i - 1).getSegments();
+            if (previous.get(previous.size() - 1).metadata.maxKey.compareTo(indexes.get(i).getSegments().get(0).metadata.minKey) >= 0)
+                return true;
+        }
+        return false;
     }
 
     private double intersectingSegmentRangeFraction(SSTableReader sstable, long intersectingSegRows)
@@ -3042,26 +3078,32 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     private long estimateMatchingRowCountUsingHistograms(Expression predicate, Plan.DataScope scope)
     {
-        QueryView queryView = getQueryView(predicate.context).forScope(scope);
-        assert indexFeatureSet.hasTermsHistogram() || queryView.sstableIndexes.isEmpty();
+        assert hasTermsHistograms(predicate.context, scope);
 
-        long rowCount = 0;
-        for (Expression range : predicate.searchedRanges())
-        {
-            for (MemtableIndex index : queryView.memtableIndexes)
-            {
-                long count = estimateOrAssumeAllRows(range, index, index::estimateMatchingRowsCount, index::getRowCount);
-                rowCount += scaleRowCount(count, memtableRangeFraction);
-            }
+        List<Expression> ranges = predicate.searchedRanges();
+        return sumMatchingRows(predicate, scope,
+                               index -> sum(ranges, range -> estimateMemtableRows(range, index)),
+                               index -> sum(ranges, range -> estimateSSTableRows(range, index)));
+    }
 
-            for (SSTableIndex index : queryView.sstableIndexes)
-            {
-                long count = estimateOrAssumeAllRows(range, index, e -> index.estimateMatchingRowsCount(e, this::beforeSegmentEstimate), index::getRowCount);
-                rowCount += scaleRowCount(count, sstableRangeFraction(index.getSSTable()));
-            }
-        }
+    private static long sum(List<Expression> ranges, ToLongFunction<Expression> estimator)
+    {
+        long sum = 0;
+        for (Expression range : ranges)
+            sum += estimator.applyAsLong(range);
+        return sum;
+    }
 
-        return rowCount;
+    private long estimateMemtableRows(Expression predicate, MemtableIndex index)
+    {
+        long count = estimateOrAssumeAllRows(predicate, index, index::estimateMatchingRowsCount, index::getRowCount);
+        return scaleRowCount(count, memtableRangeFraction);
+    }
+
+    private long estimateSSTableRows(Expression predicate, SSTableIndex index)
+    {
+        long count = estimateOrAssumeAllRows(predicate, index, e -> index.estimateMatchingRowsCount(e, this::beforeSegmentEstimate), index::getRowCount);
+        return scaleRowCount(count, sstableRangeFraction(index.getSSTable()));
     }
 
     /**
@@ -3103,17 +3145,19 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         Pair<IndexContext, Pair<Expression, Plan.DataScope>> key = keyIteratorsKey(predicate, scope);
 
         // Reuse the iterator if we already built one, e.g. to detect unrepaired matches
-        Collection<KeyRangeIterator> cached = keyIterators.get(key);
-        if (!cached.isEmpty())
-            return scaleRowCount(cached.iterator().next().getMaxKeys(), indexIteratorRangeFraction(predicate, scope));
+        KeyRangeIterator iterator = Iterables.getFirst(keyIterators.get(key), null);
+        if (iterator == null)
+        {
+            // For older indexes we don't have histograms, so we need to construct the iterator
+            // and ask for the posting list size.
+            iterator = buildIterator(predicate, scope);
 
-        // For older indexes we don't have histograms, so we need to construct the iterator
-        // and ask for the posting list size.
-        KeyRangeIterator iterator = buildIterator(predicate, scope);
+            // We're not going to consume the iterator here, so memorize it for future uses.
+            // It can be used when executing the plan.
+            keyIterators.put(key, iterator);
+        }
 
-        // We're not going to consume the iterator here, so memorize it for future uses.
-        // It can be used when executing the plan.
-        keyIterators.put(key, iterator);
+        mergedKeySources.put(key, iterator.mergedIterators());
         return scaleRowCount(iterator.getMaxKeys(), indexIteratorRangeFraction(predicate, scope));
     }
 
@@ -3350,6 +3394,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (ordering == orderer)
             cachedV10Bm25SSTables = counts;
         return counts;
+    }
+
+    @Override
+    public int mergedKeySources(Expression predicate, Plan.DataScope scope)
+    {
+        // null predicates, for example, have no estimate as they can match rows of all sstables
+        return mergedKeySources.getOrDefault(keyIteratorsKey(predicate, scope), planFactory.tableMetrics.sstables);
     }
 
     @Override

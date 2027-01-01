@@ -21,6 +21,7 @@ import java.lang.invoke.MethodHandles;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -49,7 +50,6 @@ import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeTermIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
-import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.util.FileUtils;
@@ -137,16 +137,7 @@ final class SegmentLocalUnionHelper
             for (int i = 0; i < group.size(); i++)
                 searchedGroup.add(group.get(i).searchedRanges().get(0));
 
-            long[] counts = new long[group.size()];
-            for (MemtableIndex memtableIndex : view.memtableIndexes)
-            {
-                for (int i = 0; i < searchedGroup.size(); i++)
-                {
-                    queryContext.checkpointPeriodically(i);
-                    counts[i] += memtableIndex.estimateMatchingRowsCount(searchedGroup.get(i));
-                }
-            }
-
+            Map<SSTableIndex, long[]> countsOfIndexes = new IdentityHashMap<>();
             try
             {
                 for (SSTableIndex index : view.sstableIndexes)
@@ -154,6 +145,8 @@ final class SegmentLocalUnionHelper
                     queryContext.checkpoint();
                     if (index.isEmpty())
                         continue;
+                    long[] counts = new long[group.size()];
+                    countsOfIndexes.put(index, counts);
                     List<Segment> segments = index.getSegments();
                     for (int s = 0; s < segments.size(); s++)
                     {
@@ -173,8 +166,12 @@ final class SegmentLocalUnionHelper
 
             for (int i = 0; i < group.size(); i++)
             {
-                long matchingRowCount = Math.min(counts[i], tableRows);
-                builder.add(controller.planFactory.indexScan(group.get(i), matchingRowCount, scope));
+                queryContext.checkpointPeriodically(i);
+                int position = i;
+                long matchingRowCount = controller.sumMatchingRows(group.get(i), scope,
+                                                                   index -> index.estimateMatchingRowsCount(searchedGroup.get(position)),
+                                                                   index -> index.isEmpty() ? 0L : countsOfIndexes.get(index)[position]);
+                builder.add(controller.planFactory.indexScan(group.get(i), Math.min(matchingRowCount, tableRows), scope));
             }
         }
 
@@ -370,25 +367,20 @@ final class SegmentLocalUnionHelper
             return -1L;
 
         Expression searched = predicate.searchedRanges().get(0);
-        long count = 0L;
-        for (MemtableIndex memtableIndex : view.memtableIndexes)
-            count += memtableIndex.estimateMatchingRowsCount(searched);
+        return controller.sumMatchingRows(predicate, scope,
+                                          index -> index.estimateMatchingRowsCount(searched),
+                                          index -> countRows(index, searched, mergeRange, queryContext));
+    }
 
+    private static long countRows(SSTableIndex index, Expression searched, AbstractBounds<PartitionPosition> mergeRange, QueryContext queryContext)
+    {
+        long count = 0L;
         try
         {
-            for (SSTableIndex index : view.sstableIndexes)
+            for (Segment segment : index.getSegments())
             {
-                queryContext.checkpoint();
-                if (index.isEmpty())
-                    continue;
-                List<Segment> segments = index.getSegments();
-                for (int s = 0; s < segments.size(); s++)
-                {
-                    Segment segment = segments.get(s);
-                    if (!segment.intersects(mergeRange))
-                        continue;
+                if (segment.intersects(mergeRange))
                     count += ((V10CountingSearcher) segment.getIndexSearcher()).count(searched, queryContext);
-                }
             }
         }
         catch (Throwable t)

@@ -217,6 +217,63 @@ public class QueryControllerTest extends SAITester
         }
     }
 
+    @Test
+    public void testMergedKeySources()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int, t text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(t) USING 'StorageAttachedIndex'");
+
+        // two SSTables whose tokens don't overlap
+        List<Integer> keys = keysInTokenOrder(40);
+        for (int i = 0; i < 20; i++)
+        {
+            execute("INSERT INTO %s (pk, v, t) VALUES (?, 1, 'a')", keys.get(i));
+            if (i % 10 == 9)
+                flush();
+        }
+        assertMergedKeySources(1, "v = 1", "v >= 1", "t = 'a'", "t LIKE 'a%%'");
+
+        // one that overlaps with both and has other values
+        for (int i = 0; i < 40; i += 2)
+            execute("INSERT INTO %s (pk, v, t) VALUES (?, 2, 'ab')", keys.get(i));
+        flush();
+        assertMergedKeySources(1, "v = 1", "v = 2", "v > 1", "t = 'a'", "t = 'ab'");
+        assertMergedKeySources(3, "v >= 1", "t LIKE 'a%%'");
+
+        // a memtable only counts if it has matches
+        for (int pk : keys)
+            execute("INSERT INTO %s (pk, v, t) VALUES (?, 3, 'b')", pk);
+        assertMergedKeySources(1, "v = 1", "v = 2", "v = 3", "t = 'a'", "t = 'ab'", "t = 'b'");
+        assertMergedKeySources(2, "v >= 2");
+        assertMergedKeySources(3, "t LIKE 'a%%'");
+        assertMergedKeySources(4, "v >= 1");
+    }
+
+    private void assertMergedKeySources(int expected, String... filters)
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        for (String filter : filters)
+        {
+            for (boolean useTermStatistics : new boolean[]{ false, true })
+            {
+                String query = "SELECT pk FROM %s WHERE " + filter + " WITH optimizer_options = {'use_term_statistics': '" + useTermStatistics + "'}";
+                ReadCommand command = parseReadCommand(query);
+                QueryController controller = new QueryController(cfs, command, null, Version.current(KEYSPACE).onDiskFormat().indexFeatureSet(), new QueryContext(), null);
+                try
+                {
+                    Plan.IndexScan scan = controller.buildPlan().firstNodeOfType(Plan.IndexScan.class);
+                    assertEquals(query, expected, controller.mergedKeySources(scan.predicate, scan.scope));
+                }
+                finally
+                {
+                    controller.finish();
+                }
+            }
+        }
+    }
+
     private List<Integer> keysInTokenOrder(int count)
     {
         IPartitioner partitioner = getCurrentColumnFamilyStore().getPartitioner();

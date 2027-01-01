@@ -1142,7 +1142,9 @@ abstract public class Plan
         protected final KeysIterationCost estimateCost()
         {
             double expectedKeys = access.expectedAccessCount(matchingKeysCount);
-            double costPerKey = access.unitCost(SAI_KEY_COST, this::estimateCostPerSkip);
+            // an ordered scan returns the keys in the order of the terms, without comparing keys
+            double nextKeyCost = ordering == null ? filterKeyCost(factory.costEstimator.mergedKeySources(predicate, scope)) : SAI_KEY_COST;
+            double costPerKey = access.unitCost(nextKeyCost, this::estimateCostPerSkip);
             // we hit-rate-scale the open cost, but not the per-key cost, under the assumption that
             // readahead against the postings file will mostly amortize the penalty when hitting disk per key
             double initCost = hrs(SAI_OPEN_COST) * factory.tableMetrics.sstables;
@@ -2903,6 +2905,11 @@ abstract public class Plan
         }
 
         /**
+         * Returns the number of memtables and sstables whose keys a scan of the given filter merges.
+         */
+        int mergedKeySources(Expression predicate, DataScope scope);
+
+        /**
          * Returns the ordering-index SSTable counts in the query view for filtered format JA
          * ordered walks and total ordering-index SSTables.
          */
@@ -2987,6 +2994,18 @@ abstract public class Plan
 
         /** Cost to advance the index iterator to the next key and load the key. Common for literal and numeric indexes. */
         public final static double SAI_KEY_COST = 0.1;
+
+        /** Cost to advance to the next key if the keys of several sstables or memtables are merged, which reads and compares them. */
+        public final static double SAI_MERGED_KEY_COST = 5.0;
+
+        /** Additional cost for each of the merged sstables and memtables. */
+        public final static double SAI_MERGED_KEY_SOURCE_COST = 1.0;
+
+        /** Cost to advance to the next key of a filter, in the order of the keys. */
+        public static double filterKeyCost(int mergedSources)
+        {
+            return mergedSources <= 1 ? SAI_KEY_COST : SAI_MERGED_KEY_COST + mergedSources * SAI_MERGED_KEY_SOURCE_COST;
+        }
 
         /** Hit-rate-scaled I/O cost per dictionary byte for an unordered prefixless automaton scan. */
         public final static double AUTOMATON_FULL_SCAN_IO_BYTE_COST = 0.002;
