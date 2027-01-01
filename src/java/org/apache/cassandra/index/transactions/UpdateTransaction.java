@@ -95,6 +95,12 @@ public interface UpdateTransaction extends IndexTransaction
     void onCellUpdate(@Nullable Cell<?> original, @Nullable Cell<?> merged);
     void onComplexColumnDeletion(ColumnMetadata column, DeletionTime deletionTime);
 
+    /// The started row was there before, and the update deletes a collection of it. The cells that this removes come
+    /// through [#onCellUpdate], but there can be none. The row can also have a newer deletion of the collection.
+    default void onComplexColumnDeletionInExistingRow()
+    {
+    }
+
     /// Ends the transaction because the memtable failed to apply the update, and holds none of its rows and
     /// deletions. Called instead of [#commit], and only by memtables that apply updates atomically.
     ///

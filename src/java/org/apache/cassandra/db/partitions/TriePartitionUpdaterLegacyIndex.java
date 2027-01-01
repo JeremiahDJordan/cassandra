@@ -490,9 +490,11 @@ public final class TriePartitionUpdaterLegacyIndex extends TriePartitionUpdater
                 ColumnDeletion deletion = columnDeletions.get(reportedDeletions);
                 if (path != null && FastByteOperations.compareUnsigned(deletion.path, path) > 0)
                     break;
-                // The removed cells of an existing row tell what the deletion did
+                // The removed cells of an existing row tell what the deletion did, but there can be none
                 if (isInsert)
                     indexer.onComplexColumnDeletion(deletion.column, deletion.deletion);
+                else
+                    indexer.onComplexColumnDeletionInExistingRow();
             }
 
             while (reportedCells < removedCells.size())

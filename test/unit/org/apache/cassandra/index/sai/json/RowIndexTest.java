@@ -1992,6 +1992,54 @@ public class RowIndexTest extends JsonIndexTester
         });
     }
 
+    /**
+     * In the memtable the deletion removes nothing, as the elements there are newer.
+     */
+    @Test
+    public void testLateDeletionOfACollection() throws Throwable
+    {
+        for (String memtable : new String[]{ "skiplist", "trie", "trie_stage2", "trie_stage3" })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, s set<int>, nums list<int>, m map<text, int>) WITH memtable = '" + memtable + '\'');
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            execute("UPDATE %s USING TIMESTAMP 4 SET s = {1, 2}, nums = [1, 2], m = {'x': 1} WHERE id = 1");
+            flush();
+            execute("UPDATE %s USING TIMESTAMP 9 SET s = s + {5}, nums = nums + [7], m['y'] = 5 WHERE id = 1");
+            execute("DELETE s, nums, m FROM %s USING TIMESTAMP 6 WHERE id = 1");
+            beforeAndAfterFlush(() -> {
+                assertRows(execute("SELECT s, nums, m FROM %s"), row(set(5), list(7), map("y", 5)));
+                for (String old : new String[]{ "{\"s\": 1}", "{\"nums\": 1}", "{\"nums.0\": 1}", "{\"m.x\": 1}" })
+                    assertThat(count(old)).as(old).isZero();
+                for (String left : new String[]{ "{\"s\": 5}", "{\"nums.0\": 7}", "{\"m.y\": 5}", "{\"m.x\": {\"$exists\": false}}" })
+                    assertThat(count(left)).as(left).isEqualTo(1);
+            });
+        }
+    }
+
+    /**
+     * The same write has elements that a deletion in the memtable hides, so that nothing is left of it but the deletion of the map.
+     */
+    @Test
+    public void testLateDeletionOfACollectionBesideDeletedElements() throws Throwable
+    {
+        for (String memtable : new String[]{ "skiplist", "trie", "trie_stage2", "trie_stage3" })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, nums list<int>, m map<text, int>) WITH memtable = '" + memtable + '\'');
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            execute("UPDATE %s USING TIMESTAMP 14 SET m = {'y': 1} WHERE id = 1");
+            flush();
+            execute("UPDATE %s USING TIMESTAMP 16 SET nums = [0] WHERE id = 1");
+            execute("UPDATE %s USING TIMESTAMP 15 SET m = null, nums = nums + [3] WHERE id = 1");
+            beforeAndAfterFlush(() -> {
+                assertRows(execute("SELECT nums, m FROM %s"), row(list(0), null));
+                assertThat(count("{\"m.y\": 1}")).isZero();
+                assertThat(count("{\"m.y\": {\"$exists\": false}}")).isEqualTo(1);
+            });
+        }
+    }
+
     @Test
     public void testSizeAfterDeletionOfSomeElements() throws Throwable
     {

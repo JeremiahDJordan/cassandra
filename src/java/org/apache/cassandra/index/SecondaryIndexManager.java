@@ -2393,6 +2393,8 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         final Row.Builder toInsert = BTreeRow.sortedBuilder();
         boolean rowUpdated = false;
         boolean rowExisted = true;
+        /** Whether the update has a deletion of a collection that the row didn't have, or may not have had. */
+        boolean hasNewComplexDeletion = false;
 
         /// @param atomicMemtable whether the memtable applies updates atomically
         /// @param atomicOnRequest whether the memtable applies updates atomically on request, if it doesn't always
@@ -2522,6 +2524,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
                 public void onComplexDeletion(int i, Clustering clustering, ColumnMetadata column, DeletionTime merged, DeletionTime original)
                 {
+                    hasNewComplexDeletion |= merged != null && !merged.isLive() && !merged.equals(original);
                 }
 
                 public void onCell(int i, Clustering clustering, Cell merged, Cell original)
@@ -2582,7 +2585,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                     {
                         deliver(indexer -> indexer.updateRow(oldRow, newRow));
                     }
-                    else if (oldRow != null && oldRow.columnCount() > 0)
+                    else if (oldRow != null && (oldRow.columnCount() > 0 || hasNewComplexDeletion))
                     {
                         // The memtable removed data of the row and wrote nothing in its place: not an update of
                         // the row, indexes only see it if they ask for it (see Index.Indexer#removeRowData).
@@ -2605,6 +2608,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                              Row.Deletion updatedDeletion)
         {
             maybeCompleteRow();
+            hasNewComplexDeletion = false;
             toInsert.newRow(clustering);
             toInsert.addPrimaryKeyLivenessInfo(updatedLiveness);
             toInsert.addRowDeletion(updatedDeletion);
@@ -2632,6 +2636,12 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         public void onComplexColumnDeletion(ColumnMetadata column, DeletionTime deletionTime)
         {
             toInsert.addComplexDeletion(column, deletionTime);
+        }
+
+        @Override
+        public void onComplexColumnDeletionInExistingRow()
+        {
+            hasNewComplexDeletion = true;
         }
 
         public void commit()
