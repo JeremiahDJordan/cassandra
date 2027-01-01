@@ -72,7 +72,7 @@ public final class QueryExpression
     /**
      * @param filter of conditions of this expression
      */
-    QueryExpression withFilter(Filter filter)
+    public QueryExpression withFilter(Filter filter)
     {
         return new QueryExpression(filter, rawFilter, sort, idPath, idConditions, idConditionPaths, maxNumberLength);
     }
