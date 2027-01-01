@@ -168,7 +168,7 @@ final class NarrowSearch
             return NOT_FEW;
         if (haveOneRow())
             return ranges.size() <= MAX_ROWS_OF_NODE ? ranges.size() : NOT_FEW;
-        try (FilteredKeys keys = index.filteredKeys(expression.withoutFilter(), ranges, work))
+        try (FilteredKeys keys = index.filteredKeys(expression.withoutFilter(), ranges, command.nowInSec(), work))
         {
             long rows = countRows(keys);
             return rows <= MAX_ROWS_OF_NODE ? (int) rows : NOT_FEW;
@@ -326,7 +326,7 @@ final class NarrowSearch
     {
         Iterator<AbstractBounds<PartitionPosition>> partitions = ranges.iterator();
         try (RowKey.Source keys = isFiltered ? NamedKeys.filteredKeys(index, command, expression, ranges, null, work)
-                                            : haveOneRow() ? null : index.filteredKeys(expression.withoutFilter(), ranges, work))
+                                            : haveOneRow() ? null : index.filteredKeys(expression.withoutFilter(), ranges, command.nowInSec(), work))
         {
             return entriesOfRows(() -> keys != null ? keys.next() : partitions.hasNext() ? RowKey.of((DecoratedKey) partitions.next().left) : null, after);
         }

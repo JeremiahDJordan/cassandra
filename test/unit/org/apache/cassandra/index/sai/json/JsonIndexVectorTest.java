@@ -68,6 +68,7 @@ import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.service.reads.sorted.RowKey;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.index.json.ReferenceExample.SCALARS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -541,7 +542,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
         for (Map.Entry<String, Predicate<Chunk>> filter : filters.entrySet())
         {
             JsonExpression expression = jsonIndex.customExpressionFor(currentTableMetadata(), UTF8Type.instance.decompose("{\"filter\": " + filter.getKey() + '}'));
-            try (FilteredKeys keys = jsonIndex.filteredKeys(expression, List.of(all), steps -> {}))
+            try (FilteredKeys keys = jsonIndex.filteredKeys(expression, List.of(all), FBUtilities.nowInSeconds(), steps -> {}))
             {
                 Set<String> retained = new HashSet<>();
                 List<String> ids = new ArrayList<>(model.keySet());
@@ -582,7 +583,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
         AbstractJsonIndex jsonIndex = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
         JsonExpression expression = jsonIndex.customExpressionFor(currentTableMetadata(), UTF8Type.instance.decompose("{\"filter\": {\"tenant\": \"t1\"}}"));
         AbstractBounds<PartitionPosition> all = DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange();
-        try (FilteredKeys keys = jsonIndex.filteredKeys(expression, List.of(all), steps -> {}))
+        try (FilteredKeys keys = jsonIndex.filteredKeys(expression, List.of(all), FBUtilities.nowInSeconds(), steps -> {}))
         {
             flush();
             List<RowKey> matching = model.entrySet().stream().filter(e -> e.getValue().tenant == 1).map(e -> RowKey.of(key(e.getKey()))).sorted().collect(Collectors.toList());
@@ -612,7 +613,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
                 AbstractJsonIndex jsonIndex = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
                 JsonExpression expression = jsonIndex.customExpressionFor(currentTableMetadata(), UTF8Type.instance.decompose("{\"filter\": {\"tenant\": \"t1\"}}"));
                 AbstractBounds<PartitionPosition> all = DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange();
-                try (FilteredKeys keys = jsonIndex.filteredKeys(expression, List.of(all), steps -> {}))
+                try (FilteredKeys keys = jsonIndex.filteredKeys(expression, List.of(all), FBUtilities.nowInSeconds(), steps -> {}))
                 {
                     updateDocument("c6", 1, 1000);
                     updateDocument("c16", 1, 1001);
@@ -637,7 +638,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
         JsonExpression expression = jsonIndex.customExpressionFor(currentTableMetadata(), UTF8Type.instance.decompose("{\"filter\": {\"tenant\": \"t1\"}}"));
         AbstractBounds<PartitionPosition> all = DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange();
         dropIndex("DROP INDEX %s." + index);
-        assertThatThrownBy(() -> jsonIndex.filteredKeys(expression, List.of(all), steps -> {}).close()).isInstanceOf(IndexNotAvailableException.class);
+        assertThatThrownBy(() -> jsonIndex.filteredKeys(expression, List.of(all), FBUtilities.nowInSeconds(), steps -> {}).close()).isInstanceOf(IndexNotAvailableException.class);
     }
 
     private DecoratedKey key(String id)

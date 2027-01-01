@@ -371,7 +371,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
     {
         AbstractJsonIndex ofTable = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(name);
         return ofTable.filteredKeys(ofTable.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes("{\"filter\": " + filter + '}')),
-                                    List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), work);
+                                    List.of(DataRange.allData(getCurrentColumnFamilyStore().getPartitioner()).keyRange()), FBUtilities.nowInSeconds(), work);
     }
 
     private long expected(String name, String filter) throws IOException
