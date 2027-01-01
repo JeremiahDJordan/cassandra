@@ -23,6 +23,7 @@ import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.LSBRadixSorter;
 
@@ -146,6 +147,12 @@ public final class RowSet
             isAscending &= size == 0 || list[size - 1] < rows[from];
             System.arraycopy(rows, from, list, size, to - from);
             size += to - from;
+        }
+
+        void add(PostingList rows) throws IOException
+        {
+            for (int row = rows.nextPosting(); row != PostingList.END_OF_STREAM; row = rows.nextPosting())
+                add(row);
         }
 
         void add(RowSet rows)

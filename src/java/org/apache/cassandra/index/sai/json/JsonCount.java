@@ -451,15 +451,6 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             }
         }
 
-        // a row whose only cells are deletions has a document, but isn't there
-        List<SegmentCondition> withoutValue = new ArrayList<>(wanted);
-        withoutValue.add(SegmentCondition.hasNoValue());
-        scan(view, withoutValue, null, (source, row) -> {
-            if (!(source instanceof Shard) || ((Shard) source).isLast(row))
-                add(view, source, row, keys, work, limit);
-        }, work);
-        wanted.add(SegmentCondition.not(SegmentCondition.hasNoValue()));
-
         view.askForEdges(work);
         for (Segment segment : view.segments())
         {
@@ -481,12 +472,14 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             if (!canBeCounted(wanted))
                 return -1;
             boolean isExact = isExact(wanted);
+            // a row whose only cells are deletions has a document, but isn't there
+            RowSet withoutValue = view.searchedShard(i).rows(List.of(SegmentCondition.hasNoValue()), true, work);
             for (int row = rows.next(); row != RowIterator.END; row = rows.next())
             {
                 work.spend(SearchSteps.ROW_TESTED);
                 if (!view.isInRanges(shard.documents.key(row)) || !shard.isLast(row))
                     continue;
-                if (isExact)
+                if (isExact && !withoutValue.contains(row))
                     found++;
                 else
                     add(view, shard, row, keys, work, limit);

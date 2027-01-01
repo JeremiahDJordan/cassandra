@@ -501,15 +501,22 @@ final class SegmentMatches implements Closeable
         if (condition.kind != SegmentCondition.Kind.NOT)
             return false;
         SegmentMatches others = members.get(0);
-        return (others.isRuns() || others.exactCount() >= 0) && others.count <= segment.documents() / ROWS_FOR_ONE_LEFT_OUT;
+        return (others.isRuns() || others.exactCount() >= 0) && areFew(others.count, segment);
+    }
+
+    /**
+     * @return whether the rows can be taken off a count one by one
+     */
+    static boolean areFew(long rows, SegmentReader segment)
+    {
+        return rows <= segment.documents() / ROWS_FOR_ONE_LEFT_OUT;
     }
 
     void addRowsLeftOut(RowSet.Builder rows) throws IOException
     {
         try (PostingList others = members.get(0).rows(true))
         {
-            for (int row = others.nextPosting(); row != PostingList.END_OF_STREAM; row = others.nextPosting())
-                rows.add(row);
+            rows.add(others);
         }
     }
 
@@ -1286,6 +1293,17 @@ final class SegmentMatches implements Closeable
     {
         askForLists(matches, true);
         matches.get(0).askForRows();
+    }
+
+    /**
+     * As {@link #askForCandidates}, for {@link #mark}, which asks for many lists of one condition by itself.
+     */
+    static void askForMarks(List<SegmentMatches> matches)
+    {
+        askForLists(matches, true);
+        for (SegmentMatches member : matches.get(0).members)
+            member.askForRows();
+        matches.get(0).segment.startAsked();
     }
 
     private void askForRows()
