@@ -17,7 +17,6 @@ package org.apache.cassandra.index.sai.json;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -26,6 +25,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -108,7 +108,7 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
         for (int i = 0; i < WORDS; i++)
-            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"price\": " + i + ", \"title\": \"red shoe" + i + "\"}");
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"price\": " + i + ", \"title\": \"red blue green white black shoe" + i + "\"}");
 
         String[] orders = { "", ", \"sort\": {\"price\": 1}", ", \"sort\": {\"title\": \"red\"}" };
         beforeAndAfterFlush(() -> {
@@ -133,7 +133,8 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
         for (String order : orders)
         {
             String wide = "{\"filter\": {" + match("sho", true) + '}' + order + '}';
-            String twice = "{\"filter\": {\"$and\": [{" + match("shoe3", true) + "}, {" + match("shoe3", true) + "}]}" + order + '}';
+            // the same rows, but not the same words
+            String twice = "{\"filter\": {\"$and\": [{" + match("shoe3", true) + "}, {\"title\": {\"$match\": {\"like\": \"s_oe3%\"}}}]}" + order + '}';
             String few = "{\"filter\": {" + match("shoe39", true) + '}' + order + '}';
             assertThat(rows(twice)).as(order).isEqualTo(111);
             // the rows are held, and not the words
@@ -159,7 +160,7 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
         // two of the five fit, the one that gives the rows and one that tests them
         for (String order : orders)
         {
-            String parts = "{\"filter\": {\"$and\": [" + String.join(", ", Collections.nCopies(5, '{' + match("red", false) + '}')) + "]}" + order + '}';
+            String parts = "{\"filter\": {\"$and\": [" + Stream.of("red", "blue", "green", "white", "black").map(word -> '{' + match(word, false) + '}').collect(Collectors.joining(", ")) + "]}" + order + '}';
             try (WithProperties properties = withMemory(60_000))
             {
                 assertThat(rows(parts)).as(order).isEqualTo(WORDS);
