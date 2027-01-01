@@ -228,7 +228,7 @@ public final class JsonSortedSearcher implements Index.Searcher
             int fewRows = isFiltered ? order.fewRows : narrow.fewRowsOfPartitions(ranges);
             if (fewRows != NarrowSearch.NOT_FEW)
                 return narrow.entries(fewRows, searched, command.after(), command.rowLimit(), isFiltered);
-            return index.sortedEntries(order.expression, searched, command.after(), command.rowLimit(), work);
+            return index.sortedEntries(order.expression, searched, command.after(), command.rowLimit(), command.nowInSec(), work);
         }
 
         @Override

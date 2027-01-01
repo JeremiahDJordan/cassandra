@@ -2349,7 +2349,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
             partitions.add(new Bounds<>(key, key));
         }
         partitions.sort((left, right) -> left.left.compareTo(right.left));
-        try (SortedEntries entries = json.sortedEntries(expression, partitions, null, 10, steps -> {}))
+        try (SortedEntries entries = json.sortedEntries(expression, partitions, null, 10, FBUtilities.nowInSeconds(), steps -> {}))
         {
             execute("INSERT INTO %s (id, doc) VALUES ('k1008', '{\"price\": 5000}')");
             List<String> found = new ArrayList<>();

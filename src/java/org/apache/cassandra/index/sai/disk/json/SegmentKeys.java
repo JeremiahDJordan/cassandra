@@ -19,6 +19,9 @@ package org.apache.cassandra.index.sai.disk.json;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
+import com.google.common.primitives.Bytes;
+import com.google.common.primitives.Ints;
+
 import org.apache.cassandra.index.json.model.Encodings;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
@@ -45,8 +48,10 @@ public final class SegmentKeys
     static final byte EMPTY = 4;
     /** Only for a part of a row, at the name of a column or for the document itself: it deletes a value of the column or older values of the row, which another part can have. */
     static final byte DELETION = 5;
-    /** After {@link #DELETION}, for a column of which the part has a cell that can expire. */
-    static final byte[] CAN_EXPIRE = { 1 };
+    /** After {@link #DELETION}, before the time when something expires. */
+    private static final byte EXPIRY = 1;
+    /** Somewhat more than an hour in seconds. A year has less than 8000 of them, and a search only reads in vain what expires in the current one. */
+    static final int STEP = 1 << 12;
     /** The rows that have the path. The writer of a segment makes it from the values. */
     public static final byte PATH = 6;
     /** The rows with a document that lacks the path, if they aren't more than those that have it. The writer makes it. */
@@ -240,6 +245,15 @@ public final class SegmentKeys
     static byte[] length(int length)
     {
         return new byte[]{ (byte) (length >>> 24), (byte) (length >>> 16), (byte) (length >>> 8), (byte) length };
+    }
+
+    /**
+     * @param seconds since 1970
+     * @return the same for all times in a step
+     */
+    static byte[] expiry(long seconds)
+    {
+        return Bytes.concat(new byte[]{ EXPIRY }, length(Ints.saturatedCast(seconds / STEP)));
     }
 
     static byte kind(byte[] key)

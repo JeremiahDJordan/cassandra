@@ -276,7 +276,7 @@ final class NarrowSearch
                 try
                 {
                     if (entries == null)
-                        entries = index.sortedEntries(expression, ranges, after, limit, listed);
+                        entries = index.sortedEntries(expression, ranges, after, limit, command.nowInSec(), listed);
                     next = entries.next();
                 }
                 catch (SearchTooExpensiveException e)

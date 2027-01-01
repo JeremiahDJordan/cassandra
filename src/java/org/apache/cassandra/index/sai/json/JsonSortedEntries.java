@@ -106,10 +106,10 @@ final class JsonSortedEntries extends BatchedEntries
     private final Set<RowKey> group = new HashSet<>();
 
     JsonSortedEntries(ColumnFamilyStore cfs, JsonIndexGroup group, JsonExpression expression,
-                      List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after, int limit, SearchLimit work)
+                      List<AbstractBounds<PartitionPosition>> ranges, @Nullable SortedPlace after, int limit, long nowInSec, SearchLimit work)
     {
         super(cfs, group, expression, ranges, expression.order(), after, limit,
-              ConditionChoice.Read.IN_ORDER, work);
+              ConditionChoice.Read.IN_ORDER, nowInSec, work);
         this.indexGroup = group;
         SortOrder sort = expression.query().sort();
         this.path = sort.path();
@@ -182,7 +182,7 @@ final class JsonSortedEntries extends BatchedEntries
     @Override
     boolean isPlacedByRead(Found entry)
     {
-        return byFirst != null && (group.contains(entry.place.key) || filter.divided().isGiven(entry.place.key));
+        return super.isPlacedByRead(entry) || byFirst != null && (group.contains(entry.place.key) || filter.divided().isGiven(entry.place.key));
     }
 
     /**
@@ -422,10 +422,18 @@ final class JsonSortedEntries extends BatchedEntries
         return all;
     }
 
-    private void addNotWhole(Hit hit, SortKeys known, List<Found> all)
+    private void addNotWhole(Hit hit, SortKeys known, List<Found> all) throws IOException
     {
         if (!JsonIndexView.isIn(ranges, hit.key.partitionKey))
             return;
+        if (documents.areMerged())
+        {
+            // another part can change the place of the row without a change of this one
+            Found ofRow = readForPlace(hit.source, hit.row);
+            if (ofRow != null)
+                all.add(ofRow);
+            return;
+        }
         byte[] sortKey = fields == null ? known.get(path, hit.row) : known.get(fields, hit.row, expression.keyColumns(), hit.key);
         if (sortKey == SortKeys.NOT_VALID)
             return;
@@ -436,14 +444,6 @@ final class JsonSortedEntries extends BatchedEntries
             RowDocument document = row == null ? null : documents.documentOf(hit.key.partitionKey, row);
             boolean hasDocument = document != null && !document.isDeletion();
             sortKey = hasDocument ? expression.sortKey(hit.key, document) : null;
-            if (documents.areMerged())
-            {
-                // another part can change the place of the row without a change of this one
-                Found ofRow = sortKey == null ? null : hit.found(expression.compact(sortKey));
-                if (ofRow != null && (after == null || order.compare(ofRow.place, after) > 0))
-                    all.add(ofRow);
-                return;
-            }
             // a newer document may have come after the view was taken, so nothing else finds the row at its place
             if (hasDocument && document.timestamp() == hit.timestamp)
             {
@@ -633,7 +633,7 @@ final class JsonSortedEntries extends BatchedEntries
             ImmutableBTreePartition partition = read(hit.key);
             Row row = row(partition, hit.key);
             // a document that has expired since the query began counts, as it does for all entries
-            SortedPlace place = row == null ? null : expression.place(hit.key, row, 0, work);
+            SortedPlace place = row == null ? null : expression.place(hit.key, row, timeOfPlace(), work);
             if (place == null || !Arrays.equals(typedValue(place.sortKey), value))
                 rejected(hit.found(value), partition.partitionLevelDeletion(), row);
             else if (after == null || order.compare(place, after) > 0)

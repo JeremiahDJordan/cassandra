@@ -71,7 +71,6 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.apache.lucene.util.SparseFixedBitSet;
 
@@ -643,17 +642,16 @@ final class JsonIndexView implements Closeable
     /**
      * @return whether cells can have expired that were live when they were indexed
      */
-    boolean canHaveExpired()
+    boolean canHaveExpired(long nowInSec)
     {
         for (Memtable memtable : fragment.memtables)
         {
             if (memtable.hasExpiringData())
                 return true;
         }
-        long now = FBUtilities.nowInSeconds();
         for (Segment segment : segments)
         {
-            if (segment.sstable != null && segment.sstable.getMaxTTL() != Cell.NO_TTL && segment.sstable.getMinLocalDeletionTime() <= now)
+            if (segment.sstable != null && segment.sstable.getMaxTTL() != Cell.NO_TTL && segment.sstable.getMinLocalDeletionTime() <= nowInSec)
                 return true;
         }
         return false;
