@@ -314,9 +314,9 @@ public final class JsonSortedSearcher implements Index.Searcher
             UnorderedSearch search = entries.matches(query, controller, all);
             if (search == null)
                 search = index.unorderedSearch(query, searched, null, controller, all);
-            try (FoundRows found = new FoundRows(command, query, search, all))
+            try (FoundRows found = new FoundRows(command, query, search, all, ofLists))
             {
-                return found.totals(ofLists);
+                return found.totals();
             }
             catch (IOException e)
             {
@@ -391,7 +391,10 @@ public final class JsonSortedSearcher implements Index.Searcher
                 }
                 PartitionRangeReadCommand query = FoundRows.query(index, command);
                 RowKey after = command.after() == null ? null : command.after().key;
-                found = new FoundRows(command, query, index.unorderedSearch(query, searched, after, controller, all), all);
+                PageLimit ofLists = command.wantsTotal() ? ofLists() : null;
+                if (ofLists != null)
+                    ofLists.countIn(counted);
+                found = new FoundRows(command, query, index.unorderedSearch(query, searched, after, controller, all), all, ofLists);
             }
             catch (Throwable t)
             {
@@ -452,11 +455,9 @@ public final class JsonSortedSearcher implements Index.Searcher
         {
             if (found == null)
                 return new FoundRows.Counter(command).counts;
-            PageLimit ofLists = ofLists();
-            ofLists.countIn(counted);
             try
             {
-                return isEnd ? found.given() : found.totals(ofLists);
+                return isEnd ? found.given() : found.totals();
             }
             catch (IOException e)
             {

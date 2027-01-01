@@ -18,6 +18,7 @@ package org.apache.cassandra.index.json;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.OptionalLong;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.index.json.search.PageLimit;
@@ -30,9 +31,10 @@ public interface UnorderedSearch extends Closeable
     /**
      * Called once at most.
      *
+     * @param ofCount work of a count before the rows, if that takes less for both, {@code null} if nobody asks for {@link #count} later
      * @return the rows that may match, in the order of their keys
      */
-    UnfilteredPartitionIterator rows() throws IOException;
+    UnfilteredPartitionIterator rows(@Nullable PageLimit ofCount) throws IOException;
 
     /**
      * Doesn't change what {@link #rows} gives.
