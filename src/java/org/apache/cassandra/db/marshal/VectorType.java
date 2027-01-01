@@ -45,6 +45,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
+import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
 
 public final class VectorType<T> extends AbstractType<List<T>>
@@ -290,6 +291,7 @@ public final class VectorType<T> extends AbstractType<List<T>>
 
     public <V> V decomposeRaw(List<V> elements, ValueAccessor<V> accessor)
     {
+        check(elements);
         return getSerializer().serializeRaw(elements, accessor);
     }
 
@@ -317,10 +319,12 @@ public final class VectorType<T> extends AbstractType<List<T>>
         int separator = comparableBytes.next();
         while (separator != ByteSource.TERMINATOR)
         {
-            buffers.add(elementType.fromComparableBytes(accessor, comparableBytes, version));
+            ByteSource.Peekable element = ByteSourceInverse.nextComponentSource(comparableBytes, separator);
+            buffers.add(elementType.fromComparableBytes(accessor, element, version));
             separator = comparableBytes.next();
         }
-        return decomposeRaw(buffers, accessor);
+        // elements may be empty, which decomposeRaw refuses
+        return getSerializer().serializeRaw(buffers, accessor);
     }
 
     @Override
@@ -423,10 +427,15 @@ public final class VectorType<T> extends AbstractType<List<T>>
         return String.format("%s(%s,%d)", getClass().getName(), elementType, dimension);
     }
 
-    private void check(List<?> values)
+    private void checkDimension(List<?> values)
     {
         if (values.size() != dimension)
             throw new MarshalException(String.format("Required %d elements, but saw %d", dimension, values.size()));
+    }
+
+    private void check(List<?> values)
+    {
+        checkDimension(values);
 
         // This code base always works with a list that is RandomAccess, so can use .get to avoid allocation
         for (int i = 0; i < dimension; i++)
@@ -453,7 +462,7 @@ public final class VectorType<T> extends AbstractType<List<T>>
     public ByteBuffer getMaskedValue()
     {
         List<ByteBuffer> values = Collections.nCopies(dimension, elementType.getMaskedValue());
-        return serializer.serializeRaw(values, ByteBufferAccessor.instance);
+        return decomposeRaw(values);
     }
 
     public abstract class VectorSerializer extends TypeSerializer<List<T>>
@@ -551,7 +560,7 @@ public final class VectorType<T> extends AbstractType<List<T>>
             if (value == null)
                 rejectNullOrEmptyValue();
 
-            check(value);
+            checkDimension(value);
 
             int size = elementType.valueLengthIfFixed();
             V bb = accessor.allocate(size * dimension);
@@ -723,7 +732,7 @@ public final class VectorType<T> extends AbstractType<List<T>>
             if (value == null)
                 rejectNullOrEmptyValue();
 
-            check(value);
+            checkDimension(value);
 
             V bb = accessor.allocate(value.stream().mapToInt(v -> sizeOf(v, accessor)).sum());
             int offset = 0;
@@ -743,7 +752,7 @@ public final class VectorType<T> extends AbstractType<List<T>>
             List<ByteBuffer> bbs = new ArrayList<>(dimension);
             for (int i = 0; i < dimension; i++)
                 bbs.add(elementSerializer.serialize(value.get(i)));
-            return serializeRaw(bbs, ByteBufferAccessor.instance);
+            return decomposeRaw(bbs);
         }
 
         @Override
