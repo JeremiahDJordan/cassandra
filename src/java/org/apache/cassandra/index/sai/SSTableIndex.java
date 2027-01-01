@@ -158,12 +158,13 @@ public class SSTableIndex implements Comparable<SSTableIndex>
      * histogram.
      * Note that this is not a guarantee of the number of rows that will actually be returned.
      *
+     * @param context of the query that the estimate is for, if any
      * @param beforeSegment called before the estimate of each segment, and once for an empty index
      * @return an approximate number of the matching rows
      */
-    public long estimateMatchingRowsCount(Expression predicate, Runnable beforeSegment)
+    public long estimateMatchingRowsCount(Expression predicate, @Nullable QueryContext context, Runnable beforeSegment)
     {
-        return searchableIndex.estimateMatchingRowsCount(predicate, beforeSegment);
+        return searchableIndex.estimateMatchingRowsCount(predicate, context, beforeSegment);
     }
 
     /**

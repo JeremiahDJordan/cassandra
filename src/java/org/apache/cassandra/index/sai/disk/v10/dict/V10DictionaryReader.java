@@ -42,6 +42,7 @@ import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v1.TermsReader;
 import org.apache.cassandra.index.sai.disk.v1.postings.LazyMergePostingList;
 import org.apache.cassandra.index.sai.disk.v1.postings.MergePostingList;
+import org.apache.cassandra.index.sai.disk.v10.TermsAhead;
 import org.apache.cassandra.index.sai.disk.v10.V10RebuffererPageSource;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
@@ -327,13 +328,25 @@ public final class V10DictionaryReader implements Closeable
     public PostingList exactMatch(byte[] term, int termOff, int termLen, boolean readFrequencies, boolean readPositions,
                                   @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
     {
+        return exactMatch(term, termOff, termLen, readFrequencies, readPositions, null, listener);
+    }
+
+    /**
+     * @param context of the query that has announced this look-up with others, see {@link TermsAhead}, or null
+     */
+    @Nullable
+    public PostingList exactMatch(byte[] term, int termOff, int termLen, boolean readFrequencies, boolean readPositions,
+                                  @Nullable QueryContext context,
+                                  @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
+    {
+        TermsAhead ahead = termsAhead(context);
         boolean checkFilter = !meta.isNumeric && meta.hasFilter();
         long termHash = checkFilter ? V10SegmentFilter.hash64(term, termOff, termLen) : 0L;
 
         ExactMatchState state = EXACT_MATCH_STATE.get();
         V10RebuffererPageSource source = state.source;
         V10BlockCodec.BlockView view = state.view;
-        source.attach(termsFile);
+        source.attach(termsFile, ahead);
         try
         {
             V10PageCursor cursor = new V10PageCursor(source);
@@ -351,7 +364,7 @@ public final class V10DictionaryReader implements Closeable
                 bStart = meta.blocksStart + state.loc.relOffset;
             }
 
-            return exactMatchInBlock(cursor, view, bStart, term, termOff, termLen, readFrequencies, readPositions, listener);
+            return loadedAhead(exactMatchInBlock(cursor, view, bStart, term, termOff, termLen, readFrequencies, readPositions, listener), ahead);
         }
         finally
         {
@@ -376,7 +389,7 @@ public final class V10DictionaryReader implements Closeable
         ExactMatchState state = EXACT_MATCH_STATE.get();
         V10RebuffererPageSource source = state.source;
         V10BlockCodec.BlockView view = state.view;
-        source.attach(termsFile);
+        source.attach(termsFile, termsAhead(context));
         try
         {
             V10PageCursor cursor = new V10PageCursor(source);
@@ -417,6 +430,62 @@ public final class V10DictionaryReader implements Closeable
             view.releaseDirectDecomp();
             view.trimIfOversized(MAX_RETAINED_BLOCK_VIEW_BYTES);
             source.detach();
+        }
+    }
+
+    @Nullable
+    private TermsAhead termsAhead(@Nullable QueryContext context)
+    {
+        return loadsAhead && context != null ? context.termsAhead() : null;
+    }
+
+    /**
+     * Loads the first rows of the next look-ups, too, if those of the given postings aren't in the cache.
+     */
+    @Nullable
+    private static PostingList loadedAhead(@Nullable PostingList postings, @Nullable TermsAhead ahead)
+    {
+        if (ahead == null || !(postings instanceof V10PostingList) || ((V10PostingList) postings).isStartLoaded())
+            return postings;
+        try
+        {
+            ahead.load();
+            return postings;
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(postings);
+            throw t;
+        }
+    }
+
+    /**
+     * @param withPostings whether the start of the postings is needed, too, and not just their number
+     * @return the next page that {@link #exactMatch} needs and that isn't in the chunk cache, or null if it has all
+     */
+    @Nullable
+    public LoadedPages.NotLoadedException nextMissingPage(byte[] term, boolean withPostings, V10BlockCodec.BlockView view) throws IOException
+    {
+        try (V10RebuffererPageSource source = new V10RebuffererPageSource(termsFile, new LoadedPages(termsFile));
+             LoadedPages postingsPages = new LoadedPages(postingsFile))
+        {
+            V10PageCursor cursor = new V10PageCursor(source);
+            if (!meta.isNumeric && meta.hasFilter()
+                && !V10SegmentFilter.mightContain(cursor, meta.filterStart, meta.filterBlockCount, V10SegmentFilter.hash64(term, 0, term.length)))
+                return null;
+
+            V10UpperTrie.BlockLocation location = new V10UpperTrie.BlockLocation();
+            floorBlock(cursor, term, 0, term.length, location);
+            try (PostingList postings = exactMatchInBlock(cursor, view, meta.blocksStart + location.relOffset, term, 0, term.length, false, false, null))
+            {
+                if (withPostings && postings instanceof V10PostingList && !((V10PostingList) postings).isStartLoaded())
+                    postingsPages.rebuffer(((V10PostingList) postings).blocksStart()).release();
+            }
+            return null;
+        }
+        catch (LoadedPages.NotLoadedException e)
+        {
+            return e;
         }
     }
 
@@ -507,11 +576,12 @@ public final class V10DictionaryReader implements Closeable
         if (sortedTerms.isEmpty())
             return Collections.emptyList();
 
+        TermsAhead ahead = termsAhead(context);
         List<PostingList> results = new ArrayList<>();
         ExactMatchState state = EXACT_MATCH_STATE.get();
         V10RebuffererPageSource source = state.source;
         V10BlockCodec.BlockView view = state.view;
-        source.attach(termsFile);
+        source.attach(termsFile, ahead);
         try
         {
             V10PageCursor cursor = new V10PageCursor(source);
@@ -542,7 +612,7 @@ public final class V10DictionaryReader implements Closeable
                 if (postings.isEmpty())
                     FileUtils.closeQuietly(postings);
                 else
-                    results.add(postings);
+                    results.add(loadedAhead(postings, ahead));
             }
             return results;
         }
@@ -575,7 +645,7 @@ public final class V10DictionaryReader implements Closeable
         ExactMatchState state = EXACT_MATCH_STATE.get();
         V10RebuffererPageSource source = state.source;
         V10BlockCodec.BlockView view = state.view;
-        source.attach(termsFile);
+        source.attach(termsFile, termsAhead(context));
         try
         {
             V10PageCursor cursor = new V10PageCursor(source);

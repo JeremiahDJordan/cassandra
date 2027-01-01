@@ -31,6 +31,11 @@ public interface V10CountingSearcher
     long count(Expression expression, QueryContext context) throws IOException;
 
     /**
+     * Adds the look-up of the value of the given equality.
+     */
+    void addLookUp(Expression equality, boolean withPostings, TermsAhead ahead);
+
+    /**
      * Returns the segment row IDs of the rows that match the expression.
      */
     PostingList postings(Expression expression, QueryContext context) throws IOException;

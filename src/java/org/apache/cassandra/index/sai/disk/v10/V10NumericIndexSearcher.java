@@ -138,6 +138,13 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
     }
 
     @Override
+    public void addLookUp(Expression equality, boolean withPostings, TermsAhead ahead)
+    {
+        if (!isOutsideSegment(equality))
+            ahead.add(reader, encodeBound(equality.lower), withPostings);
+    }
+
+    @Override
     public PostingList postings(Expression expression, QueryContext context) throws IOException
     {
         return searchPosting(expression, null, context);
@@ -186,7 +193,7 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         {
             byte[] key = borrowEqScratch();
             TypeUtil.toComparableBytes(exp.lower.value.encoded, indexContext.getValidator(), key);
-            result = exactMatch(key, listener);
+            result = exactMatch(key, context, listener);
         }
         else
         {
@@ -196,7 +203,7 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
             boolean upperInc = exp.upper == null || exp.upper.inclusive;
 
             if (lower != null && upper != null && lowerInc && upperInc && Arrays.equals(lower, upper))
-                result = exactMatch(lower, listener);
+                result = exactMatch(lower, context, listener);
             else
                 result = reader.numericRangeMatch(lower, lowerInc, upper, upperInc, context, new SegmentRows(keyRange), listener);
         }
@@ -331,9 +338,9 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         return metadata.version.onDiskFormat().encodeForTrie(ByteBufferUtil.bytes(key), indexContext.getValidator());
     }
 
-    private PostingList exactMatch(byte[] key, QueryEventListener.BKDIndexEventListener listener) throws IOException
+    private PostingList exactMatch(byte[] key, QueryContext context, QueryEventListener.BKDIndexEventListener listener) throws IOException
     {
-        PostingList postings = reader.exactMatch(key, 0, fixedValueLength, false, listener.postingListEventListener());
+        PostingList postings = reader.exactMatch(key, 0, fixedValueLength, false, false, context, listener.postingListEventListener());
         listener.postingListsHit(postings == null ? 0 : 1);
         return postings == null ? PostingList.EMPTY : postings;
     }

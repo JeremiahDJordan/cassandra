@@ -1255,6 +1255,14 @@ public final class V10PostingList implements PostingList
         return blocksStart;
     }
 
+    /**
+     * @return whether the first rows can be read without a new load from the postings file
+     */
+    public boolean isStartLoaded()
+    {
+        return isInMemory || postingsFile == null || postingsFile.rebuffererFactory().firstMissingChunk(blocksStart, blocksStart + 1) > blocksStart;
+    }
+
     public long footerOffset()
     {
         return footerOffset;

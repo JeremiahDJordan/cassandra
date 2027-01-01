@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableList;
 
@@ -325,13 +326,13 @@ public class V1SearchableIndex implements SearchableIndex
     }
 
     @Override
-    public long estimateMatchingRowsCount(Expression predicate, Runnable beforeSegment)
+    public long estimateMatchingRowsCount(Expression predicate, @Nullable QueryContext context, Runnable beforeSegment)
     {
         long rowCount = 0;
         for (Segment segment: segments)
         {
             beforeSegment.run();
-            long c = segment.estimateMatchingRowsCount(predicate);
+            long c = segment.estimateMatchingRowsCount(predicate, context);
             assert c >= 0 : "Estimated row count must not be negative: " + c + " (predicate: " + predicate + ')';
             rowCount += c;
         }

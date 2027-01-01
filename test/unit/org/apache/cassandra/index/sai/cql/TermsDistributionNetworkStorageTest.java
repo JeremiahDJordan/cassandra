@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.sai.cql;
 
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -157,23 +158,35 @@ public class TermsDistributionNetworkStorageTest
 
         private StorageReads.Recording readsOfPlan(String query) throws Exception
         {
-            ReadCommand command = parseReadCommand(query);
+            return readsOfPlan(parseReadCommand(query));
+        }
+
+        static StorageReads.Recording readsOfPlan(ReadCommand command) throws Exception
+        {
             StorageAttachedIndexQueryPlan plan = (StorageAttachedIndexQueryPlan) command.indexQueryPlan();
+            return slowReadsOf(() -> {
+                StorageAttachedIndexSearcher searcher = plan.searcherFor(command);
+                try
+                {
+                    return searcher.buildPlan();
+                }
+                finally
+                {
+                    searcher.abort();
+                }
+            });
+        }
+
+        /**
+         * @return the reads of a search, which take so long that those which wait for each other can be told from others
+         */
+        static StorageReads.Recording slowReadsOf(Callable<?> search) throws Exception
+        {
             NetworkFileSystem storage = NetworkStorageProvider.fileSystem();
-            storage.setReadTime(NetworkFileSystem.Layer.SLOW, 50, TimeUnit.MILLISECONDS);
+            storage.setReadTime(NetworkFileSystem.Layer.SLOW, 100, TimeUnit.MILLISECONDS);
             try
             {
-                return NetworkStorageProvider.readsOf(() -> {
-                    StorageAttachedIndexSearcher searcher = plan.searcherFor(command);
-                    try
-                    {
-                        return searcher.buildPlan();
-                    }
-                    finally
-                    {
-                        searcher.abort();
-                    }
-                });
+                return NetworkStorageProvider.readsOf(search);
             }
             finally
             {

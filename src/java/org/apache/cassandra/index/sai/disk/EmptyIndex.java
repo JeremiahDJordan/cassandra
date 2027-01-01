@@ -21,6 +21,7 @@ package org.apache.cassandra.index.sai.disk;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
@@ -137,7 +138,7 @@ public class EmptyIndex implements SearchableIndex
     }
 
     @Override
-    public long estimateMatchingRowsCount(Expression predicate, Runnable beforeSegment)
+    public long estimateMatchingRowsCount(Expression predicate, @Nullable QueryContext context, Runnable beforeSegment)
     {
         beforeSegment.run();
         return 0;

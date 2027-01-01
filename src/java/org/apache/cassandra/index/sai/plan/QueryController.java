@@ -779,18 +779,34 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         var filterElement = filterOperation().filter(e -> !Orderer.isFilterExpressionOrderer(e));
         Operation.Node tree = Operation.Node.buildTree(this, filterElement).analyzeTree(this);
 
-        // If the intersections can't be evaluated strictly, find out whether any of the indexed expressions has
-        // matches in unrepaired data before building the plan, as the post-filtering depends on it, and the plan
-        // optimizer might not use the index scans that would tell us.
-        if (!usesStrictFiltering())
-            detectUnrepairedMatches(tree, true);
-
-        exclusions = candidateExclusions(tree);
-        whereKeysPlan = maybeBuildSinglePrefixlessAutomatonPlan(tree);
-        if (whereKeysPlan == null)
+        boolean isStrict = usesStrictFiltering();
+        try
         {
-            askForTermsDistributions(tree);
-            whereKeysPlan = tree.plan(this);
+            List<Expression> equalities = new ArrayList<>();
+            addEqualities(tree, isStrict, equalities);
+            lookUpAhead(equalities, Plan.DataScope.ALL, true);
+
+            // If the intersections can't be evaluated strictly, find out whether any of the indexed expressions has
+            // matches in unrepaired data before building the plan, as the post-filtering depends on it, and the plan
+            // optimizer might not use the index scans that would tell us.
+            if (!isStrict)
+            {
+                askForTermsDistributions(tree);
+                detectUnrepairedMatches(tree, true);
+            }
+
+            exclusions = candidateExclusions(tree);
+            whereKeysPlan = maybeBuildSinglePrefixlessAutomatonPlan(tree);
+            if (whereKeysPlan == null)
+            {
+                if (isStrict)
+                    askForTermsDistributions(tree);
+                whereKeysPlan = tree.plan(this);
+            }
+        }
+        finally
+        {
+            queryContext.termsAhead().clear();
         }
 
         // Because the orderer has a specific queue view
@@ -808,6 +824,64 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             throw invalidRequest(INDEX_MAY_HAVE_BEEN_DROPPED);
 
         return keysIterationPlan;
+    }
+
+    private void addEqualities(Operation.Node node, boolean isStrict, List<Expression> equalities)
+    {
+        // the plan doesn't search the indexes of a disjunction that doesn't use them, but #detectUnrepairedMatches does
+        if (isStrict && node instanceof Operation.OrNode && !node.usesIndexes(this))
+            return;
+
+        if (node.expressionMap != null)
+        {
+            for (Expression expression : node.expressionMap.values())
+            {
+                if (isIndexScanned(expression))
+                    addEquality(expression, equalities);
+            }
+        }
+        for (Operation.Node child : node.children())
+            addEqualities(child, isStrict, equalities);
+    }
+
+    private static void addEquality(Expression expression, List<Expression> equalities)
+    {
+        if (V10LiteralIndexSearcher.isBatchablePointExpression(expression) && !expression.hasUnindexedEmptyValue())
+            equalities.add(expression);
+    }
+
+    /**
+     * Announces the look-ups of the given equalities in the segments of the key range, for the estimates or for the
+     * search, so that they wait for the storage together and not one after another.
+     */
+    private void lookUpAhead(List<Expression> equalities, Plan.DataScope scope, boolean forEstimates)
+    {
+        boolean onlyRare = forEstimates && usesTermsHistograms();
+        for (int from = 0, to; from < equalities.size(); from = to)
+        {
+            IndexContext context = equalities.get(from).context;
+            to = from + 1;
+            while (to < equalities.size() && equalities.get(to).context == context)
+                to++;
+            List<Expression> ofIndex = equalities.subList(from, to);
+            for (SSTableIndex index : getQueryView(context).forScope(scope).sstableIndexes)
+            {
+                // the rows of the other segments are read after those of the first one, if at all
+                boolean withPostings = !onlyRare;
+                for (Segment segment : index.getSegments())
+                {
+                    if (!segment.intersects(mergeRange))
+                        continue;
+                    boolean isFirst = withPostings;
+                    withPostings = false;
+                    queryContext.termsAhead().add(() -> {
+                        if (onlyRare)
+                            beforeSegmentEstimate();
+                        segment.addLookUps(ofIndex, onlyRare, isFirst, queryContext);
+                    });
+                }
+            }
+        }
     }
 
     /**
@@ -1359,6 +1433,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         {
             Plan.KeysIteration keysIteration = plan.firstNodeOfType(Plan.KeysIteration.class);
             assert keysIteration != null : "No index scan found";
+            lookUpAhead(keysIteration);
             Iterator<? extends PrimaryKey> keys = keysIteration.execute(this);
             return exclusions.isEmpty() ? keys : subtractExclusions((KeyRangeIterator) keys);
         }
@@ -1368,7 +1443,29 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             // constructed but which weren't used by the final plan.
             // Let's close them here, so they don't hold the resources.
             closeUnusedIterators();
+            queryContext.termsAhead().clear();
         }
+    }
+
+    private void lookUpAhead(Plan.KeysIteration plan)
+    {
+        Plan.DataScope scope = null;
+        List<Expression> equalities = new ArrayList<>();
+        for (Plan.IndexScan scan : plan.nodesOfType(Plan.IndexScan.class))
+        {
+            if (scan.predicate == null || scan.ordering != null || hasCachedKeyIterator(scan.predicate, scan.scope))
+                continue;
+            if (scan.scope != scope)
+            {
+                if (scope != null)
+                    lookUpAhead(equalities, scope, false);
+                equalities = new ArrayList<>();
+                scope = scan.scope;
+            }
+            addEquality(scan.predicate, equalities);
+        }
+        if (scope != null)
+            lookUpAhead(equalities, scope, false);
     }
 
     /**
@@ -3256,7 +3353,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     private long estimateSSTableRows(Expression predicate, SSTableIndex index)
     {
-        long count = estimateOrAssumeAllRows(predicate, index, e -> index.estimateMatchingRowsCount(e, this::beforeSegmentEstimate), index::getRowCount);
+        long count = estimateOrAssumeAllRows(predicate, index, e -> index.estimateMatchingRowsCount(e, queryContext, this::beforeSegmentEstimate), index::getRowCount);
         return scaleRowCount(count, sstableRangeFraction(index.getSSTable()));
     }
 

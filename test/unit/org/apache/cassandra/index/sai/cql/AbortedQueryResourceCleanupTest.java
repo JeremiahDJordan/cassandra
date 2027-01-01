@@ -192,7 +192,7 @@ public class AbortedQueryResourceCleanupTest extends SAITester
      * Makes the first {@code QueryContext.checkpoint()} after the given point throw, as a timeout does: Byteman throws
      * an exception injected at a call site from outside the try blocks of the calling method.
      */
-    private static void abortAtNextCheckpointAfter(InvokePointBuilder point) throws Throwable
+    static void abortAtNextCheckpointAfter(InvokePointBuilder point) throws Throwable
     {
         String flag = AbortedQueryResourceCleanupTest.class.getName() + ".ABORT_AT_NEXT_CHECKPOINT";
         Injection arm = Injections.newCustom("arm_abort")

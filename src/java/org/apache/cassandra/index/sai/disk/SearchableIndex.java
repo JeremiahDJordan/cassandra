@@ -22,6 +22,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.List;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
@@ -92,5 +93,5 @@ public interface SearchableIndex extends Closeable
 
     void populateSystemView(SimpleDataSet dataSet, SSTableReader sstable);
 
-    long estimateMatchingRowsCount(Expression predicate, Runnable beforeSegment);
+    long estimateMatchingRowsCount(Expression predicate, @Nullable QueryContext context, Runnable beforeSegment);
 }

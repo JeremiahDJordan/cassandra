@@ -325,6 +325,12 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         return result;
     }
 
+    @Override
+    public void addLookUp(Expression equality, boolean withPostings, TermsAhead ahead)
+    {
+        ahead.add(reader, encodeTermBytes(equality), withPostings);
+    }
+
     private byte[] encodeTermBytes(Expression exp)
     {
         ByteBuffer encoded = exp.lower.value.encoded;
@@ -439,7 +445,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         }
         else if (exp.getOp().isEquality() || exp.getOp() == Expression.Op.MATCH)
         {
-            result = exactMatchEncoded(exp.lower.value.encoded, false, listener.postingListEventListener());
+            result = exactMatchEncoded(exp.lower.value.encoded, false, context, listener.postingListEventListener());
         }
         else
         {
@@ -702,6 +708,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
 
     private PostingList exactMatchEncoded(ByteBuffer encoded,
                                           boolean readFrequencies,
+                                          @Nullable QueryContext context,
                                           @Nullable QueryEventListener.PostingListEventListener postingListener) throws IOException
     {
         if (isRawLiteral)
@@ -710,7 +717,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                 encoded = IndexContext.truncateUtf8Prefix(encoded, truncatedPrefixBytes);
             int len = encoded.remaining();
             if (encoded.hasArray())
-                return reader.exactMatch(encoded.array(), encoded.arrayOffset() + encoded.position(), len, readFrequencies, postingListener);
+                return reader.exactMatch(encoded.array(), encoded.arrayOffset() + encoded.position(), len, readFrequencies, false, context, postingListener);
             if (len <= SCRATCH_TERM_LIMIT)
             {
                 byte[] scratch = DIRECT_TERM_SCRATCH.get();
@@ -720,14 +727,14 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                     DIRECT_TERM_SCRATCH.set(scratch);
                 }
                 FastByteOperations.copy(encoded, encoded.position(), scratch, 0, len);
-                return reader.exactMatch(scratch, 0, len, readFrequencies, postingListener);
+                return reader.exactMatch(scratch, 0, len, readFrequencies, false, context, postingListener);
             }
             byte[] bytes = ByteBufferUtil.getArray(encoded);
-            return reader.exactMatch(bytes, 0, bytes.length, readFrequencies, postingListener);
+            return reader.exactMatch(bytes, 0, bytes.length, readFrequencies, false, context, postingListener);
         }
         ByteComparable bc = version.onDiskFormat().encodeForTrie(encoded, indexContext.getValidator());
         byte[] termBytes = ByteSourceInverse.readBytes(bc.asComparableBytes(encodingVersion));
-        return reader.exactMatch(termBytes, 0, termBytes.length, readFrequencies, postingListener);
+        return reader.exactMatch(termBytes, 0, termBytes.length, readFrequencies, false, context, postingListener);
     }
 
     @Nullable
@@ -1674,7 +1681,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     {
         listener.onSegmentHit();
         long start = Clock.Global.nanoTime();
-        PostingList postings = exactMatchEncoded(term, true, listener.postingListEventListener());
+        PostingList postings = exactMatchEncoded(term, true, null, listener.postingListEventListener());
         listener.onTraversalComplete(Clock.Global.nanoTime() - start, TimeUnit.NANOSECONDS);
         return postings;
     }
