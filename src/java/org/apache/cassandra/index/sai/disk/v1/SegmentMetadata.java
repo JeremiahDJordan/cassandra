@@ -22,6 +22,7 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -613,7 +614,7 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
 
     public static class ComponentMetadataMap
     {
-        private final Map<IndexComponentType, ComponentMetadata> metas = new HashMap<>();
+        private final Map<IndexComponentType, ComponentMetadata> metas = new EnumMap<>(IndexComponentType.class);
 
         ComponentMetadataMap(IndexInput input) throws IOException
         {
