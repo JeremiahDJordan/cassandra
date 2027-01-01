@@ -26,7 +26,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.ToDoubleFunction;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -39,6 +38,7 @@ import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
+import org.apache.cassandra.service.reads.sorted.SearchScores;
 import org.apache.cassandra.utils.FBUtilities;
 
 /**
@@ -66,28 +66,16 @@ final class RackPlans
         return worst;
     }
 
-    /**
-     * Keeps the given order among those close enough to the best.
-     */
-    static <T> Comparator<T> byScore(Iterable<T> choices, ToDoubleFunction<T> score)
-    {
-        double best = Double.MAX_VALUE;
-        for (T choice : choices)
-            best = Math.min(best, score.applyAsDouble(choice));
-        double limit = best * (1 + DatabaseDescriptor.getDynamicBadnessThreshold());
-        return Comparator.comparingDouble(choice -> Math.max(limit, score.applyAsDouble(choice)));
-    }
-
     void prefer(List<Replica> replicas)
     {
-        replicas.sort(byScore(replicas, replica -> score(replica.endpoint())));
+        replicas.sort(SearchScores.byScore(replicas, replica -> score(replica.endpoint())));
     }
 
     Set<InetAddressAndPort> countingRack(Collection<Set<InetAddressAndPort>> racks, int hash)
     {
         List<Set<InetAddressAndPort>> ordered = new ArrayList<>(racks);
         Collections.rotate(ordered, -Math.floorMod(hash, ordered.size()));
-        return Collections.min(ordered, byScore(ordered, this::worst));
+        return Collections.min(ordered, SearchScores.byScore(ordered, this::worst));
     }
 
     /**
@@ -140,7 +128,7 @@ final class RackPlans
         List<Set<InetAddressAndPort>> ordered = new ArrayList<>(racks.values());
         if (own != null)
             ordered.add(0, own);
-        Comparator<Set<InetAddressAndPort>> order = byScore(ordered, choice::worst);
+        Comparator<Set<InetAddressAndPort>> order = SearchScores.byScore(ordered, choice::worst);
         ordered.sort(order);
         int first = ordered.get(0) == own ? 1 : 0;
         int end = 1;
@@ -167,7 +155,7 @@ final class RackPlans
         {
             ReplicaPlan.ForRangeRead plan = plans.get(i);
             EndpointsForRange all = plan.readCandidates();
-            EndpointsForRange contacts = all.sorted(byScore(all, replica -> score(replica.endpoint()))).subList(0, plan.contacts().size());
+            EndpointsForRange contacts = all.sorted(SearchScores.byScore(all, replica -> score(replica.endpoint()))).subList(0, plan.contacts().size());
             if (contacts.endpoints().equals(plan.contacts().endpoints()))
                 continue;
             if (result == plans)

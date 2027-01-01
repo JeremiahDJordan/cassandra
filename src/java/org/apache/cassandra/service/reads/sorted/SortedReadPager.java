@@ -436,7 +436,7 @@ public class SortedReadPager implements QueryPager
         for (AbstractBounds<PartitionPosition> range : ranges())
             plans.add(self == null ? ReplicaPlans.forRangeRead(keyspace, command.indexQueryPlan(), consistency, range, 1)
                                    : ReplicaPlans.forSingleReplicaRead(keyspace, range, self, 1));
-        return SortedReadPlan.of(plans, ringVersion);
+        return self == null ? RangeCommands.sortedReadPlan(plans, command.indexQueryPlan(), ringVersion) : SortedReadPlan.of(plans, null, ringVersion);
     }
 
     /**

@@ -194,7 +194,16 @@ public class RangeCommands
     {
         long ringVersion = StorageService.instance.getTokenMetadata().getRingVersion();
         SortedReadPlan plan = SortedReadPlanner.planWholeRing(command, Keyspace.open(command.metadata().keyspace), consistencyLevel, ringVersion);
-        return plan == null ? SortedReadPlan.of(allReplicaPlans(command, consistencyLevel), ringVersion) : plan;
+        return plan == null ? sortedReadPlan(allReplicaPlans(command, consistencyLevel), command.indexQueryPlan(), ringVersion) : plan;
+    }
+
+    /**
+     * @param plans in the order of the ring, each with a token range or a named partition
+     * @return the replicas for a page of a sorted read. Few nodes are asked for all of them
+     */
+    public static SortedReadPlan sortedReadPlan(List<ReplicaPlan.ForRangeRead> plans, Index.QueryPlan indexQueryPlan, long ringVersion)
+    {
+        return SortedReadPlan.of(plans, SortedReadPlanner.order(plans, indexQueryPlan), ringVersion);
     }
 
     /**

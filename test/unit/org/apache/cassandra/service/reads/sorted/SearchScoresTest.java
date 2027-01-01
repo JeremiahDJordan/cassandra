@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.cassandra.index.json.search;
+package org.apache.cassandra.service.reads.sorted;
 
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
@@ -42,7 +42,7 @@ public class SearchScoresTest
         elapsed.addAndGet(SECONDS.toNanos(seconds));
     }
 
-    static long millis(long millis)
+    public static long millis(long millis)
     {
         return MILLISECONDS.toNanos(millis);
     }

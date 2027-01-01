@@ -112,6 +112,11 @@ public final class SortedRead
                                                                               RequestFailureReason.READ_TOO_MANY_INDEXES,
                                                                               RequestFailureReason.INDEX_SEARCH_TOO_EXPENSIVE);
 
+    /** A node can't search now, which says nothing about the others. */
+    private static final Set<RequestFailureReason> BUSY = EnumSet.of(RequestFailureReason.INDEX_TOO_MANY_SEARCHES,
+                                                                     RequestFailureReason.INDEX_COMPARING_SSTABLES,
+                                                                     RequestFailureReason.TIMEOUT);
+
     /** What the page knows of a token range once one of its rows was listed. */
     private static final class Progress
     {
@@ -366,6 +371,8 @@ public final class SortedRead
     /** Not decided on yet, with those whose rows are being read. */
     private final TreeMap<SortedPlace, Candidate> candidates;
     private final TreeMap<SortedPlace, Result> results;
+    /** Of the slowest request for hits to each node. */
+    private final Map<InetAddressAndPort, Long> answerTimes = new HashMap<>();
     /** That all replicas have read for the page and not given. */
     private long rowsLeftOut;
     /** Waits for the requests of the same step to other replicas. */
@@ -435,6 +442,7 @@ public final class SortedRead
                     throw timeoutOfPage();
             }
             checkReplicas();
+            SearchScores.instance.record(answerTimes);
         }
         finally
         {
@@ -894,6 +902,10 @@ public final class SortedRead
             NodeList list = ((HitsRequest) answer).list;
             releaseRowBytes(list);
             list.isAsked = false;
+            if (response != null)
+                answerTimes.merge(answer.node, answer.elapsedNanos(), Math::max);
+            else if (BUSY.contains(answer.failure()))
+                SearchScores.instance.onFailure(answer.node);
             if (!list.hasAnswered())
                 countFirst(list, response != null && (response.isLast || !response.hits.isEmpty()));
             // all its ranges have other replicas now
@@ -1057,6 +1069,11 @@ public final class SortedRead
 
     private ReadTimeoutException timeoutOfPage()
     {
+        for (NodeList list : lists)
+        {
+            if (list.isAsked && !list.node.equals(self))
+                SearchScores.instance.onFailure(list.node);
+        }
         if (hasRetried)
             Keyspace.openAndGetStore(query.metadata()).metric.speculativeFailedRetries.inc();
         return timeout();

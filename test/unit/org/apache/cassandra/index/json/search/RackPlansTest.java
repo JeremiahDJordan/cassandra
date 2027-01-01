@@ -48,6 +48,8 @@ import org.apache.cassandra.locator.RackInferringSnitch;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.reads.sorted.SearchScores;
+import org.apache.cassandra.service.reads.sorted.SearchScoresTest;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
