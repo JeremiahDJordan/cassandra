@@ -479,7 +479,7 @@ public class ScanningJsonIndex extends AbstractJsonIndex
         return new UnorderedSearch()
         {
             @Override
-            public UnfilteredPartitionIterator rows()
+            public UnfilteredPartitionIterator rows(@Nullable PageLimit ofCount)
             {
                 return new Rows(query, controller)
                 {
