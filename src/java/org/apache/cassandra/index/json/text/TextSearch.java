@@ -55,7 +55,7 @@ final class TextSearch implements RankedSegment
     private static final double PART_FOR_FILTER = 2.0 / 3;
     /**
      * The lists of rows that are read side by side, each with {@link SearchLimit#BYTES_OF_AN_OPEN_LIST}. With more terms they are read one after the
-     * other, for the rows of the filter or for all.
+     * other, for the rows of the filter or for all. So no search takes many of the places that a node has for ranked ones, see {@link RankedText#maxLists}.
      */
     static final int MAX_OPEN_TERMS = 8192;
 
