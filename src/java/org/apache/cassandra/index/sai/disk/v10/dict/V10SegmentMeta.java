@@ -190,6 +190,14 @@ public final class V10SegmentMeta
         return value == null ? 0 : Integer.parseInt(value);
     }
 
+    /**
+     * @return the number of rows with truncated terms, without opening the dictionary of the segment
+     */
+    public static int truncatedRowsCount(@Nullable SegmentMetadata.ComponentMetadata termsMeta)
+    {
+        return hasTruncatedTerms(termsMeta) ? Integer.parseInt(termsMeta.attributes.get(ATTR_TRUNC_ROWS_COUNT)) : 0;
+    }
+
     public boolean hasTruncatedTerms()
     {
         return truncatedPrefixBytes > 0;

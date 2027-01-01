@@ -37,6 +37,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableContext;
@@ -61,6 +62,7 @@ import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.util.automaton.CompiledAutomaton;
 
 /**
  * Multiple {@link SegmentMetadata} are stored in {@link IndexComponentType#META} file, each corresponds to an on-disk
@@ -499,14 +501,16 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
             }
             case AUTOMATON:
             {
-                // Conservative estimate for automaton pattern expressions: all terms accepted by the automaton
-                // share its common byte prefix, so when one exists interpolate over [prefix, nextOf(prefix))
-                // exactly like a PREFIX expression; without a common prefix the pattern may match anywhere in
-                // the dictionary, so return the segment size as the upper bound.
-                byte[] commonPrefix = predicate.getAutomatonCommonPrefix();
-                if (commonPrefix.length == 0)
-                    return numRows;
-                return estimateNumRowsWithPrefix(commonPrefix, predicate.validator, termsDistribution);
+                // All terms accepted by the automaton share its common byte prefix, so test the known terms of the
+                // range [prefix, nextOf(prefix)), or all of them without a common prefix.
+                byte[] prefix = predicate.getAutomatonCommonPrefix();
+                CompiledAutomaton automaton = predicate.getAutomaton();
+                long matchingRows = termsDistribution.estimateNumRowsMatching(prefixBound(prefix, predicate.validator, termsDistribution),
+                                                                              prefixBound(AutomatonQueries.prefixUpperBound(prefix), predicate.validator, termsDistribution),
+                                                                              term -> LikePatterns.accepts(automaton, version.onDiskFormat().decodeFromTrie(term, predicate.validator)));
+                // the search returns all the rows whose text isn't stored as a whole
+                int truncatedRows = V10SegmentMeta.truncatedRowsCount(componentMetadatas.getOptional(IndexComponentType.TERMS_DATA));
+                return truncatedRows == 0 ? matchingRows : Math.min(numRows, matchingRows + truncatedRows);
             }
             default:
                 throw new IllegalArgumentException("Unsupported expression: " + predicate);
@@ -530,10 +534,14 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
      */
     private long estimateNumRowsWithPrefix(byte[] prefix, AbstractType<?> validator, TermsDistribution termsDistribution)
     {
-        byte[] upperBytes = AutomatonQueries.prefixUpperBound(prefix);
-        var lower = asByteComparable(ByteBuffer.wrap(prefix), validator, termsDistribution);
-        var upper = upperBytes == null ? null : asByteComparable(ByteBuffer.wrap(upperBytes), validator, termsDistribution);
-        return termsDistribution.estimateNumRowsInRange(lower, true, upper, false);
+        return termsDistribution.estimateNumRowsInRange(prefixBound(prefix, validator, termsDistribution), true,
+                                                        prefixBound(AutomatonQueries.prefixUpperBound(prefix), validator, termsDistribution), false);
+    }
+
+    @Nullable
+    private ByteComparable prefixBound(@Nullable byte[] bound, AbstractType<?> validator, TermsDistribution termsDistribution)
+    {
+        return bound == null || bound.length == 0 ? null : asByteComparable(ByteBuffer.wrap(bound), validator, termsDistribution);
     }
 
     private ByteComparable asByteComparable(ByteBuffer value, AbstractType<?> type, TermsDistribution termsDistribution)
