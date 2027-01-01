@@ -23,6 +23,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
@@ -997,6 +998,96 @@ public class MultiColumnBM25Test extends SAITester
                                             .postingsDecodes
                                             .getSnapshot()
                                             .getMax()).isBetween(1L, 3000L);
+    }
+
+    /**
+     * The index of a memtable with positions doesn't give the scores, so the rows that match there are read, and only these.
+     */
+    @Test
+    public void testUnflushedRowsWithPositions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        disableCompaction();
+        for (String column : new String[]{ "title", "body" })
+            createIndex("CREATE CUSTOM INDEX ON %s(" + column + ") USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard', 'positions': 'true'}");
+        for (int k = 0; k < 1000; k++)
+        {
+            execute("INSERT INTO %s (k, title, body) VALUES (?, ?, ?)", k, "red" + " other".repeat(k < 10 ? k : 50), "blue" + " other".repeat(k < 10 ? k : 50));
+            if (k % 500 == 499)
+                flush();
+        }
+        awaitSharedRows();
+        String query = "SELECT k FROM %s ORDER BY (title, body) BM25 OF 'red blue' LIMIT 4";
+        assertRows(execute(query), row(0), row(1), row(2), row(3));
+
+        // the old versions of these neither come back nor take a place of the page
+        execute("UPDATE %s SET title = 'green' WHERE k = 0");
+        execute("DELETE FROM %s WHERE k = 1");
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'green', 'green') USING TTL 1");
+        execute("DELETE body FROM %s WHERE k = 3");
+        // one that is better with its new title, and a new one
+        execute("UPDATE %s SET title = 'red' WHERE k = 7");
+        execute("INSERT INTO %s (k, title, body) VALUES (1000, 'red', 'blue')");
+        Thread.sleep(2100);
+        beforeAndAfterFlush(() -> {
+            awaitSharedRows();
+            long before = rowsFetched();
+            assertRows(execute(query), row(1000), row(7), row(4), row(5));
+            assertThat(rowsFetched() - before).isLessThan(20);
+        });
+    }
+
+    /**
+     * The word of the query that is left is in the SSTable, and the other column in the memtable.
+     */
+    @Test
+    public void testUnflushedUpdateWithoutWordOfQuery() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        disableCompaction();
+        for (String column : new String[]{ "title", "body" })
+            createIndex("CREATE CUSTOM INDEX ON %s(" + column + ") USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard', 'positions': 'true'}");
+        for (int k = 0; k < 10; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'red', 'blue')", k);
+        flush();
+        execute("UPDATE %s SET title = 'green' WHERE k = 0");
+        execute("UPDATE %s SET body = 'green' WHERE k = 1");
+        beforeAndAfterFlush(() -> {
+            awaitSharedRows();
+            for (BM25Options.Type type : BM25Options.Type.values())
+                assertThat(execute("SELECT k FROM %s ORDER BY (title, body) BM25 OF 'red blue' LIMIT 100 WITH bm25_options = {'type': '" + type.name().toLowerCase(Locale.ROOT) + "', 'operator': 'OR'}").size()).isEqualTo(10);
+        });
+    }
+
+    @Test
+    public void testRowsReadForUnflushedRowsWithPositions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (p int, c int, title text, body text, cat int, PRIMARY KEY (p, c)) WITH allow_multi_column_bm25 = true");
+        disableCompaction();
+        for (String column : new String[]{ "title", "body" })
+            createIndex("CREATE CUSTOM INDEX ON %s(" + column + ") USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard', 'positions': 'true'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
+        for (int c = 0; c < 1000; c++)
+            execute("INSERT INTO %s (p, c, title, body, cat) VALUES (1, ?, ?, 'blue', 1)", c, c < 300 ? "red" : "red" + " other".repeat(c % 50 + 1));
+        flush();
+        // a filter with many rows of a partition that has one unflushed row
+        execute("INSERT INTO %s (p, c, title, body, cat) VALUES (1, 5000, 'green', 'green', 2)");
+        assertRowsRead(100, "SELECT c FROM %s WHERE cat = 1 ORDER BY (title, body) BM25 OF 'red blue' LIMIT 3 WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}");
+        // rows that still match, but worse than before
+        for (int c = 0; c < 300; c++)
+            execute("UPDATE %s SET title = ? WHERE p = 1 AND c = ?", "red" + " other".repeat(100), c);
+        assertRowsRead(350, "SELECT c FROM %s ORDER BY (title, body) BM25 OF 'red' LIMIT 3");
+        // rows that have only one of the words
+        for (int c = 0; c < 300; c++)
+            execute("INSERT INTO %s (p, c, title, body) VALUES (2, ?, 'yellow', ?)", c, c < 3 ? "purple" : "other");
+        assertRowsRead(50, "SELECT c FROM %s ORDER BY (title, body) BM25 OF 'yellow purple' LIMIT 3 WITH bm25_options = {'operator': 'AND'}");
+    }
+
+    private void assertRowsRead(int lessThan, String query)
+    {
+        long before = rowsFetched();
+        assertThat(execute(query).size()).isEqualTo(3);
+        assertThat(rowsFetched() - before).as(query).isLessThan(lessThan);
     }
 
     @Test
