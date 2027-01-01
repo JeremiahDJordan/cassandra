@@ -70,17 +70,19 @@ public final class SharedWalk
 
     private final List<Part> parts;
     private final SearchLimit limit;
+    private final boolean isOnWords;
     private final AtomicInteger next = new AtomicInteger();
     private final AtomicLong spent = new AtomicLong();
-    /** Whether nobody needs the other walks, as the search has failed. */
+    /** Whether nobody needs the other walks, as the search has failed or its words take too much. */
     private volatile boolean isStopped;
     private int helpers;
     private boolean isOver;
 
-    private SharedWalk(List<Part> parts, SearchLimit limit)
+    private SharedWalk(List<Part> parts, SearchLimit limit, boolean isOnWords)
     {
         this.parts = parts;
         this.limit = limit;
+        this.isOnWords = isOnWords;
     }
 
     /**
@@ -88,6 +90,19 @@ public final class SharedWalk
      * @param limit that several threads can use
      */
     public static void start(List<? extends Part> all, SearchLimit limit) throws IOException
+    {
+        start(all, limit, false);
+    }
+
+    /**
+     * The same for the statistics of words, which have a {@link SearchLimit#spendOnWords limit of their own}.
+     */
+    static void startOnWords(List<? extends Part> all, SearchLimit limit) throws IOException
+    {
+        start(all, limit, true);
+    }
+
+    private static void start(List<? extends Part> all, SearchLimit limit, boolean isOnWords) throws IOException
     {
         List<Part> parts = new ArrayList<>(all.size());
         for (Part part : all)
@@ -97,7 +112,7 @@ public final class SharedWalk
         }
         // the search does a single one itself
         if (parts.size() > 1)
-            new SharedWalk(parts, limit).run();
+            new SharedWalk(parts, limit, isOnWords).run();
     }
 
     private void run() throws IOException
@@ -134,7 +149,7 @@ public final class SharedWalk
         finally
         {
             end();
-            limit.giveBack(spent.get(), 0, 0, 0);
+            limit.giveBack(spent.get(), isOnWords ? spent.get() : 0, 0, 0);
         }
     }
 
@@ -148,7 +163,10 @@ public final class SharedWalk
             return false;
         parts.get(i).walk(steps -> {
             spent.addAndGet(steps);
-            limit.spend(steps);
+            if (!isOnWords)
+                limit.spend(steps);
+            else if (!limit.spendOnWords(steps, 0))
+                isStopped = true;
             if (isStopped || isWanted.getAsBoolean())
                 throw Left.instance;
         });
