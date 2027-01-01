@@ -286,9 +286,6 @@ final class RegexAutomaton
      */
     private static Automaton repeat(Automaton automaton, int min, int max)
     {
-        if (min > max)
-            throw new IllegalArgumentException("REGEX repetition has a minimum of " + min + " and a maximum of " + max);
-
         checkRepetition(automaton, Math.max(1, max));
         if (acceptsEmpty(automaton))
             min = 0;

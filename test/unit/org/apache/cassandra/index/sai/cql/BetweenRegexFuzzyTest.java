@@ -225,7 +225,7 @@ public class BetweenRegexFuzzyTest extends SAITester
             for (String pattern : new String[]{ "[z-a]", "[z-ab]", "[z-a]|b", "[^z-ab]" })
                 assertInvalidMessage("invalid range", query, pattern);
             assertInvalidMessage("expected ']'", query, "[abc");
-            assertInvalidMessage("REGEX repetition has a minimum of 3 and a maximum of 2", query, "a{3,2}");
+            assertInvalidMessage("invalid repetition range", query, "a{3,2}");
             for (String pattern : new String[]{ "(?:ab)+", "(?i)abc", "a(?=b)", "[]a](?!b)", "\"[\"(?<!b)",
                                                 "[\uD83D\uDE00-\uD83D\uDE4F-](?i)a" })
                 assertInvalidMessage("REGEX doesn't support (? groups", query, pattern);

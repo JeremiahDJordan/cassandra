@@ -1606,6 +1606,16 @@ Upgrading
     - nodetool import refuses a source directory that is the data directory of a table of the node. From the directory
       of another table, it took the live SSTables of that table. Import from a copy of a snapshot or a backup instead.
       To load new SSTables from the data directory of the table itself, use nodetool refresh.
+    - Lucene is upgraded from 9.8.0 to 9.12.3. In the index_analyzer or query_analyzer of an SAI index, the htmlStrip
+      char filter and the uax29URLEmail tokenizer split some texts into other words: htmlStrip removes tags with a '<'
+      or '>' inside an attribute value, such as <a title="a > b">, which it left in the text in part, and uax29URLEmail
+      no longer takes some addresses in 39 discontinued top-level domains, such as .cbs or .xfinity, for web and email
+      addresses. Queries for such texts can return other rows than before, also if only the query_analyzer has one of
+      them; a rebuild doesn't change that. If an index with one of them in its index_analyzer holds such texts, queries
+      can miss rows until it is rebuilt. Run nodetool rebuild_index <keyspace> <table> <index> on every node once all
+      nodes are upgraded, and again if the nodes are rolled back.
+    - The wordDelimiterGraph filter of SAI analyzers has a new option, ignoreKeywords. Nodes of earlier releases refuse
+      an index with it, so use it only once all nodes are upgraded and won't be rolled back.
     - Queries with OR over static columns, or over static and regular columns together, now return the right rows:
       before, they could miss rows or return extra ones. Queries with OR over regular or clustering columns no longer
       return the static row of a partition none of whose rows match, which they did when the partition had deleted
