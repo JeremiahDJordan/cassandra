@@ -345,6 +345,12 @@ public final class PageLimit implements SearchLimit
     }
 
     @Override
+    public void shareWork(SharedWork work)
+    {
+        NodeSearches.instance.shareWork(work);
+    }
+
+    @Override
     public int maxOpenLists()
     {
         return Math.min(maxOpenLists, SearchLimit.super.maxOpenLists());

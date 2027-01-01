@@ -15,6 +15,8 @@
  */
 package org.apache.cassandra.index.json.text;
 
+import java.util.function.BooleanSupplier;
+
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.ReadExecutionController;
@@ -116,6 +118,33 @@ public interface SearchLimit
      */
     default void giveBack(long steps, long stepsOnWords, long stepsOnCounts, long matching)
     {
+    }
+
+    /**
+     * A part of the work of a search, which several threads can do at the same time.
+     */
+    interface SharedWork
+    {
+        /**
+         * @param isWanted whether a search waits for the thread, so that the part should be left
+         * @return false if there is no other part
+         */
+        boolean next(BooleanSupplier isWanted);
+    }
+
+    /**
+     * Lets threads that no search of the node needs take part in some work. They can begin later, or not at all.
+     */
+    default void shareWork(SharedWork work)
+    {
+    }
+
+    /**
+     * @return the same for the threads of {@link #shareWork}, which only look at what they can see
+     */
+    default SearchLimit ofHelpers()
+    {
+        return this;
     }
 
     /**
@@ -235,6 +264,19 @@ public interface SearchLimit
             {
                 check.run();
                 return limit.spendOnCounts(steps);
+            }
+
+            @Override
+            public void shareWork(SharedWork work)
+            {
+                limit.shareWork(work);
+            }
+
+            /** The check is made by the thread of the search, which tells the others. */
+            @Override
+            public SearchLimit ofHelpers()
+            {
+                return limit.ofHelpers();
             }
         };
     }

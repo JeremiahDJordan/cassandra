@@ -21,6 +21,7 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -151,6 +152,48 @@ public class NodeSearchesTest extends JsonCQLTester
         }
         finally
         {
+            executor.shutdownNow();
+        }
+    }
+
+    /**
+     * Work of a search is only done on places that are free, and no longer when another search waits for one.
+     */
+    @Test
+    public void testSharedWork() throws Exception
+    {
+        ExecutorPlus executor = executorFactory().localAware().pooled("NodeSearchesTest", 3);
+        CountDownLatch isEnded = new CountDownLatch(1);
+        CountDownLatch isHelped = new CountDownLatch(1);
+        CountDownLatch goesOn = new CountDownLatch(1);
+        try
+        {
+            NodeSearches searches = new NodeSearches(executor);
+            Future<String> first = submit(searches, 1, () -> await(isEnded));
+            AtomicInteger parts = new AtomicInteger();
+            searches.shareWork(isWanted -> {
+                parts.incrementAndGet();
+                isHelped.countDown();
+                await(goesOn);
+                return true;
+            });
+            await(isHelped);
+            Future<String> second = submit(searches, 2, () -> await(isEnded));
+            Future<String> third = submit(searches, 3, () -> "found");
+            searches.shareWork(isWanted -> {
+                throw new AssertionError("no place is free");
+            });
+            goesOn.countDown();
+            assertThat(third.get(1, TimeUnit.MINUTES)).isEqualTo("found");
+            assertThat(parts).hasValue(1);
+            isEnded.countDown();
+            assertThat(first.get(1, TimeUnit.MINUTES)).isEqualTo("found");
+            assertThat(second.get(1, TimeUnit.MINUTES)).isEqualTo("found");
+        }
+        finally
+        {
+            isEnded.countDown();
+            goesOn.countDown();
             executor.shutdownNow();
         }
     }
