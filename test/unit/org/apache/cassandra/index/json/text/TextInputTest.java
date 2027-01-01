@@ -1261,8 +1261,7 @@ public class TextInputTest
     }
 
     /**
-     * Partial dense paths use {@link TextLengths.PathLengths}, sparse paths share unified row decoding and search
-     * across search readers and merge iterators, and releasing readers drops all chunk cache references.
+     * Sparse paths share unified row decoding and search across search readers and merge iterators, and releasing readers drops all chunk cache references.
      */
     @Test
     public void testPartialAndSparseLengths() throws Exception
@@ -1314,19 +1313,6 @@ public class TextInputTest
         try (TextSegment segment = TextSegment.open(files, paths))
         {
             TextReader reader = segment.reader(rows, unlimited, 0);
-            try (TextInput.Chunks chunks = TextInput.chunksOfSearch())
-            {
-                TextLengths.PathLengths denseBulk = reader.pathLengths(0);
-                assertThat(denseBulk).isNotNull();
-                assertThat(reader.pathLengths(1)).isNull();
-                assertThat(reader.pathLengths(2)).isNull();
-
-                for (int row = 0; row < rows; row++)
-                    assertThat(denseBulk.of(row)).as("dense90 row %d", row).isEqualTo(expected[0][row]);
-            }
-            cache.clear();
-            assertThat(BufferPools.forChunkCache().usedSizeInBytes()).as("denseBulk after chunks close").isZero();
-
             // Ascending full scan and mixed-stride lookups via Reader (with chunk release check)
             for (int p = 0; p < 3; p++)
             {

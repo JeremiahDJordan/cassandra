@@ -46,8 +46,6 @@ final class TextSearch implements RankedSegment
     /** Of these rows so many are looked at together. The first ones are fewer, so that a score that is good enough is soon known. */
     static final int CHUNK = 1 << 16;
     private static final int FIRST_CHUNK = 1 << 10;
-    /** For a term in more rows the lengths of rows beside each other are read together. */
-    private static final int ROWS_FOR_ONE_OF_FREQUENT_TERM = 32;
     /** A longer list has blocks with their best scores. */
     private static final int ENTRIES_OF_SHORT_LIST = Bp128.BLOCK_SIZE;
     private static final int MAX_ENTRIES_OF_SHORT_LISTS = 1 << 16;
@@ -910,15 +908,14 @@ final class TextSearch implements RankedSegment
     private void searchWindows(int first, int end, @Nullable RowFilter filter, boolean asksFirst, List<FoundField> fields,
                                TextReader reader, Map<Long, float[]> computed, BestRows best) throws IOException
     {
-        TextLengths.PathLengths[] lengths = new TextLengths.PathLengths[segment.pathCount()];
         List<WindowScorer.Field> open = new ArrayList<>(fields.size());
         for (FoundField field : fields)
-            open.add(new WindowScorer.Field(openWords(first, end, asksFirst, field.words, lengths, reader, computed), field.isAll, field.minWords));
+            open.add(new WindowScorer.Field(openWords(first, end, asksFirst, field.words, reader, computed), field.isAll, field.minWords));
         new WindowScorer(open, ranked.shareOfOtherPaths(), filter, asksFirst, best, reader, arrays, end - first).search(first, end);
     }
 
-    private List<WindowScorer.OpenWord> openWords(int first, int end, boolean asksFirst, List<List<FoundTerm>> words,
-                                                  TextLengths.PathLengths[] lengths, TextReader reader, Map<Long, float[]> computed) throws IOException
+    private List<WindowScorer.OpenWord> openWords(int first, int end, boolean asksFirst, List<List<FoundTerm>> words, TextReader reader,
+                                                  Map<Long, float[]> computed) throws IOException
     {
         List<WindowScorer.OpenWord> open = new ArrayList<>(words.size());
         for (List<FoundTerm> word : words)
@@ -937,15 +934,7 @@ final class TextSearch implements RankedSegment
                     addEntries(found, first, end, shortLists, lengthsOfShort[path], reader);
                     continue;
                 }
-                boolean isFrequent = found.entry.docFreq >= segment.rows() / ROWS_FOR_ONE_OF_FREQUENT_TERM;
-                if (isFrequent && lengths[path] == null)
-                    lengths[path] = reader.pathLengths(path);
-                TextLengths.PathLengths ofPath = isFrequent ? lengths[path] : null;
-                terms.add(new WindowScorer.OpenTerm(ranked, path, found.weight,
-                                                    reader.entries(found.entry),
-                                                    ofPath != null ? null : reader.lengths(path),
-                                                    ofPath, found.entry.docFreq,
-                                                    computed, reader));
+                terms.add(new WindowScorer.OpenTerm(ranked, path, found.weight, reader.entries(found.entry), reader.lengths(path), found.entry.docFreq, computed, reader));
             }
             for (TextLengths.Reader ofPath : lengthsOfShort)
                 release(ofPath);

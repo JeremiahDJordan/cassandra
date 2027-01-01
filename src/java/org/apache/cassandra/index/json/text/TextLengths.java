@@ -196,16 +196,6 @@ final class TextLengths implements Closeable
         return new SparseReader(input.clone(), meta.kind == KIND_SPARSE ? input.clone() : null, meta);
     }
 
-    /**
-     * @return a 512-byte buffered reader for dense 1-byte lengths, else {@code null}
-     */
-    @Nullable
-    PathLengths pathLengths(int path)
-    {
-        PathMeta meta = metas[path];
-        return meta.kind == KIND_DENSE ? new PathLengths(input.clone(), meta.start, rowCount) : null;
-    }
-
     RowText.RowLengths rowLengths(int path)
     {
         Reader r = reader(path);
@@ -275,40 +265,6 @@ final class TextLengths implements Closeable
             return new DenseSourceLengths(input.clone(), meta.start, rowCount);
         }
         return new SparseSourceLengths(input.clone(), meta.kind == KIND_SPARSE ? input.clone() : null, meta);
-    }
-
-    /**
-     * Reads 512 contiguous 1-byte lengths at once for a dense path.
-     */
-    static final class PathLengths
-    {
-        private static final int ROWS = 1 << 9;
-
-        private final IndexInput input;
-        private final long start;
-        private final int rowCount;
-        private final byte[] read = new byte[ROWS];
-        private int first = -1;
-
-        private PathLengths(IndexInput input, long start, int rowCount)
-        {
-            this.input = input;
-            this.start = start;
-            this.rowCount = rowCount;
-        }
-
-        byte of(int row) throws IOException
-        {
-            int wanted = row & -ROWS;
-            if (wanted != first)
-            {
-                first = -1;
-                input.seek(start + wanted);
-                input.readBytes(read, 0, Math.min(ROWS, rowCount - wanted));
-                first = wanted;
-            }
-            return read[row - wanted];
-        }
     }
 
     private static final class DenseReader implements Reader
