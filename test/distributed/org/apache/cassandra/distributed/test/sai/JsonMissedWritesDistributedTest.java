@@ -57,11 +57,11 @@ import org.apache.cassandra.index.json.RandomTextTable;
 import org.apache.cassandra.index.json.RandomTextTable.Query;
 import org.apache.cassandra.index.json.ScanningJsonIndex;
 import org.apache.cassandra.index.json.TextModel;
-import org.apache.cassandra.index.json.search.SearchScoresTest;
 import org.apache.cassandra.index.sai.json.JsonIndex;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.reads.sorted.SearchScoresTest;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;

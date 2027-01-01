@@ -77,6 +77,8 @@ final class SortedReadRequests
         private SortedReadResponse response;
         @Nullable
         private RequestFailureReason failure;
+        private final long startedAtNanos = preciseTime.now();
+        private long elapsedNanos;
         /** For a local search that waits for its slots. */
         private Runnable endWait = () -> {};
 
@@ -95,6 +97,14 @@ final class SortedReadRequests
             return response;
         }
 
+        /**
+         * @return how long the answer has taken
+         */
+        long elapsedNanos()
+        {
+            return elapsedNanos;
+        }
+
         @Nullable
         RequestFailureReason failure()
         {
@@ -109,6 +119,7 @@ final class SortedReadRequests
             failure = WarningContext.isSupported(params.keySet()) ? warnings.updateCounters(params, node) : null;
             if (failure == null)
                 response = (SortedReadResponse) message.payload;
+            elapsedNanos = preciseTime.now() - startedAtNanos;
             answers.add(this);
         }
 
@@ -116,6 +127,7 @@ final class SortedReadRequests
         public void onFailure(InetAddressAndPort from, RequestFailureReason reason)
         {
             failure = reason;
+            elapsedNanos = preciseTime.now() - startedAtNanos;
             answers.add(this);
         }
 

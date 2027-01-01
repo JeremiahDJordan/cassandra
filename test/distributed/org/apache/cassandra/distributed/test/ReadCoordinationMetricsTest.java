@@ -23,11 +23,13 @@ import java.net.InetAddress;
 import org.junit.Assert;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IIsolatedExecutor;
 import org.apache.cassandra.distributed.impl.DistributedTestSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.ReplicaCollection;
 import org.apache.cassandra.metrics.ReadCoordinationMetrics;
 import org.apache.cassandra.service.reads.AbstractReadExecutor;
 
@@ -111,7 +113,7 @@ public class ReadCoordinationMetricsTest extends TestBaseImpl
             // remaining in the list of candidates.
             InetAddress address2 = cluster.get(2).broadcastAddress().getAddress();
             cluster.get(1).acceptsOnInstance((IIsolatedExecutor.SerializableConsumer<InetAddress>) (ks) -> {
-                DistributedTestSnitch.sortByProximityAddressOverride = InetAddressAndPort.getByAddress(ks);
+                DatabaseDescriptor.setEndpointSnitch(new SortedByAnotherNode(InetAddressAndPort.getByAddress(ks)));
             }).accept(address2);
 
             for (int i = 0; i < NUM_ROWS; i++)
@@ -124,6 +126,22 @@ public class ReadCoordinationMetricsTest extends TestBaseImpl
 
             preferredOtherReplicas1 = countPreferredOtherReplicas(cluster.get(1)) - preferredOtherReplicas1;
             Assert.assertEquals(NUM_ROWS, preferredOtherReplicas1);
+        }
+    }
+
+    private static class SortedByAnotherNode extends DistributedTestSnitch
+    {
+        private final InetAddressAndPort node;
+
+        private SortedByAnotherNode(InetAddressAndPort node)
+        {
+            this.node = node;
+        }
+
+        @Override
+        public <C extends ReplicaCollection<? extends C>> C sortedByProximity(InetAddressAndPort address, C unsortedAddress)
+        {
+            return super.sortedByProximity(node, unsortedAddress);
         }
     }
 }

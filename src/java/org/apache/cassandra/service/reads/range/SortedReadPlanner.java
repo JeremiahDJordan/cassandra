@@ -20,6 +20,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -34,16 +35,19 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.locator.IEndpointSnitch;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.ProximitySorter;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.RingReplicas;
+import org.apache.cassandra.service.reads.sorted.SearchScores;
 import org.apache.cassandra.service.reads.sorted.SortedReadPlan;
 
 /**
- * Chooses the replicas for a sorted read of the whole ring. To search all token ranges of a node costs hardly more than to
+ * Chooses the replicas for a sorted read. To search all token ranges of a node costs hardly more than to
  * search some, so a few nodes are asked for as much as they have. For this all ranges take their replicas in one order of
  * the nodes: the nearest rack first, and then rack by rack. If each rack has a replica of every range, these are whole racks.
  */
@@ -53,7 +57,8 @@ final class SortedReadPlanner
     {
         private final List<Integer> nodes = new ArrayList<>();
         private int proximity = Integer.MAX_VALUE;
-        private boolean hasSlowNode;
+        /** Of its slowest node, 0 if none is slow. */
+        private double slowness;
     }
 
     private SortedReadPlanner()
@@ -119,6 +124,37 @@ final class SortedReadPlanner
         return new SortedReadPlan(keyspace, strategy, ringVersion, ranges, candidates);
     }
 
+    /**
+     * @return in which order the plans take their replicas, {@code null} if each datacenter has its own quorum
+     */
+    @Nullable
+    static Comparator<Replica> order(List<ReplicaPlan.ForRangeRead> plans, Index.QueryPlan indexQueryPlan)
+    {
+        ReplicaPlan.ForRangeRead first = plans.get(0);
+        if (first.consistencyLevel() == ConsistencyLevel.EACH_QUORUM)
+            return null;
+        Map<InetAddressAndPort, Replica> nodesByEndpoint = new LinkedHashMap<>();
+        for (ReplicaPlan.ForRangeRead plan : plans)
+        {
+            for (Replica replica : plan.readCandidates())
+                nodesByEndpoint.putIfAbsent(replica.endpoint(), replica);
+        }
+        List<Replica> nodes = new ArrayList<>(nodesByEndpoint.values());
+        ProximitySorter proximity = ProximitySorter.create(DatabaseDescriptor.getEndpointSnitch(), nodes);
+        if (proximity == null)
+        {
+            Map<InetAddressAndPort, Double> scores = new HashMap<>();
+            return SearchScores.byScore(nodes, replica -> scores.computeIfAbsent(replica.endpoint(), SearchScores.instance::of));
+        }
+
+        byte[] states = FullRangeContacts.states(nodes, indexQueryPlan, first.keyspace(), first.consistencyLevel());
+        int[] places = places(nodes, states, proximity, first.contacts().size());
+        Map<InetAddressAndPort, Integer> placesByEndpoint = new HashMap<>();
+        for (int node = 0; node < places.length; node++)
+            placesByEndpoint.put(nodes.get(node).endpoint(), places[node]);
+        return Comparator.comparingInt(replica -> placesByEndpoint.get(replica.endpoint()));
+    }
+
     private static List<Integer> sorted(int[] replicas, int count, int[] places)
     {
         Integer[] sorted = new Integer[count];
@@ -134,6 +170,32 @@ final class SortedReadPlanner
     }
 
     /**
+     * @return 0 for a node that isn't slow, and the more the slower it was for the searches of this coordinator. 1 if it is only slow for the snitch
+     */
+    private static double[] slowness(List<Replica> nodes, byte[] states, ProximitySorter proximity)
+    {
+        boolean[] areSlow = proximity.slowNodes(node -> states[node] != FullRangeContacts.UNUSABLE);
+        double[] scores = new double[states.length];
+        double best = Double.MAX_VALUE;
+        for (int node = 0; node < scores.length; node++)
+        {
+            if (states[node] == FullRangeContacts.UNUSABLE)
+                continue;
+            scores[node] = SearchScores.instance.of(nodes.get(node).endpoint());
+            best = Math.min(best, scores[node]);
+        }
+        double[] slowness = new double[scores.length];
+        for (int node = 0; node < scores.length; node++)
+        {
+            if (scores[node] > best * (1 + DatabaseDescriptor.getDynamicBadnessThreshold()))
+                slowness[node] = scores[node];
+            else if (areSlow[node])
+                slowness[node] = 1;
+        }
+        return slowness;
+    }
+
+    /**
      * A rack with a slow node comes after the others. If too few racks are left then, only the slow nodes do.
      *
      * @return the place of each node in the order of all
@@ -143,7 +205,7 @@ final class SortedReadPlanner
         // the racks that are equally near are first equally often, whatever the reads in between
         int turn = ThreadLocalRandom.current().nextInt(Integer.MAX_VALUE);
         IEndpointSnitch snitch = DatabaseDescriptor.getEndpointSnitch();
-        boolean[] isSlow = proximity.slowNodes(node -> states[node] != FullRangeContacts.UNUSABLE);
+        double[] slowness = slowness(nodes, states, proximity);
         Map<String, Rack> racks = new TreeMap<>();
         for (int node = 0; node < states.length; node++)
         {
@@ -153,14 +215,14 @@ final class SortedReadPlanner
             Rack rack = racks.computeIfAbsent(snitch.getDatacenter(endpoint) + ':' + snitch.getRack(endpoint), name -> new Rack());
             rack.nodes.add(node);
             rack.proximity = Math.min(rack.proximity, proximity.rank(node));
-            rack.hasSlowNode |= isSlow[node];
+            rack.slowness = Math.max(rack.slowness, slowness[node]);
         }
 
         int withoutSlowNode = 0;
         for (Rack rack : racks.values())
-            withoutSlowNode += rack.hasSlowNode ? 0 : 1;
+            withoutSlowNode += rack.slowness > 0 ? 0 : 1;
         boolean skipsRacks = withoutSlowNode >= contacts;
-        Comparator<Rack> order = Comparator.comparing((Rack rack) -> skipsRacks && rack.hasSlowNode).thenComparing(rack -> rack.proximity);
+        Comparator<Rack> order = Comparator.comparingDouble((Rack rack) -> skipsRacks ? rack.slowness : 0).thenComparing(rack -> rack.proximity);
         List<Rack> ordered = new ArrayList<>(racks.values());
         ordered.sort(order);
         for (int first = 0; first < ordered.size();)
@@ -180,7 +242,7 @@ final class SortedReadPlanner
             rack.nodes.sort(Comparator.comparingInt(proximity::rank));
             sorted.addAll(rack.nodes);
         }
-        sorted.sort(Comparator.comparing((Integer node) -> states[node] == FullRangeContacts.LAST_CHOICE).thenComparing(node -> !skipsRacks && isSlow[node]));
+        sorted.sort(Comparator.comparing((Integer node) -> states[node] == FullRangeContacts.LAST_CHOICE).thenComparing(node -> skipsRacks ? 0 : slowness[node]));
 
         int[] places = new int[states.length];
         for (int place = 0; place < sorted.size(); place++)
