@@ -63,6 +63,7 @@ import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.UnavailableException;
+import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
@@ -105,34 +106,55 @@ public final class SortedRead
                                                                               RequestFailureReason.READ_TOO_MANY_INDEXES,
                                                                               RequestFailureReason.INDEX_SEARCH_TOO_EXPENSIVE);
 
+    /** What the page knows of a token range once one of its rows was listed. */
+    private static final class Progress
+    {
+        private final Map<RowKey, Candidate> candidates = new HashMap<>();
+        /** The keys that were decided on, which happens once in a page. */
+        private final Set<RowKey> judged = new HashSet<>();
+        /** The rows that were read by key because a replica hadn't listed them. */
+        private int differences;
+        /** How often a replica had another row than the reconciled one. */
+        private final Map<InetAddressAndPort, Integer> behind = new HashMap<>();
+    }
+
     /** A token range or a named partition, with the replicas that answer for it. They come from the plan alone, as the ring can change during the read. */
     private static final class TokenRange
     {
         /** In the order of the ring. */
         private final int position;
-        private ReplicaPlan.ForRangeRead plan;
-        private final Set<InetAddressAndPort> contacted = new HashSet<>();
-        /** One for each contact of the plan, in the same order. The first one sends the rows with its hits, as it is the nearest. */
-        private final List<NodeList> lists = new ArrayList<>();
-        private final Map<RowKey, Candidate> candidates = new HashMap<>();
-        /** The keys that were decided on, which happens once in a page. */
-        private final Set<RowKey> judged = new HashSet<>();
-        /** The rows that were read by key because a replica hadn't listed them, since the range was started. */
-        private int differences;
-        /** How often a replica had another row than the reconciled one. */
-        private final Map<InetAddressAndPort, Integer> behind = new HashMap<>();
+        private final SortedReadPlan.Range plan;
+        /** In the order of the plan, and then those that took the place of others. */
+        private List<Replica> contacts;
+        /** How many of the candidates of the plan were asked. */
+        private int contacted;
+        /** One for each contact, in the same order. The first one sends the rows with its hits, as it is the nearest. */
+        private final List<NodeList> lists;
+        /** {@code null} until a row was listed, as most of the ranges of a large ring have none in the page. */
+        @Nullable
+        private Progress progress;
         /** The bytes of its rows, which the page gets back if the range is read again. */
         private long rowBytes;
 
-        private TokenRange(int position, ReplicaPlan.ForRangeRead plan)
+        private TokenRange(int position, SortedReadPlan.Range plan)
         {
             this.position = position;
             this.plan = plan;
+            this.contacted = plan.replicas.contacts;
+            this.contacts = plan.replicas.candidates.subList(0, contacted);
+            this.lists = new ArrayList<>(contacted);
+        }
+
+        private Progress progress()
+        {
+            if (progress == null)
+                progress = new Progress();
+            return progress;
         }
 
         private boolean isReadingRows()
         {
-            for (Candidate candidate : candidates.values())
+            for (Candidate candidate : progress().candidates.values())
             {
                 if (candidate.isRead)
                     return true;
@@ -142,7 +164,7 @@ public final class SortedRead
 
         private AbstractBounds<PartitionPosition> bounds()
         {
-            return plan.range();
+            return plan.bounds;
         }
     }
 
@@ -268,7 +290,7 @@ public final class SortedRead
     private final RowFilter filter;
     /** Whether each range is a partition that the query names. */
     private final boolean areNamed;
-    private final long ringVersion;
+    private final SortedReadPlan plan;
     @Nullable
     private final SortedPlace start;
     private final int limit;
@@ -296,28 +318,26 @@ public final class SortedRead
 
     /**
      * @param query a read of token ranges, or that of one of the partitions if the query names them
-     * @param plans in the order of the ring, each with a token range or a named partition
-     * @param ringVersion that of the ring before the plans were made
      * @param start the place of the last row of the page before, {@code null} for the first page
      * @param limit the rows of the page
      */
-    public SortedRead(ReadCommand query, List<ReplicaPlan.ForRangeRead> plans, long ringVersion, @Nullable SortedPlace start, int limit, ConsistencyLevel consistency,
+    public SortedRead(ReadCommand query, SortedReadPlan plan, @Nullable SortedPlace start, int limit, ConsistencyLevel consistency,
                       Dispatcher.RequestTime requestTime, QueryInfoTracker.ReadTracker readTracker)
     {
         this.query = query;
         this.order = query.indexQueryPlan().sortedOrder();
         this.filter = query.rowFilter().withoutOrderingExpressions();
         this.areNamed = query instanceof SinglePartitionReadCommand;
-        this.ringVersion = ringVersion;
+        this.plan = plan;
         this.start = start;
         this.limit = limit;
         this.consistency = consistency;
         this.requestTime = requestTime;
         this.readTracker = readTracker;
         this.requests = new SortedReadRequests(query, requestTime, requestTime.computeDeadline(query.getTimeout(NANOSECONDS)));
-        this.digestVersion = digestVersion(plans);
-        for (ReplicaPlan.ForRangeRead plan : plans)
-            ranges.add(new TokenRange(ranges.size(), plan));
+        this.digestVersion = digestVersion(plan);
+        for (SortedReadPlan.Range range : plan.ranges)
+            ranges.add(new TokenRange(ranges.size(), range));
         startLists(ranges);
     }
 
@@ -364,8 +384,7 @@ public final class SortedRead
     private void checkReplicas()
     {
         TokenMetadata ring = StorageService.instance.getTokenMetadata();
-        ReplicaPlan.ForRangeRead plan = ranges.get(0).plan;
-        if (ring.getRingVersion() == ringVersion && plan.keyspace().getReplicationStrategy() == plan.replicationStrategy())
+        if (ring.getRingVersion() == plan.ringVersion && plan.keyspace.getReplicationStrategy() == plan.replicationStrategy)
             return;
 
         List<Token> ends = ring.sortedTokens();
@@ -388,7 +407,7 @@ public final class SortedRead
 
     private void checkReplicas(TokenRange range, Token token)
     {
-        EndpointsForToken replicas = range.plan.keyspace().getReplicationStrategy().getNaturalReplicasForToken(token);
+        EndpointsForToken replicas = plan.keyspace.getReplicationStrategy().getNaturalReplicasForToken(token);
         int remaining = 0;
         for (NodeList list : range.lists)
             remaining += replicas.endpoints().contains(list.node) ? 1 : 0;
@@ -408,12 +427,11 @@ public final class SortedRead
         for (TokenRange range : inRing)
         {
             range.lists.clear();
-            for (InetAddressAndPort node : range.plan.contacts().endpointList())
+            for (Replica contact : range.contacts)
             {
-                NodeList list = byNode.computeIfAbsent(node, NodeList::new);
+                NodeList list = byNode.computeIfAbsent(contact.endpoint(), NodeList::new);
                 list.add(range);
                 range.lists.add(list);
-                range.contacted.add(node);
             }
         }
         lists.addAll(byNode.values());
@@ -468,14 +486,14 @@ public final class SortedRead
 
             if (candidate.isMissing())
             {
-                if (candidate.range.differences >= maxDifferences)
+                if (candidate.range.progress().differences >= maxDifferences)
                 {
                     // the rows that are being read tell which replica to replace
                     if (certain.isEmpty() && reads.isEmpty() && !candidate.range.isReadingRows())
                         tooDifferent = candidate.range;
                     break;
                 }
-                candidate.range.differences++;
+                candidate.range.progress().differences++;
             }
             candidate.isRead = true;
             if (!candidate.isCertain())
@@ -536,8 +554,8 @@ public final class SortedRead
     private void put(Candidate candidate, @Nullable SortedPlace place, @Nullable FilteredPartition row)
     {
         candidates.remove(candidate.place);
-        candidate.range.candidates.remove(candidate.key);
-        candidate.range.judged.add(candidate.key);
+        candidate.range.progress().candidates.remove(candidate.key);
+        candidate.range.progress().judged.add(candidate.key);
         if (row != null && place != null && (start == null || PLACES.compare(place, start) > 0))
             results.put(place, new Result(candidate.range, row));
     }
@@ -639,14 +657,11 @@ public final class SortedRead
      * New nodes know how to make older digests, but not the other way round. All digests of a page are compared with each
      * other, so they have the version of the earliest replica that can be asked.
      */
-    private static int digestVersion(List<ReplicaPlan.ForRangeRead> plans)
+    private static int digestVersion(SortedReadPlan plan)
     {
         int version = MessagingService.current_version;
-        for (ReplicaPlan.ForRangeRead plan : plans)
-        {
-            for (Replica replica : plan.readCandidates())
-                version = Math.min(version, MessagingService.instance().versions.get(replica.endpoint()));
-        }
+        for (InetAddressAndPort node : plan.candidates)
+            version = Math.min(version, MessagingService.instance().versions.get(node));
         return version;
     }
 
@@ -747,16 +762,16 @@ public final class SortedRead
         for (SortedReadResponse.Hit hit : response.hits)
         {
             TokenRange range = list.rangeOf(hit.place.key.partitionKey);
-            if (range == null || range.judged.contains(hit.place.key))
+            if (range == null || range.progress().judged.contains(hit.place.key))
                 continue;
             if (hit.row != null)
                 countRow(range, list.node, hit.row);
 
-            Candidate candidate = range.candidates.get(hit.place.key);
+            Candidate candidate = range.progress().candidates.get(hit.place.key);
             if (candidate == null)
             {
                 candidate = new Candidate(range, hit.place);
-                range.candidates.put(candidate.key, candidate);
+                range.progress().candidates.put(candidate.key, candidate);
                 candidates.put(candidate.place, candidate);
             }
             else if (PLACES.compare(hit.place, candidate.place) < 0)
@@ -806,7 +821,7 @@ public final class SortedRead
      */
     private static boolean isReadFrom(Candidate candidate, InetAddressAndPort node)
     {
-        return positionOf(candidate.range, node) >= 0 && candidate.range.candidates.get(candidate.key) == candidate;
+        return positionOf(candidate.range, node) >= 0 && candidate.range.progress().candidates.get(candidate.key) == candidate;
     }
 
     private static int positionOf(TokenRange range, InetAddressAndPort node)
@@ -855,10 +870,8 @@ public final class SortedRead
         List<ReadRepair<EndpointsForToken, ReplicaPlan.ForTokenRead>> repairs = new ArrayList<>(complete.size());
         for (Candidate candidate : complete)
         {
-            ReplicaPlan.ForRangeRead plan = candidate.range.plan;
-            EndpointsForToken replicas = replicasOf(plan, candidate.key.partitionKey.getToken());
-            ReplicaPlan.SharedForTokenRead tokenPlan = ReplicaPlan.shared(new ReplicaPlan.ForTokenRead(plan.keyspace(), plan.replicationStrategy(),
-                                                                                                       consistency, replicas, replicas));
+            EndpointsForToken replicas = EndpointsForToken.copyOf(candidate.key.partitionKey.getToken(), withWholeRing(candidate.range.contacts));
+            ReplicaPlan.SharedForTokenRead tokenPlan = ReplicaPlan.shared(new ReplicaPlan.ForTokenRead(plan.keyspace, plan.replicationStrategy, consistency, replicas, replicas));
             Dispatcher.RequestTime repairTime = timeOfReadRepair();
             SinglePartitionReadCommand read = readByKey(candidate.key);
             ReadRepair<EndpointsForToken, ReplicaPlan.ForTokenRead> repair = ReadRepair.create(read, tokenPlan, repairTime);
@@ -905,20 +918,21 @@ public final class SortedRead
         {
             FilteredPartition own = liveRow(candidate, candidate.rows[i], QueryInfoTracker.ReadTracker.NOOP);
             if (own == null ? row != null : !own.lastRow().equals(row))
-                candidate.range.behind.merge(candidate.range.lists.get(i).node, 1, Integer::sum);
+                candidate.range.progress().behind.merge(candidate.range.lists.get(i).node, 1, Integer::sum);
         }
     }
 
     /**
-     * @return the contacts of the plan. The plan can be of several token ranges with the same replicas, whose contacts have the range of the first one
+     * @return the same nodes with a range that has every token, as several token ranges can have one replica
      */
-    private static EndpointsForToken replicasOf(ReplicaPlan.ForRangeRead plan, Token token)
+    private List<Replica> withWholeRing(List<Replica> replicas)
     {
-        Range<Token> ring = new Range<>(token.minValue(), token.minValue());
-        EndpointsForToken.Builder replicas = EndpointsForToken.builder(token, plan.contacts().size());
-        for (Replica replica : plan.contacts())
-            replicas.add(new Replica(replica.endpoint(), ring, replica.isFull()));
-        return replicas.build();
+        Token minimum = query.metadata().partitioner.getMinimumToken();
+        Range<Token> ring = new Range<>(minimum, minimum);
+        List<Replica> ofRing = new ArrayList<>(replicas.size());
+        for (Replica replica : replicas)
+            ofRing.add(new Replica(replica.endpoint(), ring, replica.isFull()));
+        return ofRing;
     }
 
     /**
@@ -1000,7 +1014,7 @@ public final class SortedRead
         InetAddressAndPort most = null;
         for (NodeList list : range.lists)
         {
-            if (most == null || range.behind.getOrDefault(list.node, 0) > range.behind.getOrDefault(most, 0))
+            if (most == null || range.progress().behind.getOrDefault(list.node, 0) > range.progress().behind.getOrDefault(most, 0))
                 most = list.node;
         }
         int blockFor = range.lists.size();
@@ -1021,20 +1035,26 @@ public final class SortedRead
     private boolean replace(TokenRange range, InetAddressAndPort node)
     {
         // each datacenter has its own quorum, so a replica of another one can't stand in
-        Replica spare = consistency == ConsistencyLevel.EACH_QUORUM
-                        ? null
-                        : range.plan.firstUncontactedCandidate(replica -> !range.contacted.contains(replica.endpoint()));
-        if (spare == null)
+        List<Replica> all = range.plan.replicas.candidates;
+        if (consistency == ConsistencyLevel.EACH_QUORUM || range.contacted == all.size())
             return false;
+        Replica spare = all.get(range.contacted++);
 
         Tracing.trace("Reading {} from {} instead of {}", range.bounds(), spare, node);
-        Set<InetAddressAndPort> contacts = new HashSet<>(range.plan.contacts().endpoints());
-        contacts.remove(node);
-        contacts.add(spare.endpoint());
-        range.plan = range.plan.withContacts(range.plan.readCandidates().keep(contacts));
-        readTracker.onReplicaPlan(range.plan);
+        List<Replica> contacts = new ArrayList<>(range.contacts);
+        contacts.removeIf(replica -> replica.endpoint().equals(node));
+        contacts.add(spare);
+        range.contacts = contacts;
+        readTracker.onReplicaPlan(replicaPlan(range));
         clear(range);
         return true;
+    }
+
+    private ReplicaPlan.ForRangeRead replicaPlan(TokenRange range)
+    {
+        return new ReplicaPlan.ForRangeRead(plan.keyspace, plan.replicationStrategy, consistency, range.bounds(),
+                                            EndpointsForRange.copyOf(withWholeRing(range.plan.replicas.candidates)),
+                                            EndpointsForRange.copyOf(withWholeRing(range.contacts)), 1);
     }
 
     /**
@@ -1044,12 +1064,9 @@ public final class SortedRead
     {
         rowBytesLeft += range.rowBytes;
         range.rowBytes = 0;
-        for (Candidate candidate : range.candidates.values())
+        for (Candidate candidate : range.progress().candidates.values())
             candidates.remove(candidate.place);
-        range.candidates.clear();
-        range.judged.clear();
-        range.differences = 0;
-        range.behind.clear();
+        range.progress = null;
         results.values().removeIf(result -> result.range == range);
         for (NodeList list : range.lists)
         {

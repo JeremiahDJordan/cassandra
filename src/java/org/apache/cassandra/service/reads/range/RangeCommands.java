@@ -39,6 +39,8 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.reads.sorted.SortedReadPlan;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
@@ -183,6 +185,16 @@ public class RangeCommands
                                                                    keyspace,
                                                                    consistencyLevel);
         return new ReplicaPlanMerger(replicaPlans, keyspace, consistencyLevel);
+    }
+
+    /**
+     * @return the replicas for a page of a sorted read
+     */
+    public static SortedReadPlan sortedReadPlan(PartitionRangeReadCommand command, ConsistencyLevel consistencyLevel)
+    {
+        long ringVersion = StorageService.instance.getTokenMetadata().getRingVersion();
+        SortedReadPlan plan = SortedReadPlanner.planWholeRing(command, Keyspace.open(command.metadata().keyspace), consistencyLevel, ringVersion);
+        return plan == null ? SortedReadPlan.of(allReplicaPlans(command, consistencyLevel), ringVersion) : plan;
     }
 
     /**
