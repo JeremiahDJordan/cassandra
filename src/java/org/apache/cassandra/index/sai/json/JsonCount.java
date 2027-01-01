@@ -209,7 +209,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                 readInstead(group, "the lists alone cannot decide the filter");
                 return;
             }
-            if (!needsView && !conditions.isExact())
+            if (!needsView && !(areMerged ? conditions.canBeCounted() : conditions.isExact()))
             {
                 readInstead(group, "the lists cannot decide the filter");
                 return;
@@ -267,7 +267,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                 }
                 else if (!noCandidates)
                     return;
-                if (count < 0 || !conditions.isExact())
+                if (count < 0 || !(areMerged ? conditions.canBeCounted() : conditions.isExact()))
                 {
                     readInstead(group, areMerged ? "too many rows would have to be read, or a condition was left to them" : "a condition was left to the documents");
                     return;
@@ -468,8 +468,8 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                 continue;
             // they are read
             int[] notWhole = segment.segment.notWhole;
-            found += RowSearch.count(segment.reader, wanted, runs, notWhole, work);
-            if (!isExact(wanted))
+            found += RowSearch.count(segment.reader, wanted, runs, notWhole, row -> add(view, segment, row, keys, work, limit), work);
+            if (!canBeCounted(wanted))
                 return -1;
         }
         for (int i = 0; i < view.shards().size(); i++)
@@ -478,13 +478,18 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             if (shard.end == 0 || !view.canHaveRowsIn(shard.documents.bounds))
                 continue;
             RowIterator rows = view.searchedShard(i).rows(wanted, true, work).iterator();
-            if (!isExact(wanted))
+            if (!canBeCounted(wanted))
                 return -1;
+            boolean isExact = isExact(wanted);
             for (int row = rows.next(); row != RowIterator.END; row = rows.next())
             {
                 work.spend(SearchSteps.ROW_TESTED);
-                if (view.isInRanges(shard.documents.key(row)) && shard.isLast(row))
+                if (!view.isInRanges(shard.documents.key(row)) || !shard.isLast(row))
+                    continue;
+                if (isExact)
                     found++;
+                else
+                    add(view, shard, row, keys, work, limit);
             }
         }
         view.spendOnKeyPages(work);
@@ -578,6 +583,16 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         for (SegmentCondition condition : filter)
             if (!condition.isExact())
                 return false;
+        return true;
+    }
+
+    private static boolean canBeCounted(List<SegmentCondition> filter)
+    {
+        for (SegmentCondition condition : filter)
+        {
+            if (!condition.canBeCounted())
+                return false;
+        }
         return true;
     }
 

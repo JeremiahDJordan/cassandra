@@ -648,6 +648,14 @@ public final class StringPattern
     }
 
     /**
+     * @return whether all strings that begin with the bytes that led to the state are known to match
+     */
+    public boolean isMatchWithAnyEnd(int state)
+    {
+        return run == null && trailing && isMatch(state);
+    }
+
+    /**
      * @param bytes with which no match begins
      * @return the first bytes after these, in their unsigned order, with which a match can begin, or {@code null} if there are none. They can end
      * inside of a character
