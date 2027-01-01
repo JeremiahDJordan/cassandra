@@ -62,6 +62,12 @@ Upgrading
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
       return the same value as the address column. This avoids the risk of client connections overwhelming
       DNS. (CASSANDRA-21539)
+    - Queries by a secondary index no longer miss rows in these cases: an index on a partition key or clustering
+      column, once the TTL of a row's INSERT had passed, although a later write without a TTL or with a longer one
+      kept the row; an index on a partition key column, for a partition without rows whose static columns were
+      deleted and written again before a flush; an index on the keys of a map, for a key whose value was replaced
+      at the same timestamp. An index that misses such rows already needs to be dropped and created again. nodetool
+      rebuild_index isn't enough, as it keeps the wrong entries. (CASSANDRA-XXXXX)
 
 4.1.11
 ======
