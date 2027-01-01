@@ -86,6 +86,13 @@ public final class ReplicatedRanges
         return position.kind() == PartitionPosition.Kind.MAX_BOUND ? position.getToken() : position.getPartitioner().getMinimumToken();
     }
 
+    public static ReplicatedRanges ofWholeRing(IPartitioner partitioner)
+    {
+        ReplicatedRanges ranges = new ReplicatedRanges();
+        ranges.add(partitioner.getMinimumToken(), partitioner.getMinimumToken());
+        return ranges;
+    }
+
     public boolean isWholeRing()
     {
         return bounds.size() == 2 && bounds.get(0).isMinimum() && bounds.get(1).isMinimum();
@@ -113,6 +120,22 @@ public final class ReplicatedRanges
     public boolean contains(Token token)
     {
         return precedingBounds(token) % 2 == 1;
+    }
+
+    /**
+     * @return whether one of these has all of the range
+     */
+    public boolean contains(AbstractBounds<PartitionPosition> range)
+    {
+        Token start = range.left.getToken();
+        int before = precedingBounds(start);
+        boolean isAfterStart = range.left.kind() == PartitionPosition.Kind.MAX_BOUND || start.isMinimum();
+        if (isAfterStart && before < bounds.size() && bounds.get(before).equals(start))
+            before++;
+        if (before % 2 == 0)
+            return false;
+        // no other range begins or ends before the end
+        return range.right.isMinimum() ? before == bounds.size() - 1 && bounds.get(before).isMinimum() : before == precedingBounds(range.right.getToken());
     }
 
     /**

@@ -442,6 +442,26 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
     }
 
     /**
+     * The same search again uses the counts of the first one.
+     */
+    @Test
+    public void testNewWordAfterTheCounts()
+    {
+        createTable("{'text_paths': 'title'}", "NONE");
+        List<Row> rows = new ArrayList<>();
+        insert(rows, "a", "{\"title\": \"shoes\"}");
+        insert(rows, "b", "{\"title\": \"shoe\"}");
+        TextModel.Search search = new TextModel.Search("shoes", Map.of("title", 1.0), false, 1, 0, false);
+        String query = searchFor("{\"sort\": " + search.sort() + '}');
+        for (ConsistencyLevel consistency : new ConsistencyLevel[]{ ConsistencyLevel.ONE, ConsistencyLevel.QUORUM })
+        {
+            assertThat(list(select(1, query, consistency, 100))).hasSameSizeAs(rows);
+            insert(rows, "new" + consistency, "{\"title\": \"shoe" + (consistency == ConsistencyLevel.ONE ? "x" : "y") + "\"}");
+            assertThat(list(select(1, query, consistency, 100))).hasSameSizeAs(rows);
+        }
+    }
+
+    /**
      * One of the replicas reads the rows of the partitions, and the others go through the lists of the words.
      */
     @Test
