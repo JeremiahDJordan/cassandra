@@ -36,7 +36,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 /**
  * The time a node takes to answer compared with the other nodes asked the same question.
  */
-public final class SearchScores
+public class SearchScores
 {
     @VisibleForTesting
     public static volatile SearchScores instance = new SearchScores(Clock.Global::nanoTime);

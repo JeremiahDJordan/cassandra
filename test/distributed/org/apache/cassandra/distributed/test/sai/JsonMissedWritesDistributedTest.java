@@ -368,7 +368,8 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
     private Set<Set<Integer>> askedForPages(int coordinator)
     {
         Set<Set<Integer>> all = new HashSet<>();
-        for (int page = 0; page < 12; page++)
+        // so many that each of two equally near racks has its turn
+        for (int page = 0; page < 24; page++)
             all.add(asked(coordinator, ConsistencyLevel.LOCAL_QUORUM));
         return all;
     }
@@ -386,13 +387,17 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
             for (int coordinator : new int[]{ 1, 3, 5 })
             {
                 cluster.get(2).runOnInstance(() -> ScanningJsonIndex.delayMillis = 200);
+                cluster.get(coordinator).runOnInstance(() -> SearchScoresTest.setSlowNode(2));
                 for (int i = 0; i < 6; i++)
                     asked(coordinator, ConsistencyLevel.ALL);
                 assertThat(askedForPages(coordinator)).isEqualTo(Set.of(others));
                 assertThat(asked(coordinator, ConsistencyLevel.ONE)).doesNotContain(1, 2);
 
                 cluster.get(2).runOnInstance(() -> ScanningJsonIndex.delayMillis = 0);
-                cluster.get(coordinator).runOnInstance(() -> SearchScoresTest.advance(60));
+                cluster.get(coordinator).runOnInstance(() -> {
+                    SearchScoresTest.setSlowNode(0);
+                    SearchScoresTest.advance(60);
+                });
                 assertThat(askedForPages(coordinator)).contains(together(rackOf(1), rackOf(coordinator == 1 ? 3 : coordinator)));
             }
         }
