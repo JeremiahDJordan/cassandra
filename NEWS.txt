@@ -253,6 +253,12 @@ Upgrading
         partition instead of the row an index identified; the query now reads the row the index identified.
       - To upgrade the SAI files of a table, on every replica: select the version (ca or later for vector indexes, ec
         or later for BM25, ba or later to upgrade from aa), run nodetool flush for the table, then nodetool upgradesstables -a.
+    - Queries by a legacy secondary index no longer miss rows in these cases: an index on a partition key or clustering
+      column, once the TTL of a row's INSERT had passed, although a later write without a TTL or with a longer one kept
+      the row; an index on a partition key column, for a partition without rows whose static columns were deleted and
+      written again before a flush; an index on the keys of a map, for a key whose value was replaced at the same
+      timestamp. An index that misses such rows already needs to be dropped and created again. nodetool rebuild_index
+      is only enough for the partitions without rows, as it keeps the wrong entries of the other two cases.
 
 5.0.7
 ======
