@@ -22,6 +22,7 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -209,7 +210,7 @@ final class JsonIndexSearcher implements Index.Searcher
         {
             super(cfs, command, executionController);
             this.view = view;
-            filterConditions = group.index.conditions(filter, view, null, ConditionChoice.Read.IN_NO_ORDER, 0, work);
+            filterConditions = group.index.conditions(filter, view, null, Collections.emptyList(), ConditionChoice.Read.IN_NO_ORDER, 0, work);
             conditions = new ConditionChoice(view, filterConditions.conditions, command.limits().count(), ConditionChoice.Read.IN_NO_ORDER, work);
             this.ranges = ranges;
             this.limit = limit;
@@ -246,18 +247,10 @@ final class JsonIndexSearcher implements Index.Searcher
         protected Entry nextEntry() throws IOException
         {
             executionController.checkForCancellation();
-            if (last != null && filterConditions.isAnyLeftOut() && rowsReturned() - found > filterConditions.divided().readsBeforeLookUps())
-            {
-                // the search holds memory for the same segments
-                hits.close();
-                if (filterConditions.lookUpLeftOut())
-                    conditions.lookUpAll();
-                hits = hitsAfter(last);
-            }
             FilterConditions checked = conditions.looksUpAll() ? filterConditions : null;
             Entry entry = hits.next(checked);
             // the index doesn't know the conditions on the key
-            while (entry != null && !expression.mayMatch(entry.key.partitionKey))
+            while (entry != null && !(expression.mayMatch(entry.key.partitionKey) && filterConditions.canMatch(entry.key)))
                 entry = hits.next(checked);
             if (entry == null)
                 return null;
