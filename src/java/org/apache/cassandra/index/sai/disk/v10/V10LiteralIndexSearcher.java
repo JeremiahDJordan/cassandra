@@ -1222,7 +1222,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                 return scored;
             }
 
-            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap(queryContext);
+            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMapForRanking(queryContext, metadata.minKey, metadata.maxKey);
             SparseFixedBitSet filter = null;
             if (keys != null)
             {

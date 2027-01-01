@@ -26,6 +26,7 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import org.apache.cassandra.index.sai.QueryContext;
+import org.apache.cassandra.index.sai.disk.v2.PrimaryKeyWithSource;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.sstable.SSTableId;
 
@@ -60,6 +61,19 @@ public interface PrimaryKeyMap extends Closeable
         default PrimaryKeyMap newPerSSTablePrimaryKeyMap(QueryContext context)
         {
             return newPerSSTablePrimaryKeyMap();
+        }
+
+        /**
+         * The same for the best rows of a segment in the order of their rank. Nothing of their keys may be read until they
+         * are needed, so that those of several rows can be loaded at the same time, see
+         * {@link PrimaryKeyWithSource#loadTogether}.
+         *
+         * @param minKey of the segment
+         * @param maxKey of the segment
+         */
+        default PrimaryKeyMap newPerSSTablePrimaryKeyMapForRanking(QueryContext context, PrimaryKey minKey, PrimaryKey maxKey)
+        {
+            return newPerSSTablePrimaryKeyMap(context);
         }
 
         /**
@@ -154,6 +168,52 @@ public interface PrimaryKeyMap extends Closeable
      * @return the {@link PrimaryKey} associated with the row Id
      */
     PrimaryKey primaryKeyFromRowId(long sstableRowId);
+
+    /**
+     * The same as {@link #primaryKeyFromRowId(long)}, whose token is read.
+     */
+    default PrimaryKey primaryKeyWithTokenFromRowId(long sstableRowId)
+    {
+        return primaryKeyFromRowId(sstableRowId);
+    }
+
+    /**
+     * Loads the keys of several rows, as several steps whose pages don't depend on each other.
+     */
+    interface KeysOfRows
+    {
+        /**
+         * Asks for the pages of the next step, after it has read those of the one before.
+         *
+         * @return false if there is no more step
+         */
+        boolean askForNext();
+
+        /**
+         * To be called after the last step.
+         *
+         * @param index of the row
+         */
+        PrimaryKey key(int index);
+    }
+
+    /**
+     * @return of how many rows the keys can be loaded at the same time now, 1 if they are read one after the other
+     */
+    default int rowsAtOnce()
+    {
+        return 1;
+    }
+
+    /**
+     * Only if {@link #rowsAtOnce()} can be more than 1.
+     *
+     * @param sstableRowIds in ascending order
+     */
+    default KeysOfRows keysOfRows(long[] sstableRowIds)
+    {
+        throw new UnsupportedOperationException();
+    }
 
     /**
      * The same as {@link #primaryKeyFromRowId(long)} for a key of which more than the token is needed.

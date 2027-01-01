@@ -369,7 +369,7 @@ public class InvertedIndexSearcher extends IndexSearcher
         try
         {
             docLengthsReader = new DocLengthsReader(docLengths, docLengthsMeta, metadata.version);
-            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap(queryContext);
+            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMapForRanking(queryContext, metadata.minKey, metadata.maxKey);
             boolean isOldFormat = metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT
                                   || orderer.bm25stats.hasOldFormatIndex();
             long rowIdOffset = metadata.segmentRowIdOffset;
@@ -721,8 +721,6 @@ public class InvertedIndexSearcher extends IndexSearcher
         @Override
         public PrimaryKeyWithSortKey primaryKey(IndexContext context, SSTableId<?> source, float score)
         {
-            // We can eagerly get the token now, even though it might not technically be required until we know
-            // we have the best score. (Perhaps this should be lazy too?)
             // BM25 scores are exact.
             return new PrimaryKeyWithScore(context, source, pkm.primaryKeyFromRowId(sstableRowId), score, false);
         }
@@ -771,8 +769,6 @@ public class InvertedIndexSearcher extends IndexSearcher
         @Override
         public PrimaryKeyWithSortKey primaryKey(IndexContext context, SSTableId<?> source, float score)
         {
-            // We can eagerly get the token now, even though it might not technically be required until we know
-            // we have the best score. (Perhaps this should be lazy too?)
             // BM25 scores are exact.
             return new PrimaryKeyWithScore(context, source, pkm.primaryKeyFromRowId(sstableRowId), score, false);
         }

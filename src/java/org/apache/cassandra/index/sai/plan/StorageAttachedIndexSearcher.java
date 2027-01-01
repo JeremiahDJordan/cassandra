@@ -92,6 +92,7 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
+import org.apache.cassandra.index.sai.disk.v2.PrimaryKeyWithSource;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.utils.BM25Utils;
@@ -892,6 +893,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         public void close()
         {
             FileUtils.closeQuietly(operation);
+            // its keys can hold on to what this query used
+            nextKeys.get().clear();
         }
     }
 
@@ -978,6 +981,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
         private final FilteredCandidates candidates;
 
+        // The next keys of scoredPrimaryKeyIterator, which were loaded together
+        private final Queue<PrimaryKeyWithSortKey> keysAhead = new ArrayDeque<>();
+
         private ScoreOrderedResultRetriever(CloseableIterator<PrimaryKeyWithSortKey> scoredPrimaryKeyIterator,
                                             FilterTree filterTree,
                                             QueryController controller,
@@ -1056,7 +1062,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             {
                 while (pendingRows.isEmpty())
                 {
-                    PrimaryKeyWithSortKey key = nextCandidate();
+                    PrimaryKeyWithSortKey key = nextCandidate(1);
                     if (takeOverwrittenRow(key) || key == null)
                         return;
                     var partitionIterator = readAndValidatePartition(key.primaryKey(), Collections.singletonList(key));
@@ -1066,47 +1072,45 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 return;
             }
 
-            // Group PKs by source sstable/memtable
-            var groupedKeys = new HashMap<PrimaryKey, List<PrimaryKeyWithSortKey>>();
             // We always want to get at least 1.
-            int rowsToRetrieve = Math.max(1, Math.min(softLimit, batchEnd) - returnedRowCount);
-            // We want to get the first unique `rowsToRetrieve` keys to materialize
-            // Don't pass the priority queue here because it is more efficient to add keys in bulk
-            fillKeys(groupedKeys, rowsToRetrieve, null);
-            // Sort the primary keys by PrK order, just in case that helps with cache and disk efficiency
-            var primaryKeyPriorityQueue = new PriorityQueue<>(groupedKeys.keySet());
-
-            // drain groupedKeys into pendingRows
-            while (!groupedKeys.isEmpty())
+            int missingRows = Math.max(1, Math.min(softLimit, batchEnd) - returnedRowCount);
+            while (missingRows > 0)
             {
-                var pk = primaryKeyPriorityQueue.poll();
-                var sourceKeys = groupedKeys.remove(pk);
-                var partitionIterator = readAndValidatePartition(pk, sourceKeys);
-                if (partitionIterator != null)
-                    pendingRows.add(partitionIterator);
-                else
-                    // The current primaryKey did not produce a partition iterator. We know the caller will need
-                    // `rowsToRetrieve` rows, so we get the next unique key and add it to the queue.
-                    fillKeys(groupedKeys, 1, primaryKeyPriorityQueue);
+                // Group PKs by source sstable/memtable
+                Map<PrimaryKey, List<PrimaryKeyWithSortKey>> groupedKeys = new HashMap<>();
+                // We want to get the first unique `missingRows` keys to materialize
+                fillKeys(groupedKeys, missingRows);
+                // Sort the primary keys by PrK order, just in case that helps with cache and disk efficiency
+                PriorityQueue<PrimaryKey> primaryKeyPriorityQueue = new PriorityQueue<>(groupedKeys.keySet());
+
+                // The caller needs a row for each key that doesn't give one, so the next round takes as many more keys
+                missingRows = 0;
+                while (!primaryKeyPriorityQueue.isEmpty())
+                {
+                    PrimaryKey pk = primaryKeyPriorityQueue.poll();
+                    UnfilteredRowIterator partitionIterator = readAndValidatePartition(pk, groupedKeys.get(pk));
+                    if (partitionIterator != null)
+                        pendingRows.add(partitionIterator);
+                    else
+                        missingRows++;
+                }
             }
         }
 
         /**
          * Fills the `groupedKeys` Map with the next `count` unique primary keys that are in the keys produced by calling
-         * {@link #nextCandidate()}. We map PrimaryKey to {@literal List<PrimaryKeyWithSortKey>} because the same
+         * {@link #nextCandidate}. We map PrimaryKey to {@literal List<PrimaryKeyWithSortKey>} because the same
          * primary key can be in the result set multiple times, but with different source tables. An overwritten row that
          * comes before the next key takes its place and goes to the pendingRows, as it was read already.
          * @param groupedKeys the map to fill
          * @param count the number of unique PrimaryKeys to consume from the iterator
-         * @param primaryKeyPriorityQueue the priority queue to add new keys to. If the queue is null, we do not add
-         *                                keys to the queue.
          */
-        private void fillKeys(Map<PrimaryKey, List<PrimaryKeyWithSortKey>> groupedKeys, int count, PriorityQueue<PrimaryKey> primaryKeyPriorityQueue)
+        private void fillKeys(Map<PrimaryKey, List<PrimaryKeyWithSortKey>> groupedKeys, int count)
         {
-            int targetSize = groupedKeys.size() + count;
+            int targetSize = count;
             while (groupedKeys.size() < targetSize)
             {
-                PrimaryKeyWithSortKey primaryKeyWithSortKey = nextCandidate();
+                PrimaryKeyWithSortKey primaryKeyWithSortKey = nextCandidate(targetSize - groupedKeys.size());
                 if (takeOverwrittenRow(primaryKeyWithSortKey))
                 {
                     targetSize--;
@@ -1114,11 +1118,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 }
                 if (primaryKeyWithSortKey == null)
                     return;
-                var nextPrimaryKey = primaryKeyWithSortKey.primaryKey();
-                var accumulator = groupedKeys.computeIfAbsent(nextPrimaryKey, k -> new ArrayList<>());
-                if (primaryKeyPriorityQueue != null && accumulator.isEmpty())
-                    primaryKeyPriorityQueue.add(nextPrimaryKey);
-                accumulator.add(primaryKeyWithSortKey);
+                groupedKeys.computeIfAbsent(primaryKeyWithSortKey.primaryKey(), k -> new ArrayList<>()).add(primaryKeyWithSortKey);
             }
         }
 
@@ -1145,8 +1145,10 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
         /**
          * Returns the next of the {@link #candidates}, or null if there are no more.
+         *
+         * @param needed how many of them are needed at least, with this one
          */
-        private @Nullable PrimaryKeyWithSortKey nextCandidate()
+        private @Nullable PrimaryKeyWithSortKey nextCandidate(int needed)
         {
             if (peekedKey != null)
             {
@@ -1155,19 +1157,21 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 if (!isPartitionFull(key.partitionKey()))
                     return key;
             }
-            return candidates.next();
+            return candidates.next(needed);
         }
 
         /**
          * Returns the next available key contained by one of the keyRanges and selected by the queryController.
          * If the next key falls out of the current key range, it skips to the next key range, and so on.
          * If no more keys accepted by the controller are available, or the key budget is used, returns null.
+         *
+         * @param needed how many of these keys are needed at least, with this one
          */
-        private @Nullable PrimaryKeyWithSortKey nextSelectedKeyInRange()
+        private @Nullable PrimaryKeyWithSortKey nextSelectedKeyInRange(int needed)
         {
-            while (!exceededKeyBudget && scoredPrimaryKeyIterator.hasNext())
+            while (!exceededKeyBudget && (!keysAhead.isEmpty() || scoredPrimaryKeyIterator.hasNext()))
             {
-                PrimaryKeyWithSortKey key = scoredPrimaryKeyIterator.next();
+                PrimaryKeyWithSortKey key = nextScoredKey(needed);
                 if (controller.getOrderer().isAfterCursor(key) && isInRange(key.partitionKey())
                     && controller.selects(key) && !isPartitionFull(key.partitionKey())
                     && (processedPartitions == null || !processedPartitions.contains(key.partitionKey())))
@@ -1179,6 +1183,32 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 queryContext.checkpoint();
             }
             return null;
+        }
+
+        /**
+         * The whole key of each row is read next, so those of the rows that are needed are loaded together, as many as the
+         * query can load at the same time.
+         */
+        private PrimaryKeyWithSortKey nextScoredKey(int needed)
+        {
+            if (!keysAhead.isEmpty())
+                return keysAhead.poll();
+
+            PrimaryKeyWithSortKey first = scoredPrimaryKeyIterator.next();
+            long count = Math.min(needed, keyBudget - selectedKeys);
+            if (count > 1)
+                count = Math.min(count, PrimaryKeyWithSource.rowsAtOnce(first));
+            if (count <= 1)
+            {
+                queryContext.checkpoint();
+                return first;
+            }
+
+            keysAhead.add(first);
+            while (keysAhead.size() < count && scoredPrimaryKeyIterator.hasNext())
+                keysAhead.add(scoredPrimaryKeyIterator.next());
+            PrimaryKeyWithSource.loadTogether(keysAhead, queryContext);
+            return keysAhead.poll();
         }
 
         /**

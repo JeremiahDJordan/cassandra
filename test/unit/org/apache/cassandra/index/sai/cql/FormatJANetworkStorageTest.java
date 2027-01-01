@@ -20,7 +20,9 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +46,7 @@ import org.apache.cassandra.cache.ChunksInUse;
 import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.SSTableIndex;
@@ -66,6 +69,7 @@ import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.storage.NetworkStorageProvider;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 
@@ -478,8 +482,7 @@ public class FormatJANetworkStorageTest
         }
 
         /**
-         * A filter reads the pages of a whole key by three steps of a table with clustering columns and by two of another. If
-         * the token is read first, as by a ranked search, it takes one more.
+         * The pages of a whole key are read by three steps of a table with clustering columns and by two of another.
          */
         @Test
         public void testPagesOfKeyAreLoadedTogether() throws Throwable
@@ -514,8 +517,8 @@ public class FormatJANetworkStorageTest
                 Object[] row = row((long) 777 / rowsPerKey, 777L);
                 // looks up the start of the token range first
                 assertStepsOfKeys(steps + 1, "SELECT k, c FROM %s WHERE v = 777 OR w = 777", row);
-                assertStepsOfKeys(steps + 1, "SELECT k, c FROM %s WHERE v >= 777 ORDER BY v LIMIT 1", row);
-                assertStepsOfKeys(steps + 1, "SELECT k, c FROM %s ORDER BY body BM25 OF 'word777' LIMIT 1", row);
+                assertStepsOfKeys(steps, "SELECT k, c FROM %s WHERE v >= 777 ORDER BY v LIMIT 1", row);
+                assertStepsOfKeys(steps, "SELECT k, c FROM %s ORDER BY body BM25 OF 'word777' LIMIT 1", row);
 
                 assertEndsWhileKeysAreLoaded("SELECT k, c FROM %s WHERE v >= 0", rows);
             }
@@ -570,10 +573,139 @@ public class FormatJANetworkStorageTest
             }
         }
 
-        private void assertStepsOfKeys(int steps, String query, Object[] row) throws Throwable
+        /**
+         * The keys of all rows that a ranked search returns take as many steps as one.
+         */
+        @Test
+        public void testKeysOfBestRowsAreLoadedTogether() throws Throwable
+        {
+            testKeysOfBestRowsAreLoadedTogether("k, c", 3);
+            // the last step is left out
+            assertThat(assertEndsWhileKeysAreLoaded("SELECT k, c FROM %s ORDER BY v LIMIT 10", 10)).doesNotContain("SAI PKBlocks.db");
+            testKeysOfBestRowsAreLoadedTogether("k", 2);
+        }
+
+        private void testKeysOfBestRowsAreLoadedTogether(String key, int steps) throws Throwable
+        {
+            int rows = 2_000;
+            int limit = 10;
+            int rowsPerKey = key.equals("k") ? 1 : 10;
+            createTable("CREATE TABLE %s (k bigint, c bigint, v int, body text, title text, PRIMARY KEY (" + key + "))");
+            disableCompaction();
+            createIndex("CREATE INDEX ON %s (v) USING 'sai'");
+            createIndex("CREATE INDEX ON %s (body) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE INDEX ON %s (title) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            Object[][] first = new Object[limit][];
+            for (int sstable = 0; sstable < 2; sstable++)
+            {
+                for (int i = sstable; i < rows; i += 2)
+                {
+                    // the best rows are far from each other, in both SSTables
+                    int place = i % 201 == 7 ? i / 201 : limit + i;
+                    String body = place < limit ? "word ".repeat(2 * limit - place) : "word and some others";
+                    String title = place < limit ? "word word" : "word and some others";
+                    if (place < limit)
+                        first[place] = row((long) i / rowsPerKey, (long) i);
+                    execute("INSERT INTO %s (k, c, v, body, title) VALUES (?, ?, ?, ?, ?)", (long) i / rowsPerKey, (long) i, place, body, title);
+                }
+                flush();
+            }
+
+            NetworkFileSystem storage = NetworkStorageProvider.fileSystem();
+            storage.setReadTime(NetworkFileSystem.Layer.SLOW, 100, TimeUnit.MILLISECONDS);
+            try
+            {
+                assertStepsOfKeys(steps, "SELECT k, c FROM %s ORDER BY v LIMIT " + limit, first);
+                assertStepsOfKeys(steps, "SELECT k, c FROM %s ORDER BY body BM25 OF 'word' LIMIT " + limit, first);
+
+                // rows with equal scores are in the order of their tokens, whose pages the merge reads first, one after the other:
+                // for each SSTable those of two files, or two of one file without clustering columns
+                Arrays.sort(first, Comparator.comparing(row -> Murmur3Partitioner.instance.getToken(ByteBufferUtil.bytes((long) row[0]))));
+                assertStepsOfKeys(6, "SELECT k, c FROM %s ORDER BY title BM25 OF 'word' LIMIT " + limit, first);
+            }
+            finally
+            {
+                storage.setReadTime(NetworkFileSystem.Layer.SLOW, 0, TimeUnit.MILLISECONDS);
+            }
+        }
+
+        /**
+         * The rows that replace stale ones are loaded together, too.
+         */
+        @Test
+        public void testStaleAndRepeatedRowsAmongBestRows() throws Throwable
+        {
+            testStaleAndRepeatedRowsAmongBestRows("k, c", 3);
+            testStaleAndRepeatedRowsAmongBestRows("k", 2);
+        }
+
+        private void testStaleAndRepeatedRowsAmongBestRows(String key, int steps) throws Throwable
+        {
+            int rows = 10_000;
+            int limit = 10;
+            int rowsPerKey = key.equals("k") ? 1 : 10;
+            createTable("CREATE TABLE %s (k bigint, c bigint, v int, body text, PRIMARY KEY (" + key + "))");
+            disableCompaction();
+            createIndex("CREATE INDEX ON %s (v) USING 'sai'");
+            createIndex("CREATE INDEX ON %s (body) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            // in another order than that of the keys
+            long[] rowOfValue = new long[rows];
+            for (int i = 0; i < rows; i++)
+            {
+                int value = (int) (i * 7L % rows);
+                rowOfValue[value] = i;
+                insert(i, rowsPerKey, value);
+            }
+            flush();
+
+            for (int value : new int[]{ 0, 1, 4, 6 })
+                execute("DELETE FROM %s WHERE k = ?" + (rowsPerKey == 1 ? "" : " AND c = " + rowOfValue[value]), rowOfValue[value] / rowsPerKey);
+            insert(rowOfValue[8], rowsPerKey, rows);
+            flush();
+            int[] best = { 2, 3, 5, 7, 9, 10, 11, 12, 13, 14 };
+            NetworkFileSystem storage = NetworkStorageProvider.fileSystem();
+            storage.setReadTime(NetworkFileSystem.Layer.SLOW, 100, TimeUnit.MILLISECONDS);
+            try
+            {
+                assertStepsOfKeys(2 * steps, "SELECT k, c FROM %s ORDER BY v LIMIT " + limit, bestRows(rowOfValue, rowsPerKey, best));
+            }
+            finally
+            {
+                storage.setReadTime(NetworkFileSystem.Layer.SLOW, 0, TimeUnit.MILLISECONDS);
+            }
+            assertBestRows(rowOfValue, rowsPerKey, limit, best);
+
+            // the same row with an equal score in another SSTable, next to one of its partition
+            for (long row : new long[]{ rowOfValue[2], rowOfValue[2] ^ 1, rowOfValue[5] })
+                insert(row, rowsPerKey, (int) (row * 7 % rows));
+            flush();
+            assertBestRows(rowOfValue, rowsPerKey, limit, best);
+        }
+
+        private void insert(long row, int rowsPerKey, int value) throws Throwable
+        {
+            execute("INSERT INTO %s (k, c, v, body) VALUES (?, ?, ?, ?)", row / rowsPerKey, row, value, "word ".repeat(Math.max(1, 30 - value)));
+        }
+
+        private void assertBestRows(long[] rowOfValue, int rowsPerKey, int limit, int... values) throws Throwable
+        {
+            Object[][] rows = bestRows(rowOfValue, rowsPerKey, values);
+            assertRows(execute("SELECT k, c FROM %s ORDER BY v LIMIT " + limit), rows);
+            assertRows(execute("SELECT k, c FROM %s ORDER BY body BM25 OF 'word' LIMIT " + limit), rows);
+        }
+
+        private static Object[][] bestRows(long[] rowOfValue, int rowsPerKey, int... values)
+        {
+            Object[][] rows = new Object[values.length][];
+            for (int i = 0; i < rows.length; i++)
+                rows[i] = row(rowOfValue[values[i]] / rowsPerKey, rowOfValue[values[i]]);
+            return rows;
+        }
+
+        private void assertStepsOfKeys(int steps, String query, Object[]... rows) throws Throwable
         {
             StorageReads.Recording reads = NetworkStorageProvider.readsOf(() -> {
-                assertRows(execute(query), row);
+                assertRows(execute(query), rows);
                 return null;
             });
             List<StorageReads.Read> ofKeys = new ArrayList<>();

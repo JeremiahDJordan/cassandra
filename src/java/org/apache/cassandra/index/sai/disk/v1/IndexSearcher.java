@@ -314,7 +314,7 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
                                                                             metadata.segmentRowIdOffset,
                                                                             queryContext,
                                                                             null);
-            PrimaryKeyMap pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap(queryContext);
+            PrimaryKeyMap pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMapForRanking(queryContext, metadata.minKey, metadata.maxKey);
             return new RowIdToPrimaryKeyWithSortKeyIterator(indexContext,
                                                             pkm.getSSTableId(),
                                                             rowIdIterator,

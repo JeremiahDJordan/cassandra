@@ -38,8 +38,8 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.IntFunction;
 import java.util.function.LongSupplier;
-import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 
@@ -757,7 +757,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * @param candidates in the order of the query, {@code null} after the last one
      * @return those that pass the key filter of the plan, unless they come from it already
      */
-    FilteredCandidates filteredCandidates(Supplier<PrimaryKeyWithSortKey> candidates, int limit)
+    FilteredCandidates filteredCandidates(IntFunction<PrimaryKeyWithSortKey> candidates, int limit)
     {
         boolean isTested = optimizedPlan.firstNodeOfType(Plan.KeyFilterScan.class) == null;
         return new FilteredCandidates(candidates, isTested ? keyFilter : null, planFactory.tableMetrics.rows, limit);

@@ -19,7 +19,7 @@ package org.apache.cassandra.index.sai.plan;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.Supplier;
+import java.util.function.IntFunction;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
@@ -32,7 +32,7 @@ public final class FilteredCandidates
     private static final int MIN_BATCH_SIZE = 16;
     private static final int MAX_BATCH_SIZE = 1024;
 
-    private final Supplier<PrimaryKeyWithSortKey> candidates;
+    private final IntFunction<PrimaryKeyWithSortKey> candidates;
     @Nullable
     private final KeyFilter filter;
     private final int limit;
@@ -42,10 +42,11 @@ public final class FilteredCandidates
     private int retainedCount;
 
     /**
-     * @param candidates in the order of the query, {@code null} after the last one
+     * @param candidates in the order of the query, {@code null} after the last one. Each call tells how many candidates
+     * are needed at least, with the one that it gives.
      * @param filter {@code null} to let all candidates through
      */
-    FilteredCandidates(Supplier<PrimaryKeyWithSortKey> candidates, @Nullable KeyFilter filter, long tableRows, int limit)
+    FilteredCandidates(IntFunction<PrimaryKeyWithSortKey> candidates, @Nullable KeyFilter filter, long tableRows, int limit)
     {
         this.candidates = candidates;
         this.filter = filter;
@@ -54,13 +55,14 @@ public final class FilteredCandidates
     }
 
     /**
+     * @param needed how many candidates are needed at least, with this one
      * @return the next candidate, or {@code null} if there are no more
      */
     @Nullable
-    public PrimaryKeyWithSortKey next()
+    public PrimaryKeyWithSortKey next(int needed)
     {
         if (filter == null)
-            return candidates.get();
+            return candidates.apply(needed);
 
         while (retained.isEmpty())
         {
@@ -69,7 +71,7 @@ public final class FilteredCandidates
             int count = (int) Math.min(MAX_BATCH_SIZE, Math.max(MIN_BATCH_SIZE, missing * candidatesPerMatch));
             List<PrimaryKeyWithSortKey> batch = new ArrayList<>(count);
             PrimaryKeyWithSortKey candidate;
-            while (batch.size() < count && (candidate = candidates.get()) != null)
+            while (batch.size() < count && (candidate = candidates.apply(count - batch.size())) != null)
                 batch.add(candidate);
             if (batch.isEmpty())
                 return null;
