@@ -18,6 +18,9 @@
 
 package org.apache.cassandra.distributed.test;
 
+import java.util.Arrays;
+import java.util.List;
+
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -52,6 +55,39 @@ public abstract class CASCommonTestCases extends CASTestBase
         getCluster().coordinator(1).execute("UPDATE " + fullTableName + " SET v = 2 WHERE pk = 1 and ck = 1 IF v = 1", org.apache.cassandra.distributed.api.ConsistencyLevel.QUORUM);
         assertRows(getCluster().coordinator(1).execute("SELECT * FROM " + fullTableName + " WHERE pk = 1", org.apache.cassandra.distributed.api.ConsistencyLevel.SERIAL),
                    row(1, 1, 2));
+    }
+
+    @Test
+    public void testListsOfRowsWithoutCondition() throws Throwable
+    {
+        String fullTableName = KEYSPACE + "." + tableName();
+        getCluster().schemaChange("CREATE TABLE " + fullTableName + " (pk int, ck int, v int, l list<int>, static_l list<int> static, PRIMARY KEY (pk, ck))");
+
+        int pk = 0;
+        for (String column : new String[]{ "l", "static_l" })
+        {
+            String where = " WHERE pk = ?" + (column.equals("l") ? " AND ck = 2" : "");
+            assertBatchChangingList(fullTableName, ++pk, column, "UPDATE " + fullTableName + " SET " + column + " = " + column + " - [1]" + where, Arrays.asList(2));
+            assertBatchChangingList(fullTableName, ++pk, column, "UPDATE " + fullTableName + " SET " + column + "[0] = 9" + where, Arrays.asList(9, 2));
+            assertBatchChangingList(fullTableName, ++pk, column, "DELETE " + column + "[0] FROM " + fullTableName + where, Arrays.asList(2));
+        }
+    }
+
+    /**
+     * Runs the change of a list in a batch whose only condition is on another row, first with a condition that isn't met.
+     */
+    private void assertBatchChangingList(String fullTableName, int pk, String column, String change, List<Integer> expected)
+    {
+        org.apache.cassandra.distributed.api.ConsistencyLevel quorum = org.apache.cassandra.distributed.api.ConsistencyLevel.QUORUM;
+        for (int ck = 1; ck <= 2; ck++)
+            getCluster().coordinator(1).execute("INSERT INTO " + fullTableName + " (pk, ck, v, l, static_l) VALUES (?, ?, 1, [1, 2], [1, 2])", quorum, pk, ck);
+
+        String batch = "BEGIN BATCH UPDATE " + fullTableName + " SET v = 2 WHERE pk = ? AND ck = 1 IF v = %d; " + change + "; APPLY BATCH";
+        String select = "SELECT ck, " + column + " FROM " + fullTableName + " WHERE pk = ? AND ck = 2";
+        assertRows(getCluster().coordinator(1).execute(String.format(batch, 5), quorum, pk, pk), row(false, pk, 1, 1));
+        assertRows(getCluster().coordinator(1).execute(select, org.apache.cassandra.distributed.api.ConsistencyLevel.SERIAL, pk), row(2, Arrays.asList(1, 2)));
+        assertRows(getCluster().coordinator(1).execute(String.format(batch, 1), quorum, pk, pk), row(true));
+        assertRows(getCluster().coordinator(1).execute(select, org.apache.cassandra.distributed.api.ConsistencyLevel.SERIAL, pk), row(2, expected));
     }
 
     @Test
