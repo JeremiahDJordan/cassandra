@@ -47,6 +47,7 @@ import org.apache.cassandra.index.sai.disk.v10.V10CountingSearcher;
 import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexSearcher;
 import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
+import org.apache.cassandra.index.sai.iterators.KeyRangeTermIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
@@ -232,10 +233,8 @@ final class SegmentLocalUnionHelper
                     {
                         queryContext.checkpointPeriodically(i);
                         KeyRangeIterator memIter = indexContext.searchMemtable(queryContext, view.memtableIndexes, expressions.get(i), mergeRange, false);
-                        if (memIter != null && memIter.getMaxKeys() > 0)
+                        if (KeyRangeTermIterator.hasKeys(memIter))
                             outerIterators.add(memIter);
-                        else
-                            FileUtils.closeQuietly(memIter);
                     }
                 }
 
@@ -851,6 +850,12 @@ final class SegmentLocalUnionHelper
             this.delegate = delegate;
             this.referencedIndexes = referencedIndexes;
             this.context = context;
+        }
+
+        @Override
+        public int mergedIterators()
+        {
+            return delegate.mergedIterators();
         }
 
         @Override
