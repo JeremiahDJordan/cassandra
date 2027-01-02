@@ -866,6 +866,33 @@ final class JsonIndexView implements Closeable
         return shard.lastRow(key) < searchedRows(shard);
     }
 
+    /**
+     * @return false if the row can have been written after the view was taken
+     */
+    boolean hasNewest(RowKey key)
+    {
+        Set<Memtable> memtables = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Memtable memtable : fragment.memtables)
+            memtables.add(memtable);
+        boolean isAnyLive = false;
+        for (Memtable live : group.cfs.getTracker().getView().getAllMemtables())
+            isAnyLive |= !memtables.add(live);
+        // else one that is newer than all of these can have been flushed
+        if (!isAnyLive)
+            return false;
+        for (Memtable memtable : memtables)
+        {
+            if (memtable.getPartition(key.partitionKey) == null)
+                continue;
+            if (!isComplete(memtable, key.partitionKey))
+                return false;
+            MemtableDocuments.Shard shard = documentsOf(memtable).shard(key.partitionKey);
+            if (shard.lastRow(key) >= searchedRows(shard))
+                return false;
+        }
+        return true;
+    }
+
     private int searchedRows(MemtableDocuments.Shard documents)
     {
         for (int i = 0; i < shards.size(); i++)

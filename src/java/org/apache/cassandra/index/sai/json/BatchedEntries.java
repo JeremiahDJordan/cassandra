@@ -77,6 +77,10 @@ abstract class BatchedEntries implements SortedEntries
     @Nullable
     SortedPlace after;
 
+    /** The place that all entries come after, that of the last row of the page before. */
+    @Nullable
+    private final SortedPlace from;
+
     /** The readers of the memory of the view. */
     private final OpOrder.Group reading;
     private final JsonIndexGroup group;
@@ -90,6 +94,8 @@ abstract class BatchedEntries implements SortedEntries
     /** The rows that were read for their place, by that. Those that aren't indexed whole are among them. */
     @Nullable
     Queue<Found> notWhole;
+    /** How many of them were written after the view was taken. */
+    private int writtenSince;
     boolean isOver;
     /** The number of all that match, as {@link JsonMatches} takes it. */
     @Nullable
@@ -137,6 +143,7 @@ abstract class BatchedEntries implements SortedEntries
         this.ranges = ranges;
         this.order = order;
         this.after = after;
+        this.from = after;
         this.nowInSec = nowInSec;
         this.work = work;
         this.isOver = expression.query().filter().kind() == Filter.Kind.NOTHING;
@@ -180,6 +187,7 @@ abstract class BatchedEntries implements SortedEntries
         this.expression = expression;
         this.ranges = others.ranges;
         this.order = expression.order();
+        this.from = null;
         this.nowInSec = others.nowInSec;
         this.work = others.work;
         this.isOver = others.isOver;
@@ -232,7 +240,7 @@ abstract class BatchedEntries implements SortedEntries
                 continue;
             // even if it has become known that this one is replaced: a newer one at the same place may not be found any more
             next = isRead ? notWhole.poll() : pass();
-            if (isRead)
+            if (isRead && (after == null || order.compare(next.place, after) > 0))
                 after = next.place;
             if (next == null || isRead || !isPlacedByRead(next))
                 break;
@@ -414,7 +422,7 @@ abstract class BatchedEntries implements SortedEntries
     }
 
     /**
-     * @return the entry of a row at the place that it has as a whole, {@code null} if it doesn't match the filter or comes before the search
+     * @return the entry of a row at the place that it has as a whole, {@code null} if it doesn't match the filter or comes before the page
      */
     @Nullable
     final Found readForPlace(JsonIndexView.Source source, int row) throws IOException
@@ -425,7 +433,21 @@ abstract class BatchedEntries implements SortedEntries
         Row current = row(read(key), key);
         // the caller tests whether it is still alive
         SortedPlace place = current == null ? null : expression.place(key, current, timeOfPlace(), work);
-        return place == null || after != null && order.compare(place, after) <= 0 ? null : new Found(place, source, row, source.timestamp(row));
+        return place == null || from != null && order.compare(place, from) <= 0 ? null : new Found(place, source, row, source.timestamp(row));
+    }
+
+    /**
+     * Adds a row that was read at another place than that of its entry, if the searches of this view don't find it there as it was written later.
+     */
+    final void addWrittenSince(JsonIndexView.Source source, int row) throws IOException
+    {
+        if (view.hasNewest(source.rowKey(row)))
+            return;
+        Found placed = readForPlace(source, row);
+        if (placed == null)
+            return;
+        work.hold(this, view, (long) BYTES_OF_A_READ_ENTRY * ++writtenSince);
+        notWhole.add(placed);
     }
 
     /**

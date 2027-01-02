@@ -594,10 +594,15 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
         // places can have long texts, so a list also ends with the hit that makes them too large for a message
         long placeBytes = 0;
         long maxPlaceBytes = DatabaseDescriptor.getInternodeMaxMessageSizeInBytes() / 8;
+        boolean isInOrder = true;
+        boolean isLast = false;
         while (found.size() < hits && placeBytes < maxPlaceBytes)
         {
             if (!partitions.hasNext())
-                return answer(found, true, placed);
+            {
+                isLast = true;
+                break;
+            }
 
             try (UnfilteredRowIterator partition = partitions.next())
             {
@@ -611,11 +616,14 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
                     // no row after one that doesn't fit, as the bytes only grow
                     hasRow = rowBytes <= maxRowBytes;
                 }
+                isInOrder &= found.isEmpty() || order.comparator().compare(found.get(found.size() - 1).place, place) < 0;
                 found.add(new SortedReadResponse.Hit(place, digestVersion() == 0 ? null : digest(partition, row), hasRow ? response(withRow(partition, row), isLocal) : null));
                 placeBytes += place.serializedSize();
             }
         }
-        return answer(found, false, placed);
+        if (!isInOrder)
+            found.sort((left, right) -> order.comparator().compare(left.place, right.place));
+        return answer(found, isLast, placed);
     }
 
     private SortedReadResponse answer(List<SortedReadResponse.Hit> found, boolean isLast, @Nullable PlacedRows placed)

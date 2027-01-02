@@ -19,12 +19,16 @@ import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.OptionalLong;
 import java.util.Queue;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
@@ -182,6 +186,11 @@ public final class JsonSortedSearcher implements Index.Searcher
         private boolean isEnd;
         private boolean isClosed;
         private SortedPlace place;
+        private ImmutableBTreePartition partition;
+        private Row row;
+        private final MovedRows moved = new MovedRows(order.expression.order(), command.after());
+        /** Whether the entry of {@link #rows} comes after a row that was given before it. */
+        private boolean isWaiting;
         private final ReadExecutionController controller;
         /** The number of all matches, if that was counted before the first row. */
         private OptionalLong countedFirst = OptionalLong.empty();
@@ -257,22 +266,41 @@ public final class JsonSortedSearcher implements Index.Searcher
 
         private boolean advance() throws IOException
         {
-            while (rows.next(command.rowLimit() - hitKeys.size()))
+            while (true)
             {
+                int wanted = command.rowLimit() - hitKeys.size();
+                boolean hasEntry = isWaiting || rows.next(wanted);
+                isWaiting = false;
+                MovedRows.Moved before = moved.takeUpTo(hasEntry ? rows.entry.place : null);
+                if (before != null)
+                {
+                    isWaiting = hasEntry;
+                    return give(before.place, before.partition, before.row);
+                }
+                if (!hasEntry)
+                    return false;
                 SortedEntries.Entry entry = rows.entry;
                 // it can have been asked for before the hit was known
                 if (hitKeys.contains(entry.place.key))
                     continue;
+                // what was read last counts
+                moved.remove(entry.place.key);
                 // A narrow filter charges the words of each row even when the lists find it first.
                 if (rows.matches(order.fewRows == NarrowSearch.NOT_FEW))
-                {
-                    place = entry.place;
-                    hitKeys.add(place.key);
-                    return true;
-                }
+                    return give(entry.place, rows.partition, rows.row);
                 entries.rejected(entry, rows.partition.partitionLevelDeletion(), rows.row);
+                if (rows.row != null && rows.place != null)
+                    moved.add(rows.place, rows.partition, rows.row, wanted);
             }
-            return false;
+        }
+
+        private boolean give(SortedPlace place, ImmutableBTreePartition partition, Row row)
+        {
+            this.place = place;
+            this.partition = partition;
+            this.row = row;
+            hitKeys.add(place.key);
+            return true;
         }
 
         @Override
@@ -281,7 +309,7 @@ public final class JsonSortedSearcher implements Index.Searcher
             if (!hasNext())
                 throw new NoSuchElementException();
             hasNext = false;
-            return command.withRow(rows.partition.unfilteredIterator(), rows.row);
+            return command.withRow(partition.unfilteredIterator(), row);
         }
 
         @Override
@@ -358,6 +386,74 @@ public final class JsonSortedSearcher implements Index.Searcher
                 command.isAborted();
                 index.onSearchEnd(work.counts(started));
             }
+        }
+    }
+
+    /**
+     * Rows that were read at another place than that of their entry. If they were written after the search began, the index doesn't find them there.
+     */
+    private static final class MovedRows
+    {
+        private static final class Moved
+        {
+            private final SortedPlace place;
+            private final ImmutableBTreePartition partition;
+            private final Row row;
+
+            private Moved(SortedPlace place, ImmutableBTreePartition partition, Row row)
+            {
+                this.place = place;
+                this.partition = partition;
+                this.row = row;
+            }
+        }
+
+        private final Comparator<SortedPlace> order;
+        /** Of the last row of the page before. */
+        @Nullable
+        private final SortedPlace after;
+        private final TreeMap<SortedPlace, Moved> byPlace;
+        private final Map<RowKey, SortedPlace> places = new HashMap<>();
+
+        private MovedRows(Comparator<SortedPlace> order, @Nullable SortedPlace after)
+        {
+            this.order = order;
+            this.after = after;
+            this.byPlace = new TreeMap<>(order);
+        }
+
+        /**
+         * @param wanted how many rows are missing, so that later ones aren't needed
+         */
+        private void add(SortedPlace place, ImmutableBTreePartition partition, Row row, int wanted)
+        {
+            if (after != null && order.compare(place, after) <= 0)
+                return;
+            byPlace.put(place, new Moved(place, partition, row));
+            places.put(place.key, place);
+            while (byPlace.size() > wanted)
+                places.remove(byPlace.pollLastEntry().getKey().key);
+        }
+
+        private void remove(RowKey key)
+        {
+            SortedPlace place = places.isEmpty() ? null : places.remove(key);
+            if (place != null)
+                byPlace.remove(place);
+        }
+
+        /**
+         * @param next {@code null} for all
+         * @return the first row that comes no later than the next entry
+         */
+        @Nullable
+        private Moved takeUpTo(@Nullable SortedPlace next)
+        {
+            if (byPlace.isEmpty() || next != null && order.compare(byPlace.firstKey(), next) > 0)
+                return null;
+            Moved first = byPlace.pollFirstEntry().getValue();
+            places.remove(first.place.key);
+            return first;
         }
     }
 

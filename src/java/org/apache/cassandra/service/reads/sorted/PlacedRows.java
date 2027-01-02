@@ -18,7 +18,8 @@ package org.apache.cassandra.service.reads.sorted;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 
 /**
- * The rows of a search that knows their places already, each as a partition of its own.
+ * The rows of a search that knows their places already, each as a partition of its own. They come in order, but a row that moved during the search can come later. As many
+ * as were asked for are the first ones.
  */
 public interface PlacedRows extends UnfilteredPartitionIterator
 {
