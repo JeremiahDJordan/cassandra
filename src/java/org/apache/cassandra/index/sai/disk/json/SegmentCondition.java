@@ -1204,6 +1204,8 @@ public final class SegmentCondition
     {
         if (id() != null)
             FilterCache.instance.use(id);
+        else if (!grams.isEmpty())
+            FilterCache.instance.use(PatternMatches.key(pattern, prefix));
         for (SegmentCondition member : members)
             member.use();
     }

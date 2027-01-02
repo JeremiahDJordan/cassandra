@@ -913,7 +913,8 @@ New features
     - A search that names a masked column needs the SELECT_MASKED or UNMASK permission for it, and its sorted pages and
       score() need UNMASK.
     - A node keeps the rows that match a list of values, a range or several words of a filter on JSON indexes from the
-      second search with the same condition on, and those of patterns on strings from the first one on.
+      second search with the same condition on, and those of patterns on strings from the first one on, or from the second
+      one on if the path is in pattern_paths.
       json_index_filter_cache_size in cassandra.yaml is the heap for that, by default 5% of it and at most 1 GiB. With 0
       nothing is kept, and each page of a pattern looks for its rows again. nodetool setcachecapacity changes it at
       runtime. A search that is refused because its filter is too large or too expensive can succeed later, when these

@@ -77,7 +77,7 @@ public final class PatternMatches implements Closeable
     private final byte[] elements;
     /** The rows of the keys of the pattern, the fewest first, or {@code null} if the path doesn't have them. */
     @Nullable
-    private final List<KeyRows> grams;
+    private List<KeyRows> grams;
     private boolean hasStrings;
     private boolean hasElements;
     /** What the walk reads. */
@@ -141,6 +141,17 @@ public final class PatternMatches implements Closeable
     PatternMatches(SegmentReader segment, SegmentCondition condition, SegmentCursor cursor, long rowsLeft) throws IOException
     {
         this(segment, condition, cursor, rowsLeft, condition.work, condition.walked);
+        if (grams == null || lookup == null)
+            return;
+        try
+        {
+            findOrTake(rowsLeft);
+        }
+        catch (Throwable t)
+        {
+            close();
+            throw t;
+        }
     }
 
     private PatternMatches(SegmentReader segment, SegmentCondition condition, SegmentCursor cursor, long rowsLeft, SearchLimit work, Set<Long> walked) throws IOException
@@ -487,7 +498,83 @@ public final class PatternMatches implements Closeable
         }
     }
 
-    private static HashCode key(StringPattern pattern, byte[] prefix)
+    /**
+     * Takes the rows that a search has found before. If the pattern comes again they are found for the next ones, unless fewer rows than that have to be looked up.
+     */
+    private void findOrTake(long rowsLeft) throws IOException
+    {
+        Found kept = found(segment, condition);
+        if (kept == null || !kept.isComplete)
+        {
+            HashCode key = key(pattern, prefix);
+            // the rows that match, and the doubtful ones
+            long bytes = 2 * Math.min(Integer.BYTES * count, segment.rowCount() / Byte.SIZE);
+            if (rowsLeft < count || isWalkCheaper(1) || !FilterCache.instance.isWanted(key, bytes))
+                return;
+            SearchLimit limit = steps.limit();
+            long mostSteps = count * (SearchSteps.LOOKUP + SearchSteps.ENTRY + (long) SearchSteps.ROW_TESTED * (grams.size() - 1));
+            if (!limit.tryHold(segment, this, bytes) || !limit.spendOnKeptRows(mostSteps))
+            {
+                limit.release(segment, this);
+                FilterCache.instance.onRefusal(key);
+                return;
+            }
+            try
+            {
+                // each step counts when it is taken
+                limit.giveBack(mostSteps, 0, 0, 0);
+                kept = findByGrams();
+            }
+            catch (Throwable t)
+            {
+                FilterCache.instance.onFailure(key);
+                throw t;
+            }
+            limit.release(segment, this);
+            walked.add(segment.id());
+            walked.add(idOfAll());
+            FilterCache.instance.put(segment.id(), key, kept);
+            if (!FilterCache.instance.has(segment.id(), key))
+                FilterCache.instance.onRefusal(key);
+            keep(segment, pattern, prefix, kept, limit);
+        }
+        found = kept;
+        FileUtils.closeQuietly(grams);
+        grams = null;
+    }
+
+    private Found findByGrams() throws IOException
+    {
+        long stepsBefore = steps.total();
+        RowSet.Builder rows = new RowSet.Builder(segment.rowCount(), bytes -> true, 0);
+        RowSet.Builder undecided = new RowSet.Builder(segment.rowCount(), bytes -> true, 0);
+        doubtful = new IntArrayList();
+        try (PostingList all = new RowsWithGrams(true))
+        {
+            for (int row = all.nextPosting(); row != PostingList.END_OF_STREAM; row = all.nextPosting())
+            {
+                rows.add(row);
+                if (doubtful.size() == ROWS_TESTED_AT_ONCE)
+                    addDoubtfulTo(undecided);
+            }
+            addDoubtfulTo(undecided);
+        }
+        finally
+        {
+            doubtful = null;
+        }
+        long taken = steps.total() - stepsBefore;
+        RowSet found = rows.build().compact();
+        return new Found(found, null, undecided.build().compact(), found.size(), true, taken, taken);
+    }
+
+    private void addDoubtfulTo(RowSet.Builder rows)
+    {
+        rows.add(doubtful.toIntArray(), 0, doubtful.size());
+        doubtful.clear();
+    }
+
+    static HashCode key(StringPattern pattern, byte[] prefix)
     {
         return Hashing.sha256().newHasher()
                       .putInt(SegmentCondition.Kind.PATTERN.ordinal())

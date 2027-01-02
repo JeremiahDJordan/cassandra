@@ -22,6 +22,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -49,6 +50,7 @@ import org.apache.cassandra.service.CacheService;
 import org.apache.cassandra.utils.ObjectSizes;
 
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
+import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -207,6 +209,117 @@ public class FilterCacheTest extends JsonIndexTester
             writeRow(random, pk);
         flush();
         assertSameWithCache(searches, "after the truncate");
+    }
+
+    /**
+     * A pattern whose rows are found by its pieces. The index doesn't have all of a long string, so only its row tells whether it matches.
+     */
+    @Test
+    public void testRowsOfAPatternWithPieces()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, price int, code text, codes set<text>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'pattern_paths': 'code,codes'}");
+        Random random = new Random(3);
+        List<Set<String>> codes = new ArrayList<>();
+        for (int pk = 0; pk < 5000; pk++)
+        {
+            String code = (pk % 50 == 0 ? "p".repeat(130) : "") + random.nextInt(100_000) + '-' + random.nextInt(1000);
+            Set<String> others = Set.of("x" + random.nextInt(100_000), (pk % 70 == 0 ? "q".repeat(130) : "") + random.nextInt(100_000));
+            execute("INSERT INTO %s (pk, price, code, codes) VALUES (?, ?, ?, ?)", pk, pk % 20, code, others);
+            // searches look for one of the two columns in half of the rows
+            codes.add(pk % 2 == 0 ? Set.of(code) : others);
+            if (pk == 3000 || pk == 4500)
+                flush();
+        }
+        for (int i = 0; i < 20; i++)
+        {
+            boolean isSet = i % 2 == 1;
+            String piece = String.valueOf(100 + random.nextInt(900));
+            long expected = 0;
+            for (int pk = isSet ? 1 : 0; pk < codes.size(); pk += 2)
+            {
+                if (codes.get(pk).stream().anyMatch(code -> code.contains(piece)))
+                    expected++;
+            }
+            String ofHalf = filter("{\"wildcard\": {\"" + (isSet ? "codes" : "code") + "\": \"*" + piece + "*\"}}",
+                                   "{\"terms\": {\"price\": [" + IntStream.range(0, 10).mapToObj(n -> String.valueOf(2 * n + (isSet ? 1 : 0))).collect(Collectors.joining(", ")) + "]}}");
+            for (int time = 0; time < 5; time++)
+            {
+                assertThat(count(ofHalf)).as(piece + ' ' + time).isDeepEqualTo(new Object[][]{ row(expected) });
+                assertThat(execute("SELECT pk FROM %s WHERE expr(" + index + ", '{" + ofHalf + "}') LIMIT 5000").size()).as(piece + ' ' + time).isEqualTo((int) expected);
+            }
+        }
+        String search = filter("{\"wildcard\": {\"code\": \"*477*\"}}");
+        for (int time = 0; time < 2; time++)
+            count(search);
+        long found = FilterCache.instance.metrics().misses();
+        long taken = FilterCache.instance.metrics().hits();
+        for (int time = 0; time < 3; time++)
+            count(search);
+        assertThat(FilterCache.instance.metrics().misses()).isEqualTo(found);
+        assertThat(FilterCache.instance.metrics().hits() - taken).isGreaterThanOrEqualTo(3 * 2);
+    }
+
+    /**
+     * To find all rows of a pattern for later searches costs more than a page of them, which must not be refused for it. A second condition leaves ten rows.
+     */
+    @Test
+    public void testRepeatedPageOfAPatternWithPieces()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, price int, code text)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'pattern_paths': 'code'}");
+        Random random = new Random(1);
+        for (int pk = 0; pk < 20_000; pk++)
+            execute("INSERT INTO %s (pk, price, code) VALUES (?, ?, ?)", pk, pk % 2000, letters(random, 50) + (pk % 33 == 0 ? "777" : "") + letters(random, 55));
+        flush();
+        String pattern = "{\"wildcard\": {\"code\": \"*777*\"}}";
+        try (WithProperties properties = new WithProperties().set(JSON_INDEX_SEARCH_STEP_LIMIT, 300_000))
+        {
+            for (int time = 0; time < 4; time++)
+            {
+                assertThat(sortedPage(filter(pattern))).as("time " + time).isEqualTo(3);
+                assertThat(sortedPage(filter("{\"term\": {\"price\": 33}}", pattern))).as("time " + time).isEqualTo(1);
+            }
+        }
+    }
+
+    /**
+     * Any row with an array may not match, so the cache has two sets of rows for the pattern.
+     */
+    @Test
+    public void testPatternWithPiecesInASmallCache()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, price int, codes set<text>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'pattern_paths': 'codes'}");
+        Random random = new Random(1);
+        for (int pk = 0; pk < 20_000; pk++)
+            execute("INSERT INTO %s (pk, price, codes) VALUES (?, ?, ?)", pk, pk % 2000, Set.of(letters(random, 50) + (pk % 15 == 0 ? "777" : "") + letters(random, 55), letters(random, 100)));
+        flush();
+        // an entry can have one of the sets, but not both
+        FilterCache.instance.setCapacity(64_000);
+        String search = filter("{\"wildcard\": {\"codes\": \"*777*\"}}");
+        for (int time = 0; time < 2; time++)
+            assertThat(sortedPage(search)).isEqualTo(3);
+        long found = FilterCache.instance.metrics().misses();
+        for (int time = 0; time < 4; time++)
+            assertThat(sortedPage(search)).isEqualTo(3);
+        assertThat(FilterCache.instance.metrics().misses()).isEqualTo(found);
+    }
+
+    private int sortedPage(String filter)
+    {
+        return execute("SELECT pk FROM %s WHERE expr(" + index + ", '{" + filter + ", \"sort\": [{\"price\": \"asc\"}]}') LIMIT 3").size();
+    }
+
+    private static String letters(Random random, int count)
+    {
+        StringBuilder text = new StringBuilder(count);
+        for (int i = 0; i < count; i++)
+            text.append((char) ('a' + random.nextInt(26)));
+        return text.toString();
     }
 
     /**
