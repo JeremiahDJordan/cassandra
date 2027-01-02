@@ -17,6 +17,8 @@
 package org.apache.cassandra.index.sai.cql;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -220,6 +222,39 @@ public class FormatJALikeParityNetworkStorageTest
             assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v LIKE 'a%%_99'"), endWith99.toArray(new Object[0][]));
             ChunkCache.instance.clear();
             assertRows(execute("SELECT pk FROM %s WHERE v LIKE 'a_50x'"), row(-1));
+        }
+
+        @Test
+        public void testOrderedWalkLoadsMoreTheLongerItIs() throws Throwable
+        {
+            createTableWithManyBlocks("");
+            for (String order : new String[]{ " ORDER BY v ASC", " ORDER BY v DESC" })
+            {
+                // no value has a z, so these go on to the end, over all blocks and over those that the trie gives
+                assertTermsWaits("v LIKE '%%zz%%'" + order + " LIMIT 10", 20, 8);
+                assertTermsWaits("v LIKE '_z%%'" + order + " LIMIT 10", 15, 9);
+                // and these find their row in the first block
+                assertThat(termsBytes(readsOfSearch("v LIKE '%%a%%'" + order + " LIMIT 1"))).isLessThanOrEqualTo(4L * PageAware.PAGE_SIZE);
+            }
+        }
+
+        @Test
+        public void testOrderedWalkOverSeveralSteps() throws Throwable
+        {
+            createTableWithManyBlocks("");
+            // a few rows in each block, found in all blocks and in those that the trie gives
+            for (String filter : new String[]{ "v LIKE '%%ab%%'", "v LIKE '_a%%b'" })
+            {
+                List<String> expected = Arrays.stream(getRows(execute("SELECT v FROM %s WHERE " + filter))).map(row -> (String) row[0]).sorted().collect(Collectors.toList());
+                assertThat(expected.size()).as(filter).isGreaterThan(30);
+                for (String order : new String[]{ "ASC", "DESC" })
+                {
+                    ChunkCache.instance.clear();
+                    assertThat(Arrays.stream(getRows(execute("SELECT v FROM %s WHERE " + filter + " ORDER BY v " + order + " LIMIT 1000"))).map(row -> (String) row[0]))
+                        .as(filter + ' ' + order).containsExactlyElementsOf(expected);
+                    Collections.reverse(expected);
+                }
+            }
         }
 
         private void assertTermsWaits(String filter, int minPages, int maxWaits) throws Throwable

@@ -29,6 +29,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.filesystem.NetworkFileSystem;
 import org.apache.cassandra.io.filesystem.StorageReads;
 import org.apache.cassandra.io.storage.NetworkStorageProvider;
+import org.apache.cassandra.io.util.PageAware;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -168,10 +169,10 @@ public class FormatJAFilteredOrderByNetworkStorageTest
                 return null;
             });
 
-            long headTermsReads = headReads.reads().stream().filter(r -> "SAI TermsData.db".equals(r.kind)).count();
-            long fullTermsReads = fullDictReads.reads().stream().filter(r -> "SAI TermsData.db".equals(r.kind)).count();
-            assertThat(fullTermsReads).isGreaterThan(8L);
-            assertThat(headTermsReads).isLessThan(fullTermsReads / 2);
+            long headTermsBytes = headReads.reads().stream().filter(r -> "SAI TermsData.db".equals(r.kind)).mapToLong(r -> r.bytes).sum();
+            long fullTermsBytes = fullDictReads.reads().stream().filter(r -> "SAI TermsData.db".equals(r.kind)).mapToLong(r -> r.bytes).sum();
+            assertThat(fullTermsBytes).isGreaterThan(8L * PageAware.PAGE_SIZE);
+            assertThat(headTermsBytes).isLessThan(fullTermsBytes / 2);
         }
     }
 }

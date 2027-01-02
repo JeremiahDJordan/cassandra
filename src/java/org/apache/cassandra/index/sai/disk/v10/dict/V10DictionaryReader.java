@@ -1396,6 +1396,9 @@ public final class V10DictionaryReader implements Closeable
      * Loads ranges of blocks into the chunk cache while the ones before them are read. Does nothing until the first page is
      * missing. Then it goes on in steps of half of what a search may load at once, and asks for the next step when the reader
      * begins with the last one, so that the cache doesn't lose pages before they are read.
+     * <p>
+     * For a reader that can stop early the steps begin with two pages and double. Until they have their full size, the next one
+     * is asked for after the last one is read, so that at most about as much is read in vain as was needed.
      */
     private final class RangesAhead implements V10RebuffererPageSource.LoadsAhead, Closeable
     {
@@ -1407,14 +1410,19 @@ public final class V10DictionaryReader implements Closeable
         private final long[] ends;
         private final long end;
         private final int count;
+        private final boolean canStopEarly;
+        private final boolean ascending;
         private final QueryContext context;
         private final long chunkSize = termsFile.rebuffererFactory().chunkSize();
         // null until a page is missing
         @Nullable
         private Prefetches prefetches;
-        private long stepSize;
-        private long stepStart;
+        private long stepSize = chunkSize;
+        private boolean isLastStepAccepted = true;
+        // the next step is asked for when the reader comes to this position, or before it if it goes backwards
+        private long nextStepAt;
         private int range;
+        // where the next step begins, or ends if the reader goes backwards
         private long nextPosition;
 
         /**
@@ -1423,12 +1431,7 @@ public final class V10DictionaryReader implements Closeable
          */
         private RangesAhead(long base, long[] starts, long[] ends, int count, QueryContext context)
         {
-            this.base = base;
-            this.starts = starts;
-            this.ends = ends;
-            this.end = 0;
-            this.count = count;
-            this.context = context;
+            this(base, starts, ends, 0, count, false, true, context);
         }
 
         /**
@@ -1437,12 +1440,22 @@ public final class V10DictionaryReader implements Closeable
          */
         private RangesAhead(long start, long end, QueryContext context)
         {
-            this.base = start;
-            this.starts = null;
-            this.ends = null;
+            this(start, null, null, end, 1, false, true, context);
+        }
+
+        private RangesAhead(long base, @Nullable long[] starts, @Nullable long[] ends, long end, int count,
+                            boolean canStopEarly, boolean ascending, QueryContext context)
+        {
+            this.base = base;
+            this.starts = starts;
+            this.ends = ends;
             this.end = end;
-            this.count = 1;
+            this.count = count;
+            this.canStopEarly = canStopEarly;
+            this.ascending = ascending;
             this.context = context;
+            this.range = ascending ? 0 : count - 1;
+            this.nextPosition = ascending ? 0 : Long.MAX_VALUE;
         }
 
         /**
@@ -1450,46 +1463,94 @@ public final class V10DictionaryReader implements Closeable
          */
         private void beforeRead(int range, long position)
         {
-            this.range = Math.max(this.range, range);
-            if (prefetches != null && this.range < count && position >= stepStart)
-                loadStep(position);
+            this.range = ascending ? Math.max(this.range, range) : Math.min(this.range, range);
+            if (prefetches != null)
+                loadNextStep(position);
         }
 
+        /**
+         * Called for the first missing page, and later for those in the middle of a block.
+         */
         @Override
         public void beforeWait(long position)
         {
             if (prefetches != null)
+            {
+                loadNextStep(position);
                 return;
+            }
             prefetches = context.prefetches().part();
-            stepSize = chunkSize;
-            loadStep(position);
+            if (canStopEarly)
+                nextStepAt = afterChunkOf(position);
+            else
+                loadStep(position);
+        }
+
+        private void loadNextStep(long position)
+        {
+            if (isAnyLeft() && (ascending ? position >= nextStepAt : position < nextStepAt))
+                loadStep(position);
+        }
+
+        private boolean isAnyLeft()
+        {
+            return range >= 0 && range < count;
+        }
+
+        /**
+         * The reader loads the chunk of its block itself.
+         */
+        private long afterChunkOf(long position)
+        {
+            long chunk = position & -chunkSize;
+            return ascending ? chunk + chunkSize : chunk;
         }
 
         private void loadStep(long position)
         {
-            // the reader loads the chunk of its block itself
-            nextPosition = Math.max(nextPosition, (position & -chunkSize) + chunkSize);
-            stepStart = Long.MAX_VALUE;
             // less is available while the last step or something else is loading
-            stepSize = Math.max(stepSize, prefetches.available() / 2 & -chunkSize);
+            long fullSize = Math.max(stepSize, prefetches.available() / 2 & -chunkSize);
+            if (!canStopEarly)
+                stepSize = fullSize;
+            else if (isLastStepAccepted)
+                stepSize = Math.min(stepSize * 2, fullSize);
+            isLastStepAccepted = true;
+            nextPosition = ascending ? Math.max(nextPosition, afterChunkOf(position)) : Math.min(nextPosition, afterChunkOf(position));
+            long stepStart = nextPosition;
+            boolean isFirst = true;
             long left = stepSize;
-            while (range < count && left > 0)
+            while (isAnyLeft() && left > 0)
             {
                 context.checkpoint();
-                long from = Math.max(nextPosition, (starts == null ? base : base + starts[range]) & -chunkSize);
+                long from = (starts == null ? base : base + starts[range]) & -chunkSize;
                 long to = endOfRange();
+                if (ascending)
+                    from = Math.max(from, nextPosition);
+                else
+                    to = Math.min(to, nextPosition);
                 if (from < to)
                 {
-                    stepStart = Math.min(stepStart, from);
-                    long stepEnd = Math.min(to, from + left);
-                    left -= stepEnd - from;
-                    nextPosition = prefetches.ask(termsFile, from, stepEnd);
-                    if (nextPosition < to)
+                    if (isFirst)
+                        stepStart = ascending ? from : to;
+                    isFirst = false;
+                    // pages are asked for in ascending order, and a reader that goes backwards needs the last ones first
+                    long size = ascending ? left : Math.min(left, Math.max(chunkSize, prefetches.available()));
+                    boolean isWholeRange = to - from <= size;
+                    if (!isWholeRange && ascending)
+                        to = from + size;
+                    else if (!isWholeRange)
+                        from = to - size & -chunkSize;
+                    left -= to - from;
+                    long asked = prefetches.ask(termsFile, from, to);
+                    isLastStepAccepted = asked >= to && (isWholeRange || left <= 0);
+                    nextPosition = ascending ? asked : asked > from ? from : to;
+                    if (asked < to || !isWholeRange)
                         break;
                 }
-                range++;
+                range += ascending ? 1 : -1;
             }
             prefetches.start();
+            nextStepAt = stepSize < fullSize ? nextPosition : stepStart;
         }
 
         /**
@@ -3001,6 +3062,8 @@ public final class V10DictionaryReader implements Closeable
         @Nullable
         private final long[] candidateOffsets;
         private int candidateIdx;
+        @Nullable
+        private RangesAhead ahead;
         private long nextBlockPos;
         private long currentBlockPos = -1L;
         private boolean blockLoaded = false;
@@ -3173,7 +3236,10 @@ public final class V10DictionaryReader implements Closeable
                     this.candidateIdx = ascending ? 0 : collector.count - 1;
                     this.nextBlockPos = -1L;
                     this.exhausted = false;
-                    this.termsSource = new V10RebuffererPageSource(termsFile);
+                    if (loadsAhead && context != null)
+                        this.ahead = new RangesAhead(meta.blocksStart, candidateOffsets, candidateOffsets, 0, candidateOffsets.length, true, ascending, context);
+                    this.termsSource = new V10RebuffererPageSource();
+                    this.termsSource.attach(termsFile, ahead);
                     this.termsCursor = new V10PageCursor(this.termsSource);
                     return;
                 }
@@ -3227,7 +3293,16 @@ public final class V10DictionaryReader implements Closeable
             {
                 this.nextBlockPos = ascending ? fPos : lPos;
                 this.termsSource = initSource;
-                this.termsCursor = initCursor;
+                if (loadsAhead && context != null)
+                {
+                    this.ahead = new RangesAhead(fPos, null, null, lPos, 1, true, ascending, context);
+                    initSource.attach(termsFile, ahead);
+                    this.termsCursor = new V10PageCursor(initSource);
+                }
+                else
+                {
+                    this.termsCursor = initCursor;
+                }
             }
         }
 
@@ -3560,11 +3635,15 @@ public final class V10DictionaryReader implements Closeable
                 if (candidateOffsets != null)
                 {
                     blkPos = meta.blocksStart + candidateOffsets[candidateIdx];
+                    if (ahead != null)
+                        ahead.beforeRead(candidateIdx, blkPos);
                     candidateIdx = ascending ? candidateIdx + 1 : candidateIdx - 1;
                 }
                 else
                 {
                     blkPos = nextBlockPos;
+                    if (ahead != null)
+                        ahead.beforeRead(0, blkPos);
                 }
                 currentBlockPos = blkPos;
                 boolean sectionBFirst = matchingRows != null
@@ -3683,7 +3762,7 @@ public final class V10DictionaryReader implements Closeable
                 secBCursor.clear();
             if (secBEntry != null)
                 secBEntry.clear();
-            FileUtils.closeQuietly(currentPostings, view, termsSource);
+            FileUtils.closeQuietly(currentPostings, view, termsSource, ahead);
         }
     }
 }
