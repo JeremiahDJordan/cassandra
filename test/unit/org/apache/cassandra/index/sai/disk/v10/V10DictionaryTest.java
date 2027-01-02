@@ -760,6 +760,8 @@ public class V10DictionaryTest
             oracle.put("😀", new int[]{ 3 });
             oracle.put("日_本", new int[]{ 4 });
             oracle.put("日x本", new int[]{ 5 });
+            oracle.put("xé", new int[]{ 6 });
+            oracle.put("日é本", new int[]{ 7 });
             for (int i = 0; i < 1600; i++)
             {
                 String key = String.format("grp_%02d/item_%04d_%s", i % 19, i, (i % 13 == 0) ? "hit" : "miss");
@@ -796,6 +798,10 @@ public class V10DictionaryTest
                 LikePatterns.patternAutomaton("grp_0_/item_0__0_hit"),
                 LikePatterns.patternAutomaton("_"),
                 LikePatterns.patternAutomaton("日_本"),
+                LikePatterns.patternAutomaton("__p%"),
+                LikePatterns.patternAutomaton("_é%"),
+                LikePatterns.compileFuzzy(Operator.FUZZY, "grp_07/item_0007_mis", 2, ""),
+                LikePatterns.compileFuzzy(Operator.FUZZY, "日x本é", 2, ""),
                 LikePatterns.patternAutomaton("grp_00/item_0000_hit"), // SINGLE
                 LikePatterns.patternAutomaton("%"), // ALL
                 new CompiledAutomaton(Automata.makeEmpty(), true, true) // NONE

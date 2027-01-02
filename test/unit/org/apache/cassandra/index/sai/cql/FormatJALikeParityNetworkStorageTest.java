@@ -231,6 +231,29 @@ public class FormatJALikeParityNetworkStorageTest
         }
 
         @Test
+        public void testTwoEditsReadOnlyBlocksWithSimilarStarts() throws Throwable
+        {
+            SAIUtil.setCurrentVersion(Version.JA);
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text)");
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+            // enough strings with the same start that the blocks of the others aren't read along
+            for (int i = 0; i < 40000; i++)
+                execute("INSERT INTO %s (pk, v) VALUES (?, ?)", i, String.format("%s%05d", String.valueOf((char) ('a' + i % 4)).repeat(8), i));
+            flush();
+
+            long allBlocks = termsBytes(readsOfSearch("v LIKE '%%x%%y%%'"));
+            assertThat(allBlocks).isGreaterThan(20L * PageAware.PAGE_SIZE);
+            assertRows(execute("SELECT pk FROM %s WHERE v FUZZY 'bbbbbbbb1xxxx'~2"));
+            assertThat(termsBytes(readsOfSearch("v FUZZY 'bbbbbbbb1xxxx'~2"))).isPositive().isLessThan(allBlocks / 2);
+        }
+
+        private StorageReads.Recording readsOfSearch(String filter) throws Throwable
+        {
+            ChunkCache.instance.clear();
+            return NetworkStorageProvider.readsOf(() -> execute("SELECT pk FROM %s WHERE " + filter));
+        }
+
+        @Test
         public void testFailedAndCancelledWalks() throws Throwable
         {
             String value = createTableWithManyBlocks("").get(1);

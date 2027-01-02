@@ -734,7 +734,7 @@ public final class V10UpperTrie
         final boolean[] accept1;
         final boolean[] live;
         final long[] liveBits;
-        final boolean allBytesLiveFromStart;
+        final boolean allBytesLive;
         @Nullable
         final short[] asciiTrans;
         @Nullable
@@ -919,34 +919,33 @@ public final class V10UpperTrie
             this.asciiTrans = ascii;
             this.asciiAbsorb = absorb;
             this.asciiNextLive = nextLive;
-            this.allBytesLiveFromStart = computeAllBytesLiveFromStart();
+            this.allBytesLive = computeAllBytesLive();
         }
 
-        private boolean computeAllBytesLiveFromStart()
+        private boolean computeAllBytesLive()
         {
-            if (live.length == 0 || !live[0])
+            if (!isStartLive())
                 return false;
-            if (liveBits[0] != -1L || liveBits[1] != -1L)
-                return false;
-            if ((liveBits[3] & UTF8_LEAD_LIVE_MASK) != UTF8_LEAD_LIVE_MASK)
-                return false;
-            // Require every 1-byte ASCII successor of state 0 to keep all ASCII bytes live too, so patterns
-            // like '_a%' still use the upper trie to prune at depth 2 while '%...' patterns skip it.
-            for (int b = 0; b < 128; b++)
+            for (int s = 0; s < live.length; s++)
             {
-                int ns = stepLive(0, b);
-                if (ns < 0)
-                    return false;
-                int base = ns << 2;
-                if (liveBits[base] != -1L || liveBits[base + 1] != -1L)
+                int base = s << 2;
+                // continuation bytes are only live within a character
+                if (!live[s] || liveBits[base + 2] != 0L)
+                    continue;
+                if (liveBits[base] != -1L || liveBits[base + 1] != -1L || (liveBits[base + 3] & UTF8_LEAD_LIVE_MASK) != UTF8_LEAD_LIVE_MASK)
                     return false;
             }
             return true;
         }
 
-        boolean isAllBytesLiveFromStart()
+        /**
+         * @return whether any character can always follow, as in a pattern that begins with '%', so that the upper trie
+         * can't leave out a block. Of the longer characters it only looks at the first byte, so a pattern without some of
+         * them can count as well. Then the blocks are read in turn, which only takes longer.
+         */
+        boolean isAllBytesLive()
         {
-            return allBytesLiveFromStart;
+            return allBytesLive;
         }
 
         public boolean isStartLive()

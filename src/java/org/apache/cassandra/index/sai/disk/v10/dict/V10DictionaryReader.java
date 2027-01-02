@@ -857,7 +857,7 @@ public final class V10DictionaryReader implements Closeable
 
         try
         {
-            if (dfaTable != null && !(lower == null && upper == null && dfaTable.isAllBytesLiveFromStart()))
+            if (dfaTable != null && !(lower == null && upper == null && dfaTable.isAllBytesLive()))
                 collectAutomatonDfa(lower, lowerInclusive, upper, upperInclusive, automaton, dfaTable, context, collector, state);
             else
                 collectAutomatonSequential(lower, lowerInclusive, upper, upperInclusive, automaton, dfaTable, context, collector, state);
@@ -3096,7 +3096,7 @@ public final class V10DictionaryReader implements Closeable
                         this.termsCursor = null;
                         return;
                     }
-                    if (!(lower == null && upper == null && dfaTable.isAllBytesLiveFromStart()))
+                    if (!(lower == null && upper == null && dfaTable.isAllBytesLive()))
                     {
                         V10UpperTrie.BlockOffsetCollector collector = new V10UpperTrie.BlockOffsetCollector();
                         V10UpperTrie.collectAutomatonBlocks(termsFile, meta.trieRoot,
