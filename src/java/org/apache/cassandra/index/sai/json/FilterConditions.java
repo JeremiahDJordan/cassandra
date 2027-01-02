@@ -201,7 +201,7 @@ final class FilterConditions
         }
     }
 
-    private static SegmentCondition words(TextQuery query, @Nullable JsonIndex merged, SearchLimit work)
+    static SegmentCondition words(TextQuery query, @Nullable JsonIndex merged, SearchLimit work)
     {
         SegmentCondition words = SegmentCondition.text(query, work);
         return merged != null && merged.isDivisible(query) ? words.ofWholeValue() : words;

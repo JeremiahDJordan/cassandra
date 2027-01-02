@@ -541,8 +541,19 @@ final class DividedRows
      */
     void forEachReadAtStart(RowConsumer consumer) throws IOException
     {
-        if (place != null)
+        if (place == null || !decided().canHaveRowsReadAtStart())
+            return;
+        if (place.needed == null)
+        {
             decided().forEachReadAtStart(toTheEnd(consumer));
+            return;
+        }
+        List<SegmentCondition> all = new ArrayList<>(conditions);
+        all.add(nowInSec == NOTHING_EXPIRES ? place.needed : place.needed.orExpired(view.textPaths(), nowInSec, work));
+        try (WholeRows rows = decided(all, allColumns(), place, nowInSec))
+        {
+            rows.forEachReadAtStart(toTheEnd(consumer));
+        }
     }
 
     /**
