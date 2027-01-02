@@ -1085,7 +1085,11 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
         List<File> heads = files("JsonMeta.db");
         for (File meta : heads)
             SegmentHeads.setVersion(meta.toPath(), 100);
-        Injections.Barrier build = hold(JsonIndexBuilder.class, "build", "SSTableReader", "long");
+        // several threads build
+        Injections.Hold build = Injections.newHold("first_build_at_startup")
+                                          .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexBuilder.class).onMethod("build", "SSTableReader", "long"))
+                                          .build();
+        Injections.inject(build);
         ListAppender<ILoggingEvent> log = new ListAppender<>();
         log.start();
         Logger logger = (Logger) LoggerFactory.getLogger(SSTableSegments.class);
@@ -1102,9 +1106,9 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
                     throw new RuntimeException(e);
                 }
             });
-            await(build);
+            build.awaitHeld();
             assertThatThrownBy(this::sorted).isInstanceOf(DriverException.class);
-            build.countDown();
+            build.release();
             start.get(1, TimeUnit.MINUTES);
             assertThat(sorted()).isEqualTo(expected());
         }
