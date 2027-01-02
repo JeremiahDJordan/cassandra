@@ -812,7 +812,8 @@ public class SegmentTest
              Prefetches request = new Prefetches();
              SegmentReader segment = new SegmentReader(files.forSearches()).forSearch(request))
         {
-            for (int rowsInMemory : new int[]{ 0, 25_000, documents.length })
+            // what one round has asked for can still be loaded during the next one
+            for (int rowsInMemory : new int[]{ documents.length, 25_000, 0 })
             {
                 ChunkCache.instance.invalidateFileNow(ranksFile);
                 try (SegmentReader.RankColumn column = segment.column(SegmentKeys.prefix("n", SegmentKeys.VALUE)))
