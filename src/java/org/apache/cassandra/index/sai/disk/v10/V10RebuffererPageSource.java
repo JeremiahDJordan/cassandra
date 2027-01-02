@@ -43,12 +43,20 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
     public static final int SCAN_BUFFER_BYTES = BufferPool.NORMAL_CHUNK_SIZE;
     public static final int SMALL_SCAN_BUFFER_BYTES = 32 << 10;
 
+    /** Loads more than the missing page before the source waits for it. */
+    public interface LoadsAhead
+    {
+        /**
+         * @param position in the page that isn't in the chunk cache
+         */
+        void beforeWait(long position);
+    }
+
     private final int scanBufferBytes;
     private FileHandle fileHandle;
     private Rebufferer rebufferer;
-    // loads more than the missing page before this waits for it
     @Nullable
-    private TermsAhead ahead;
+    private LoadsAhead ahead;
     private long fileLength;
     private String filePath;
 
@@ -108,9 +116,9 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
     }
 
     /**
-     * @param ahead the other look-ups of the query that reads the file
+     * @param ahead loads what the query reads next in the file
      */
-    public void attach(FileHandle fileHandle, @Nullable TermsAhead ahead)
+    public void attach(FileHandle fileHandle, @Nullable LoadsAhead ahead)
     {
         attach(fileHandle);
         this.ahead = ahead;
@@ -266,7 +274,7 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
         if (next == null)
         {
             if (ahead != null)
-                ahead.load();
+                ahead.beforeWait(targetPos);
             next = rebufferer.rebuffer(targetPos);
         }
         ByteBuffer buf = next.buffer();

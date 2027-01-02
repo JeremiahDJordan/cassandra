@@ -22,10 +22,12 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 import org.junit.After;
@@ -565,6 +567,67 @@ public class FormatJALikeParityTest extends SAITester
                 ChunkCache.instance.clear();
             assertRows(execute("SELECT pk, v FROM " + KEYSPACE + '.' + jaZstd + " WHERE v LIKE '%%_tail' ORDER BY v " + order + " LIMIT 25"), expected);
         }
+    }
+
+    @Test
+    public void testFuzzyAndPatternsOverManyBlocks() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        String unindexed = createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text)");
+        // w has the values of v with some letters in upper case
+        String indexed = createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text, w text)");
+        disableCompaction();
+
+        Random random = new Random(17);
+        String letters = "abcdeé日";
+        Set<String> values = new LinkedHashSet<>(List.of("abcde", "日abcé", "ab"));
+        while (values.size() < 6000)
+        {
+            StringBuilder value = new StringBuilder();
+            for (int length = 3 + random.nextInt(6); length > 0; length--)
+                value.append(letters.charAt(random.nextInt(letters.length())));
+            values.add(value.toString());
+        }
+        int pk = 0;
+        for (String value : values)
+        {
+            execute("INSERT INTO " + KEYSPACE + '.' + unindexed + " (pk, v) VALUES (?, ?)", pk, value);
+            execute("INSERT INTO " + KEYSPACE + '.' + indexed + " (pk, v, w) VALUES (?, ?, ?)", pk, value, value.replace('b', 'B').replace('é', 'É'));
+            if (++pk % 3000 == 0)
+                flush(KEYSPACE, indexed);
+        }
+        // two segments in each sstable
+        SegmentBuilder.updateLastValidSegmentRowId(1500);
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(w) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+
+        String[] filters = { "v FUZZY 'abcde'~1", "v FUZZY 'abcde'~2", "v FUZZY '日abcé'~2", "v FUZZY 'ab'~2",
+                             "v LIKE 'abc%%'", "v LIKE 'a_c%%'", "v LIKE '__c%%'", "v LIKE '__日_'", "v LIKE '%%cde'", "v LIKE '_%%bcd%%'",
+                             "v LIKE '%%ab%%de%%'", "v LIKE '%%é日%%a'" };
+        for (String filter : filters)
+        {
+            Object[][] expected = getRows(execute("SELECT pk, v FROM " + KEYSPACE + '.' + unindexed + " WHERE " + filter + " ALLOW FILTERING"));
+            assertThat(expected).as(filter).isNotEmpty();
+            clearChunkCache();
+            assertRowsIgnoringOrder(execute("SELECT pk, v FROM " + KEYSPACE + '.' + indexed + " WHERE " + filter), expected);
+            clearChunkCache();
+            assertRowsIgnoringOrder(execute("SELECT pk, v FROM " + KEYSPACE + '.' + indexed + " WHERE " + filter.replaceFirst("v ", "w TOKEN_")), expected);
+
+            Comparator<Object[]> byValue = Comparator.comparing(row -> (String) row[1]);
+            for (boolean isReversed : new boolean[]{ false, true })
+            {
+                Arrays.sort(expected, isReversed ? byValue.reversed() : byValue);
+                clearChunkCache();
+                assertRows(execute("SELECT pk, v FROM " + KEYSPACE + '.' + indexed + " WHERE " + filter + " ORDER BY v " + (isReversed ? "DESC" : "ASC") + " LIMIT 25"),
+                           Arrays.copyOf(expected, Math.min(25, expected.length)));
+            }
+        }
+    }
+
+    private static void clearChunkCache()
+    {
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.clear();
     }
 
     @Test

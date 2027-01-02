@@ -899,29 +899,34 @@ public final class V10DictionaryReader implements Closeable
         V10StringLeafBlock.ScanState scanState = state.scanState;
         PooledLeafVisitor leafVisitor = state.leafVisitor;
 
-        state.source.attach(termsFile);
-        V10PageCursor cursor = new V10PageCursor(state.source);
-        leafVisitor.init(cursor, view, state.secBCursor, state.entry, rowCollector, termsPath);
-        for (int i = 0; i < count; i++)
+        try (RangesAhead ahead = loadsAhead ? new RangesAhead(meta.blocksStart, rels, rels, count, context) : null)
         {
-            context.checkpoint();
-            long curPos = meta.blocksStart + rels[i];
-            V10BlockCodec.readSectionAOnly(cursor, curPos, meta.blocksEnd, meta.compression, view);
-            int fromIdx = (curPos == startPos && lower != null)
-                          ? V10StringLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
-                                                              lower, 0, lower.length, lowerInclusive, termsPath)
-                          : 0;
-            int toIdx = (curPos == endPos && upper != null)
-                        ? V10StringLeafBlock.findUpperBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
-                                                            upper, 0, upper.length, upperInclusive, termsPath)
-                        : view.entryCount;
-            if (fromIdx < toIdx)
+            state.source.attach(termsFile, ahead);
+            V10PageCursor cursor = new V10PageCursor(state.source);
+            leafVisitor.init(cursor, view, state.secBCursor, state.entry, rowCollector, termsPath);
+            for (int i = 0; i < count; i++)
             {
-                leafVisitor.beginBlock(curPos);
-                V10StringLeafBlock.scanAutomatonTerms(view.secABuf, view.secAOff, view.secALen,
-                                                      view.entryCount, view.flags,
-                                                      fromIdx, toIdx, automaton, dfaTable,
-                                                      scanState, leafVisitor, termsPath);
+                context.checkpoint();
+                long curPos = meta.blocksStart + rels[i];
+                if (ahead != null)
+                    ahead.beforeRead(i, curPos);
+                V10BlockCodec.readSectionAOnly(cursor, curPos, meta.blocksEnd, meta.compression, view);
+                int fromIdx = (curPos == startPos && lower != null)
+                              ? V10StringLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                                  lower, 0, lower.length, lowerInclusive, termsPath)
+                              : 0;
+                int toIdx = (curPos == endPos && upper != null)
+                            ? V10StringLeafBlock.findUpperBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                                upper, 0, upper.length, upperInclusive, termsPath)
+                            : view.entryCount;
+                if (fromIdx < toIdx)
+                {
+                    leafVisitor.beginBlock(curPos);
+                    V10StringLeafBlock.scanAutomatonTerms(view.secABuf, view.secAOff, view.secALen,
+                                                          view.entryCount, view.flags,
+                                                          fromIdx, toIdx, automaton, dfaTable,
+                                                          scanState, leafVisitor, termsPath);
+                }
             }
         }
     }
@@ -942,8 +947,7 @@ public final class V10DictionaryReader implements Closeable
         PooledLeafVisitor leafVisitor = state.leafVisitor;
 
         state.source.attach(termsFile);
-        V10PageCursor cursor = new V10PageCursor(state.source);
-        leafVisitor.init(cursor, view, state.secBCursor, state.entry, rowCollector, termsPath);
+        V10PageCursor trieCursor = new V10PageCursor(state.source);
         long startRel;
         if (lower == null)
         {
@@ -951,7 +955,7 @@ public final class V10DictionaryReader implements Closeable
         }
         else
         {
-            floorBlock(cursor, lower, 0, lower.length, loc);
+            floorBlock(trieCursor, lower, 0, lower.length, loc);
             startRel = loc.relOffset;
         }
 
@@ -962,7 +966,7 @@ public final class V10DictionaryReader implements Closeable
         }
         else
         {
-            floorBlock(cursor, upper, 0, upper.length, loc);
+            floorBlock(trieCursor, upper, 0, upper.length, loc);
             endRel = loc.relOffset;
         }
         if (startRel > endRel)
@@ -971,30 +975,38 @@ public final class V10DictionaryReader implements Closeable
         long startPos = meta.blocksStart + startRel;
         long endPos = meta.blocksStart + endRel;
 
-        long curPos = startPos;
-        while (curPos <= endPos && curPos < meta.blocksEnd)
+        try (RangesAhead ahead = loadsAhead ? new RangesAhead(startPos, endPos, context) : null)
         {
-            context.checkpoint();
-            V10BlockCodec.readSectionAOnly(cursor, curPos, meta.blocksEnd, meta.compression, view);
-            int fromIdx = (curPos == startPos && lower != null)
-                          ? V10StringLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
-                                                              lower, 0, lower.length, lowerInclusive, termsPath)
-                          : 0;
-            int toIdx = (curPos == endPos && upper != null)
-                        ? V10StringLeafBlock.findUpperBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
-                                                            upper, 0, upper.length, upperInclusive, termsPath)
-                        : view.entryCount;
-            if (fromIdx < toIdx)
+            state.source.attach(termsFile, ahead);
+            V10PageCursor cursor = new V10PageCursor(state.source);
+            leafVisitor.init(cursor, view, state.secBCursor, state.entry, rowCollector, termsPath);
+            long curPos = startPos;
+            while (curPos <= endPos && curPos < meta.blocksEnd)
             {
-                leafVisitor.beginBlock(curPos);
-                V10StringLeafBlock.scanAutomatonTerms(view.secABuf, view.secAOff, view.secALen,
-                                                      view.entryCount, view.flags,
-                                                      fromIdx, toIdx, automaton, dfaTable,
-                                                      scanState, leafVisitor, termsPath);
+                context.checkpoint();
+                if (ahead != null)
+                    ahead.beforeRead(0, curPos);
+                V10BlockCodec.readSectionAOnly(cursor, curPos, meta.blocksEnd, meta.compression, view);
+                int fromIdx = (curPos == startPos && lower != null)
+                              ? V10StringLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                                  lower, 0, lower.length, lowerInclusive, termsPath)
+                              : 0;
+                int toIdx = (curPos == endPos && upper != null)
+                            ? V10StringLeafBlock.findUpperBound(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                                upper, 0, upper.length, upperInclusive, termsPath)
+                            : view.entryCount;
+                if (fromIdx < toIdx)
+                {
+                    leafVisitor.beginBlock(curPos);
+                    V10StringLeafBlock.scanAutomatonTerms(view.secABuf, view.secAOff, view.secALen,
+                                                          view.entryCount, view.flags,
+                                                          fromIdx, toIdx, automaton, dfaTable,
+                                                          scanState, leafVisitor, termsPath);
+                }
+                if (curPos == endPos || view.nextBlockStart >= meta.blocksEnd)
+                    break;
+                curPos = view.nextBlockStart;
             }
-            if (curPos == endPos || view.nextBlockStart >= meta.blocksEnd)
-                break;
-            curPos = view.nextBlockStart;
         }
     }
 
@@ -1015,13 +1027,13 @@ public final class V10DictionaryReader implements Closeable
         if (acquiredPool)
             pooled.inUse = true;
 
-        try
+        try (RangesAhead ahead = loadsAhead ? new RangesAhead(meta.blocksStart, meta.lastBlockStart, context) : null)
         {
             V10BlockCodec.BlockView view = state.view;
             V10StringLeafBlock.ScanState scanState = state.scanState;
             PooledLeafVisitor leafVisitor = state.leafVisitor;
 
-            state.source.attach(termsFile);
+            state.source.attach(termsFile, ahead);
             V10PageCursor cursor = new V10PageCursor(state.source);
             leafVisitor.init(cursor, view, state.secBCursor, state.entry, rowCollector, termsPath);
 
@@ -1029,6 +1041,8 @@ public final class V10DictionaryReader implements Closeable
             while (curPos < meta.blocksEnd)
             {
                 context.checkpoint();
+                if (ahead != null)
+                    ahead.beforeRead(0, curPos);
                 V10BlockCodec.readSectionAOnly(cursor, curPos, meta.blocksEnd, meta.compression, view);
                 if (view.entryCount > 0)
                 {
@@ -1300,10 +1314,11 @@ public final class V10DictionaryReader implements Closeable
             endPositions = positions.of(ranges.last());
         }
 
-        try (RangesAhead ahead = loadsAhead ? new RangesAhead(startPositions, endPositions, context.prefetches().part()) : null;
-             V10RebuffererPageSource source = new V10RebuffererPageSource(termsFile);
+        try (RangesAhead ahead = loadsAhead ? new RangesAhead(0, startPositions, endPositions, startPositions.length, context) : null;
+             V10RebuffererPageSource source = new V10RebuffererPageSource();
              V10BlockCodec.BlockView view = new V10BlockCodec.BlockView())
         {
+            source.attach(termsFile, ahead);
             V10PageCursor cursor = new V10PageCursor(source);
             // several ranges can be in the same block
             long loadedPos = -1;
@@ -1378,55 +1393,120 @@ public final class V10DictionaryReader implements Closeable
     }
 
     /**
-     * Loads the blocks of key ranges into the chunk cache while the ones before them are read, as far as a search may
-     * load ahead.
+     * Loads ranges of blocks into the chunk cache while the ones before them are read. Does nothing until the first page is
+     * missing. Then it goes on in steps of half of what a search may load at once, and asks for the next step when the reader
+     * begins with the last one, so that the cache doesn't lose pages before they are read.
      */
-    private final class RangesAhead implements Closeable
+    private final class RangesAhead implements V10RebuffererPageSource.LoadsAhead, Closeable
     {
-        private final long[] startPositions;
-        private final long[] endPositions;
+        private final long base;
+        // null if there is one range
+        @Nullable
+        private final long[] starts;
+        @Nullable
+        private final long[] ends;
+        private final long end;
+        private final int count;
+        private final QueryContext context;
         private final long chunkSize = termsFile.rebuffererFactory().chunkSize();
-        private final Prefetches prefetches;
-        private final long available;
+        // null until a page is missing
+        @Nullable
+        private Prefetches prefetches;
+        private long stepSize;
+        private long stepStart;
         private int range;
         private long nextPosition;
 
-        private RangesAhead(long[] startPositions, long[] endPositions, Prefetches prefetches)
+        /**
+         * @param starts of the first block of each range, from the given base
+         * @param ends the same for the start of the last block of each range
+         */
+        private RangesAhead(long base, long[] starts, long[] ends, int count, QueryContext context)
         {
-            this.startPositions = startPositions;
-            this.endPositions = endPositions;
-            this.prefetches = prefetches;
-            this.available = prefetches.available();
+            this.base = base;
+            this.starts = starts;
+            this.ends = ends;
+            this.end = 0;
+            this.count = count;
+            this.context = context;
         }
 
         /**
-         * Called before a block is read, to load more if at least half of what is allowed is free.
+         * @param start of the first block
+         * @param end the start of the last block
+         */
+        private RangesAhead(long start, long end, QueryContext context)
+        {
+            this.base = start;
+            this.starts = null;
+            this.ends = null;
+            this.end = end;
+            this.count = 1;
+            this.context = context;
+        }
+
+        /**
+         * Called before a block is read.
          */
         private void beforeRead(int range, long position)
         {
-            if (this.range == startPositions.length || prefetches.available() < available / 2)
-                return;
-
             this.range = Math.max(this.range, range);
+            if (prefetches != null && this.range < count && position >= stepStart)
+                loadStep(position);
+        }
+
+        @Override
+        public void beforeWait(long position)
+        {
+            if (prefetches != null)
+                return;
+            prefetches = context.prefetches().part();
+            stepSize = chunkSize;
+            loadStep(position);
+        }
+
+        private void loadStep(long position)
+        {
             // the reader loads the chunk of its block itself
             nextPosition = Math.max(nextPosition, (position & -chunkSize) + chunkSize);
-            while (this.range < startPositions.length)
+            stepStart = Long.MAX_VALUE;
+            // less is available while the last step or something else is loading
+            stepSize = Math.max(stepSize, prefetches.available() / 2 & -chunkSize);
+            long left = stepSize;
+            while (range < count && left > 0)
             {
-                long from = Math.max(nextPosition, startPositions[this.range]);
-                // the end of the last block isn't known, and most end in the page they start in
-                long to = Math.min(meta.blocksEnd, PageAware.pageLimit(endPositions[this.range]));
-                nextPosition = Math.max(nextPosition, prefetches.ask(termsFile, from, to));
-                if (nextPosition < to)
-                    break;
-                this.range++;
+                context.checkpoint();
+                long from = Math.max(nextPosition, (starts == null ? base : base + starts[range]) & -chunkSize);
+                long to = endOfRange();
+                if (from < to)
+                {
+                    stepStart = Math.min(stepStart, from);
+                    long stepEnd = Math.min(to, from + left);
+                    left -= stepEnd - from;
+                    nextPosition = prefetches.ask(termsFile, from, stepEnd);
+                    if (nextPosition < to)
+                        break;
+                }
+                range++;
             }
             prefetches.start();
+        }
+
+        /**
+         * The end of the last block isn't known. Most end in the page they start in. Compressed ones aren't aligned, and have
+         * up to a chunk of the compression.
+         */
+        private long endOfRange()
+        {
+            long limit = PageAware.pageLimit(ends == null ? end : base + ends[range]);
+            return Math.min(meta.blocksEnd, meta.compression == null ? limit : limit + PageAware.padded(meta.compression.chunkLength()));
         }
 
         @Override
         public void close()
         {
-            prefetches.close();
+            if (prefetches != null)
+                prefetches.close();
         }
     }
 

@@ -37,7 +37,7 @@ import org.apache.cassandra.io.util.Prefetches;
  * The look-ups of terms that a query does next, in all segments. When one of them has to wait for a page, the pages that
  * the next ones need are loaded together. Nothing is done as long as all pages are in the chunk cache.
  */
-public final class TermsAhead
+public final class TermsAhead implements V10RebuffererPageSource.LoadsAhead
 {
     private static final Logger logger = LoggerFactory.getLogger(TermsAhead.class);
 
@@ -95,6 +95,12 @@ public final class TermsAhead
     {
         segments.clear();
         lookUps.clear();
+    }
+
+    @Override
+    public void beforeWait(long position)
+    {
+        load();
     }
 
     /**
