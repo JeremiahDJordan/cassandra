@@ -606,16 +606,47 @@ final class DividedRows
      */
     long count(List<SegmentCondition> conditions, Collection<String> columns, long most, RowConsumer rest) throws IOException
     {
+        // the number of all rows stays the same as long as the segments do
+        boolean canBeKept = conditions.isEmpty() && isOfAllInSegments();
+        Set<String> segments = canBeKept ? keysOf(view.segments()) : Collections.emptySet();
+        long known = canBeKept ? view.sharedRows().countOfAll(segments) : -1;
+        if (known >= 0)
+            return known;
         long[] left = { most };
+        long count;
         try (WholeRows rows = decided(conditions, columns, null, nowInSec))
         {
-            return rows.count((source, row) -> {
+            count = rows.count((source, row) -> {
                 if (--left[0] < 0)
                     return false;
                 rest.accept(source, row);
                 return true;
             });
         }
+        if (canBeKept && left[0] == most)
+            view.sharedRows().keepCountOfAll(segments, count);
+        return count;
+    }
+
+    /**
+     * @return whether these are all divided rows of the segments, of which nothing can expire, and no others
+     */
+    private boolean isOfAllInSegments() throws IOException
+    {
+        if (nowInSec != NOTHING_EXPIRES)
+            return false;
+        for (int source = 0; source < sources.size(); source++)
+        {
+            if (inMemory.get(source) != null)
+                return false;
+        }
+        for (JsonIndexView.Segment segment : view.segments())
+        {
+            int[] runs = segment.rowsIn(work);
+            if (segment.rowCount() > 0 && (runs.length != 2 || runs[0] != 0 || runs[1] != segment.rowCount()))
+                return false;
+        }
+        return true;
     }
 
     /**

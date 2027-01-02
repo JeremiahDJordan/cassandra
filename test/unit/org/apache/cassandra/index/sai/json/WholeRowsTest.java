@@ -18,6 +18,7 @@
 package org.apache.cassandra.index.sai.json;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -40,11 +41,16 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.JsonSearchMetrics;
+import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -328,6 +334,85 @@ public class WholeRowsTest extends JsonIndexTester
         UpdatedRowsCache.maxBytes = 0;
         ReplacedJsonDocumentsTest.openAgain(table, index);
         assertAnswers(0);
+    }
+
+    /**
+     * The total of a search without a filter takes the same few steps however many rows were updated, and is right after each change.
+     */
+    @Test
+    public void testNumberOfAllRows() throws Throwable
+    {
+        update(0, 900, 20, "b = 3");
+        flush();
+        String count = "SELECT count(*) FROM %s WHERE expr(" + index + ", '{}')";
+        assertRows(execute(count), row((long) ROWS));
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 8000))
+        {
+            assertRows(execute(count), row((long) ROWS));
+        }
+        assertRows(execute("SELECT count(*) FROM %s WHERE id = 1 AND expr(" + index + ", '{}')"), row(1L));
+        execute("DELETE FROM %s USING TIMESTAMP 30 WHERE id = 1");
+        execute("DELETE FROM %s USING TIMESTAMP 30 WHERE id = 950");
+        execute("INSERT INTO %s (id, a) VALUES (5000, 1)");
+        execute("UPDATE %s SET b = 4 WHERE id = 2");
+        beforeAndAfterFlush(() -> {
+            for (int i = 0; i < 2; i++)
+                assertRows(execute(count), row(ROWS - 1L));
+        });
+        compact();
+        assertRows(execute(count), row(ROWS - 1L));
+    }
+
+    /**
+     * As a replica counts them for a coordinator that asks it for some ranges. Each half of the tokens has SSTables of its own.
+     */
+    @Test
+    public void testNumberOfAllRowsInRanges() throws Throwable
+    {
+        List<Integer> ids = new ArrayList<>();
+        for (int id = 0; id < 100; id++)
+            ids.add(id);
+        ids.sort(Comparator.comparingLong(this::tokenOf));
+        int[][] orders = { { 0, 30, 0, 100, 30, 100 }, { 0, 100, 0, 30, 30, 100 }, { 30, 100, 0, 30, 0, 100 }, { 0, 50, 0, 100, 0, 30 } };
+        for (int[] ranges : orders)
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            for (List<Integer> ofHalf : List.of(ids.subList(0, 30), ids.subList(30, 100)))
+            {
+                for (int id : ofHalf)
+                    execute("INSERT INTO %s (id, a) VALUES (?, 1)", id);
+                flush();
+                for (int id : ofHalf)
+                    execute("UPDATE %s SET b = 2 WHERE id = ?", id);
+                flush();
+            }
+            for (int time = 0; time < 2; time++)
+            {
+                for (int i = 0; i < ranges.length; i += 2)
+                    assertThat(countOfRange(ids, ranges[i], ranges[i + 1])).as("%s to %s of %s", ranges[i], ranges[i + 1], Arrays.toString(ranges)).isEqualTo(ranges[i + 1] - ranges[i]);
+                assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", '{}')"), row(100L));
+            }
+        }
+        // what is kept for ranges is in the limit of the node
+        long before = UpdatedRowsCache.bytes();
+        assertThat(before).isPositive();
+        UpdatedRowsCache.instance().setCapacity(0);
+        assertThat(UpdatedRowsCache.bytes()).isZero();
+        assertThat(countOfRange(ids, 0, 30)).isEqualTo(30);
+        assertThat(countOfRange(ids, 0, 100)).isEqualTo(100);
+        assertThat(UpdatedRowsCache.bytes()).isZero();
+    }
+
+    private long countOfRange(List<Integer> ids, int from, int to) throws Throwable
+    {
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        Token first = table.getPartitioner().getMinimumToken();
+        PartitionPosition start = from == 0 ? first.minKeyBound() : table.decorateKey(Int32Type.instance.decompose(ids.get(from - 1))).getToken().maxKeyBound();
+        PartitionPosition end = to == ids.size() ? first.minKeyBound() : table.decorateKey(Int32Type.instance.decompose(ids.get(to - 1))).getToken().maxKeyBound();
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand("SELECT count(*) FROM %s WHERE expr(" + index + ", '{}')");
+        return ((JsonIndex) table.indexManager.getIndexByName(index)).countRanges(command, List.of(new Range<>(start, end)), PageLimit.ofSteps(command)).getAsLong();
     }
 
     /**

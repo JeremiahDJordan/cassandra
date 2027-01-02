@@ -322,6 +322,9 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         /** The rows that searches with other columns share are others. */
         private static final int MAX_MARKS = 16;
         private static final int MAX_BYTES_OF_A_MARK = 24;
+        /** Of an entry with its set, and of each segment in that, whose key others have, too. */
+        private static final int BYTES_OF_A_COUNT = 200;
+        private static final int BYTES_OF_A_KEY = 48;
         /** Room that wasn't there isn't asked for again in this time. */
         private static final long NANOS_BETWEEN_TRIES = 10_000_000_000L;
 
@@ -331,6 +334,8 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         private final Map<Set<String>, Map<S, BitSet>> marks = new ConcurrentHashMap<>();
         /** By a segment, others and what is asked, the rows whose value one of the others has replaced. */
         private final Map<Object, ReplacedRows> replaced = new ConcurrentHashMap<>();
+        /** By the segments, how many rows they have that several of them have a part of. A search of some tokens can have fewer than are here. */
+        private final Map<Set<String>, Long> counts = new ConcurrentHashMap<>();
         /** When there was no room for one of them. */
         private final Map<Object, Long> refused = new ConcurrentHashMap<>();
         private volatile long lastUsedAt = nanoTime();
@@ -437,6 +442,8 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
             }
             for (ReplacedRows rows : replaced.values())
                 bytes += rows.bytes();
+            for (Set<String> segments : counts.keySet())
+                bytes += bytesOfCount(segments);
             return bytes;
         }
 
@@ -445,6 +452,7 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         {
             marks.clear();
             replaced.clear();
+            counts.clear();
         }
 
         /**
@@ -505,6 +513,32 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
             }
             refused.put(key, nanoTime());
             return false;
+        }
+
+        /**
+         * @param segments the keys of all that a search has, which has all of their rows
+         * @return how many rows several of them have a part of, each once, or -1 if nobody has counted them
+         */
+        long countOfAll(Set<String> segments)
+        {
+            lastUsedAt = nanoTime();
+            return counts.getOrDefault(segments, -1L);
+        }
+
+        /**
+         * Does nothing without room for it. Searches of other tokens can have other segments.
+         */
+        void keepCountOfAll(Set<String> segments, long count)
+        {
+            if (!UpdatedRowsCache.makesRoomFor(bytesOfCount(segments)))
+                return;
+            counts.put(segments, count);
+            UpdatedRowsCache.register(this);
+        }
+
+        private long bytesOfCount(Set<String> segments)
+        {
+            return BYTES_OF_A_COUNT + (long) segments.size() * BYTES_OF_A_KEY;
         }
 
         void keepReplaced(S segment, Set<String> others, Object key, ReplacedRows rows)
