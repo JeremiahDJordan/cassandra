@@ -218,7 +218,7 @@ public class SegmentLocalFilterCombinationNetworkStorageTest
                 assertThat(waitsOfPlan(filter)).as(filter).isLessThanOrEqualTo(ofOneValue + 2);
             // these are left to the filter of the rows, as x has no index
             assertThat(waitsOfPlan("n = 700 AND (" + buildIntIn("n", 0, 3000, 50) + " OR x = 1)")).isLessThanOrEqualTo(ofOneValue);
-            assertThat(readsOfPlan("n = 700 AND (" + buildIntIn("n", 0, 3000, 50) + " OR x = 1)").reads()).hasSameSizeAs(readsOfPlan("n = 700").reads());
+            assertThat(readsOfPlan("n = 700 AND (" + buildIntIn("n", 0, 3000, 50) + " OR x = 1)").pages()).isEqualTo(readsOfPlan("n = 700").pages());
 
             // the statistics have these values, so the search is the first one to look them up
             StorageReads.Recording reads = slowReadsOf(() -> execute("SELECT id FROM %s WHERE t IN ('big0', 'big1') LIMIT 1"));
