@@ -2177,6 +2177,9 @@ final class SegmentMatches implements Closeable
         /** For ranks that are read together. */
         @Nullable
         private int[] rows;
+        private int[] ranks;
+        private int firstRead;
+        private int endRead;
         private int size = (int) count;
         private long left;
         /** All rows from the next one on, once they are collected. */
@@ -2224,18 +2227,13 @@ final class SegmentMatches implements Closeable
                 return ofOthers(others.next());
             if (column == null)
                 column = segment.column(condition.prefix);
+            if (column.hasAllRows())
+                return nextOfAllRows();
             while ((next = column.nextRow(next)) < segment.rowCount())
             {
-                if (left-- == 0)
-                {
-                    steps.finish();
-                    if (collected() != null)
-                    {
-                        others = collected.iterator();
-                        return ofOthers(others.advance(next));
-                    }
-                    left = Long.MAX_VALUE;
-                }
+                if (left <= 0 && collectOthers())
+                    return ofOthers(others.advance(next));
+                left--;
                 steps.add(SearchSteps.ENTRY);
                 int rank = column.rank(next++);
                 if (rank >= firstRank && rank <= lastRank)
@@ -2243,6 +2241,60 @@ final class SegmentMatches implements Closeable
             }
             steps.finish();
             return END_OF_STREAM;
+        }
+
+        /**
+         * Reads more and more ranks together while no rows are skipped.
+         */
+        private int nextOfAllRows() throws IOException
+        {
+            while (true)
+            {
+                for (; next < endRead; next++)
+                {
+                    int rank = ranks[next - firstRead];
+                    if (rank >= firstRank && rank <= lastRank)
+                        return next++;
+                }
+                if (next >= segment.rowCount())
+                {
+                    steps.finish();
+                    return END_OF_STREAM;
+                }
+                if (left <= 0 && collectOthers())
+                    return ofOthers(others.advance(next));
+                int size = next == endRead ? Math.max(1, 2 * (endRead - firstRead)) : 1;
+                size = Math.min(size, Math.min(segment.rowCount() - next, RANKS_AT_ONCE));
+                readRanks(size);
+                steps.add(size * SearchSteps.ENTRY);
+                left -= size;
+            }
+        }
+
+        /**
+         * @return false if that takes too much, so that each row is looked at up to the end
+         */
+        private boolean collectOthers() throws IOException
+        {
+            steps.finish();
+            if (collected() == null)
+            {
+                left = Long.MAX_VALUE;
+                return false;
+            }
+            others = collected.iterator();
+            return true;
+        }
+
+        private void readRanks(int size) throws IOException
+        {
+            if (rows == null)
+                rows = new int[RANKS_AT_ONCE];
+            for (int i = 0; i < size; i++)
+                rows[i] = next + i;
+            ranks = column.ranks(rows, size, 0);
+            firstRead = next;
+            endRead = next + size;
         }
 
         @Override
@@ -2283,11 +2335,7 @@ final class SegmentMatches implements Closeable
             while (next < endRow && left > 0)
             {
                 int size = (int) Math.min(Math.min(endRow - next, RANKS_AT_ONCE), left);
-                if (rows == null)
-                    rows = new int[RANKS_AT_ONCE];
-                for (int i = 0; i < size; i++)
-                    rows[i] = next + i;
-                int[] ranks = column.ranks(rows, size, 0);
+                readRanks(size);
                 for (int i = 0; i < size; i++)
                 {
                     int place = rows[i] - firstRow;

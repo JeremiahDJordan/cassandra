@@ -1258,9 +1258,7 @@ public final class SegmentReader implements Closeable
                     continue;
                 }
                 long end = PageAware.pageStart(placeOf(rows[i])) + PageAware.PAGE_SIZE;
-                int next = i + 1;
-                while (next < (isSlow ? Math.min(asked, size) : size) && placeOf(rows[next]) < end)
-                    next++;
+                int next = firstFrom(rows, i + 1, isSlow ? Math.max(i + 1, Math.min(asked, size)) : size, rowAt(end));
                 boolean isTimed = !isSlow && pages++ % PAGES_FOR_ONE_TIMED == 0;
                 readRanks(rows, i, next, isTimed);
                 i = next;
@@ -1289,6 +1287,26 @@ public final class SegmentReader implements Closeable
         private long placeOf(int row)
         {
             return entry.column + ((long) row * bits >>> 3);
+        }
+
+        /**
+         * @return the first row whose {@link #placeOf} isn't less
+         */
+        private long rowAt(long place)
+        {
+            return ((place - entry.column) * Byte.SIZE + bits - 1) / bits;
+        }
+
+        /**
+         * @param rows ascending
+         * @return the index of the first one from there on that isn't less than the row, or size
+         */
+        private int firstFrom(int[] rows, int first, int size, long row)
+        {
+            if (first == size || rows[size - 1] < row)
+                return size;
+            int found = Arrays.binarySearch(rows, first, size, (int) row);
+            return found < 0 ? ~found : found;
         }
 
         /**
@@ -1354,13 +1372,12 @@ public final class SegmentReader implements Closeable
             long to = from;
             int next = first;
             int firstOfRun = first;
-            for (long bytes = 0; next < size && bytes < maxAskedBytes(); next++)
+            long bytes = 0;
+            while (next < size && bytes < maxAskedBytes())
             {
                 long place = placeOf(rows[next]);
                 // a rank can go on in the next page
                 long end = PageAware.pageLimit(place + Long.BYTES - 1);
-                if (end <= to)
-                    continue;
                 long start = Math.max(to, PageAware.pageStart(place));
                 if (start > to)
                 {
@@ -1371,6 +1388,7 @@ public final class SegmentReader implements Closeable
                 }
                 bytes += end - start;
                 to = end;
+                next = firstFrom(rows, next + 1, size, rowAt(to - Long.BYTES + 1));
             }
             return SegmentReader.this.askForRanks(from, to) < to ? firstOfRun : next;
         }
