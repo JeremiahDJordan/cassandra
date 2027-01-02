@@ -282,6 +282,10 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         if (state != null && !state.isInternal)
             StorageAttachedIndex.validateSelectedVersion(index, newTable);
 
+        // SAI indexes on blob values (CASSANDRA-20012) are only created once every node supports them
+        if (guardRails == IndexGuardrails.SAI)
+            StorageAttachedIndex.validateSupportedByAllNodes(table, index);
+
         if (StorageAttachedIndex.isStorageAttachedIndexClass(className))
             StorageAttachedIndex.validateNoBuildOfDroppedIndex(table, index.name);
 

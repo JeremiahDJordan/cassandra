@@ -29,6 +29,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableSet;
 import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Queue;
@@ -46,6 +47,9 @@ import org.slf4j.LoggerFactory;
 import io.netty.util.concurrent.FastThreadLocal;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.CellSourceIdentifier;
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringBound;
+import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
@@ -56,6 +60,10 @@ import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.ReplicatedRanges;
+import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.filter.ClusteringIndexFilter;
+import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
+import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.FloatType;
@@ -115,7 +123,6 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
     // The ranges that this node replicates according to the coordinator of a top-K query, or null if it didn't send them
     @Nullable
     private final ReplicatedRanges replicatedRanges;
-    private Plan plan;
 
     private static final FastThreadLocal<List<PrimaryKey>> nextKeys = new FastThreadLocal<>()
     {
@@ -183,7 +190,6 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public UnfilteredPartitionIterator search(ReadExecutionController executionController) throws RequestTimeoutException
     {
         int retries = 0;
@@ -194,7 +200,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 FilterTree filterTree = analyzeFilter();
                 maybeTriggerReferencedIndexesGuardrail(filterTree);
 
-                plan = controller.buildPlan();
+                Plan plan = controller.buildPlan();
+                long keyBudget = controller.sortThenFilterKeyBudget();
 
                 Iterator<? extends PrimaryKey> keysIterator = controller.buildIterator(plan);
                 plan = controller.optimizedPlan();
@@ -209,26 +216,30 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 }
                 else
                 {
-                    assert !(keysIterator instanceof KeyRangeIterator);
-                    var scoredKeysIterator = (CloseableIterator<PrimaryKeyWithSortKey>) keysIterator;
-                    ScoreOrderedResultRetriever retriever;
-                    TopKProcessor topKProcessor;
+                    // Created once, because its constructor fails if the ordering index has been dropped since
+                    TopKProcessor processor;
                     try
                     {
-                        retriever = new ScoreOrderedResultRetriever(scoredKeysIterator, filterTree, controller,
-                                                                    executionController, queryContext,
-                                                                    command.nowInSec(),
-                                                                    command.limits().count(),
-                                                                    ordering.context.getDefinition());
-                        topKProcessor = new TopKProcessor(command);
+                        processor = new TopKProcessor(command);
                     }
                     catch (Throwable t)
                     {
                         // the index may have been dropped since the keys were opened
-                        FileUtils.closeQuietly(scoredKeysIterator);
+                        FileUtils.closeQuietly((CloseableIterator<?>) keysIterator);
                         throw t;
                     }
-                    result = topKProcessor.filter(retriever);
+                    ScoreOrderedResultRetriever retriever = scoreOrderedRetriever(keysIterator, filterTree, executionController, ordering, keyBudget);
+                    result = processor.filter(retriever);
+                    if (retriever.exceededKeyBudget)
+                    {
+                        // The rows found so far are among those that the filter-then-sort finds again
+                        result.close();
+                        Tracing.logAndTrace(logger, "SAI sort-then-filter found fewer than {} rows in {} keys, falling back to filter-then-sort",
+                                            command.limits().count(), keyBudget);
+                        keysIterator = controller.fallBackToFilterThenSort();
+                        retriever = scoreOrderedRetriever(keysIterator, filterTree, executionController, ordering, Long.MAX_VALUE);
+                        result = processor.filter(retriever);
+                    }
                 }
                 return CountReturnedTransformation.apply(result, queryContext, controller::finish);
             }
@@ -260,12 +271,37 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
     }
 
+    @SuppressWarnings("unchecked")
+    private ScoreOrderedResultRetriever scoreOrderedRetriever(Iterator<? extends PrimaryKey> keysIterator,
+                                                              FilterTree filterTree,
+                                                              ReadExecutionController executionController,
+                                                              Orderer ordering,
+                                                              long keyBudget)
+    {
+        assert !(keysIterator instanceof KeyRangeIterator);
+        CloseableIterator<PrimaryKeyWithSortKey> scoredKeysIterator = (CloseableIterator<PrimaryKeyWithSortKey>) keysIterator;
+        try
+        {
+            return new ScoreOrderedResultRetriever(scoredKeysIterator, filterTree, controller,
+                                                   executionController, queryContext,
+                                                   command.nowInSec(),
+                                                   command.limits().count(),
+                                                   ordering.context.getDefinition(),
+                                                   keyBudget);
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(scoredKeysIterator);
+            throw t;
+        }
+    }
+
     private void maybeTriggerReferencedIndexesGuardrail(FilterTree filterTree)
     {
         if (!Guardrails.saiSSTableIndexesPerQuery.enabled())
             return;
 
-        int numReferencedIndexes = filterTree.maxSSTableIndexesPerExpression(controller.mergeRange());
+        int numReferencedIndexes = filterTree.maxSSTableIndexesPerExpression(controller);
 
         if (Guardrails.saiSSTableIndexesPerQuery.failsOn(numReferencedIndexes, null))
         {
@@ -288,7 +324,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
     public Supplier<Monitorable.ExecutionInfo> monitorableExecutionInfo()
     {
         return CassandraRelevantProperties.SAI_MONITORING_EXECUTION_INFO_ENABLED.getBoolean()
-               ? () -> QueryMonitorableExecutionInfo.create(queryContext, plan)
+               ? () -> QueryMonitorableExecutionInfo.create(queryContext, controller.optimizedPlan())
                : Monitorable.ExecutionInfo.EMPTY_SUPPLIER;
     }
 
@@ -311,6 +347,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
     {
         private final PrimaryKey firstPrimaryKey;
         private final Iterator<DataRange> keyRanges;
+        private final DataRange firstDataRange;
         private AbstractBounds<PartitionPosition> currentKeyRange;
 
         private final KeyRangeIterator operation;
@@ -327,7 +364,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                                 ReadExecutionController executionController)
         {
             this.keyRanges = controller.dataRanges().iterator();
-            this.currentKeyRange = keyRanges.next().keyRange();
+            this.firstDataRange = keyRanges.next();
+            this.currentKeyRange = firstDataRange.keyRange();
 
             this.operation = operation;
             this.filterTree = filterTree;
@@ -356,7 +394,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             // We can't put this code in the constructor because it may throw and the caller
             // may not be prepared for that.
             if (lastKey == null)
-                operation.skipTo(firstPrimaryKey);
+                operation.skipTo(firstSkipTarget());
 
             // Theoretically we wouldn't need this if the caller of computeNext always ran the
             // returned iterators to the completion. Unfortunately, we have no control over the caller behavior here.
@@ -368,6 +406,56 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             return iterator != null
                    ? iteratePartition(iterator)
                    : endOfData();
+        }
+
+        /**
+         * Returns the key to skip to before reading the first key. That's the first key of the first key range, unless
+         * the first key range is a single partition and the query selects only some of its rows. Then it's the first
+         * row the query selects, so that we don't read the keys of all the rows before it. This is what makes later
+         * pages of a paged query within a large partition cheap.
+         */
+        private PrimaryKey firstSkipTarget()
+        {
+            // Only row-aware keys have clusterings. Keys of static rows sort before the keys of regular rows,
+            // so we must not skip past them if the query has static column expressions.
+            ClusteringComparator comparator = command.metadata().comparator;
+            if (!controller.indexFeatureSet().isRowAware()
+                || comparator.size() == 0
+                || firstDataRange.selectsAllPartition()
+                || command.rowFilter().hasStaticExpression())
+                return firstPrimaryKey;
+
+            if (!currentKeyRange.left.equals(currentKeyRange.right) || !(currentKeyRange.left instanceof DecoratedKey))
+                return firstPrimaryKey;
+
+            DecoratedKey partitionKey = (DecoratedKey) currentKeyRange.left;
+            ClusteringIndexFilter filter = firstDataRange.clusteringIndexFilter(partitionKey);
+
+            if (filter instanceof ClusteringIndexSliceFilter)
+            {
+                Slices slices = ((ClusteringIndexSliceFilter) filter).requestedSlices();
+                if (slices.isEmpty())
+                    return firstPrimaryKey;
+
+                // Slices are in clustering order whether the query is reversed or not. The start bound of the first
+                // slice can only be used if it has a value for every clustering column.
+                ClusteringBound<?> start = slices.get(0).start();
+                if (start.size() != comparator.size())
+                    return firstPrimaryKey;
+
+                return keyFactory.create(partitionKey, Clustering.make(start.getBufferArray()));
+            }
+
+            if (filter instanceof ClusteringIndexNamesFilter)
+            {
+                NavigableSet<Clustering<?>> clusterings = ((ClusteringIndexNamesFilter) filter).requestedRows();
+                if (clusterings.isEmpty())
+                    return firstPrimaryKey;
+
+                return keyFactory.create(partitionKey, clusterings.first());
+            }
+
+            return firstPrimaryKey;
         }
 
         /**
@@ -481,7 +569,11 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
             lastKey = firstKey;
             threadLocalNextKeys.add(firstKey);
-            fillNextSelectedKeysInPartition(firstKey.partitionKey(), threadLocalNextKeys);
+            // A key without a clustering (e.g. the key of a static row) reads its whole partition, and every other
+            // key of that partition would be skipped as equal to it, so don't walk them now: for a wide partition,
+            // that would read all its keys before returning its first row, even if a LIMIT only needs a few rows.
+            if (firstKey.hasClustering())
+                fillNextSelectedKeysInPartition(firstKey.partitionKey(), threadLocalNextKeys);
             return threadLocalNextKeys;
         }
 
@@ -710,6 +802,11 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         // Whether we materialize one key at a time, to return the rows in score order: see fillPendingRows
         private final boolean oneKeyAtATime;
 
+        // The iterator stops when it needs the row of another key after those of keyBudget selected keys
+        private final long keyBudget;
+        private long selectedKeys = 0;
+        private boolean exceededKeyBudget = false;
+
         private ScoreOrderedResultRetriever(CloseableIterator<PrimaryKeyWithSortKey> scoredPrimaryKeyIterator,
                                             FilterTree filterTree,
                                             QueryController controller,
@@ -717,7 +814,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                                             QueryContext queryContext,
                                             long nowInSec,
                                             int limit,
-                                            ColumnMetadata orderedColumn)
+                                            ColumnMetadata orderedColumn,
+                                            long keyBudget)
         {
             this.view = controller.getOrderingQueryView().viewFragment;
             this.keyRanges = controller.dataRanges().stream().map(DataRange::keyRange).collect(Collectors.toList());
@@ -737,6 +835,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                                                       .create();
             this.softLimit = limit;
             this.maxRowsPerPartition = Math.min(limit, controller.command().limits().perPartitionCount());
+            this.keyBudget = keyBudget;
 
             // When +score is added on the coordinator side, it's represented as a PrecomputedColumnFilter
             // even in a 'SELECT *' because WCF is not capable of representing synthetic columns.
@@ -857,7 +956,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         /**
          * Returns the next available key contained by one of the keyRanges and selected by the queryController.
          * If the next key falls out of the current key range, it skips to the next key range, and so on.
-         * If no more keys acceptd by the controller are available, returns null.
+         * If no more keys acceptd by the controller are available, or the key budget is used, returns null.
          */
         private @Nullable PrimaryKeyWithSortKey nextSelectedKeyInRange()
         {
@@ -868,12 +967,15 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 if (!isPartitionFull(key.partitionKey()))
                     return key;
             }
-            while (scoredPrimaryKeyIterator.hasNext())
+            while (!exceededKeyBudget && scoredPrimaryKeyIterator.hasNext())
             {
                 var key = scoredPrimaryKeyIterator.next();
                 if (isInRange(key.partitionKey()) && controller.selects(key) && !isPartitionFull(key.partitionKey())
                     && (processedPartitions == null || !processedPartitions.contains(key.partitionKey())))
-                    return key;
+                {
+                    exceededKeyBudget = selectedKeys++ >= keyBudget;
+                    return exceededKeyBudget ? null : key;
+                }
                 // Skipped keys aren't read, so nothing else checks the timeout.
                 queryContext.checkpoint();
             }

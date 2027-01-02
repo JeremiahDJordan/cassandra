@@ -479,7 +479,13 @@ public class StatementRestrictions
                     if (forView && (relation.isLIKE() || relation.operator() == Operator.ANALYZER_MATCHES))
                         throw invalidRequest("%s is not supported in the filter of a materialized view", relation);
 
-                    if (relation.isLIKE() && (!type.allowUseOfSecondaryIndices() || !restriction.hasSupportingIndex(indexRegistry, indexHints)))
+                    // A LIKE restriction that no index supports is filtered on string columns of a SELECT without an
+                    // index with an analyzer, which requires ALLOW FILTERING; LikeRestriction#addToRowFilter checks
+                    // that the replicas support it.
+                    if (relation.isLIKE()
+                        && (!type.allowUseOfSecondaryIndices()
+                            || (!restriction.hasSupportingIndex(indexRegistry, indexHints)
+                                && !SingleColumnRestriction.LikeRestriction.supportsFiltering(restriction.getFirstColumn(), indexRegistry))))
                     {
                         if (getColumnsWithUnsupportedIndexRestrictions(table, indexHints, ImmutableList.of(restriction)).isEmpty())
                         {
@@ -652,6 +658,15 @@ public class StatementRestrictions
             {
                 checkFalse(clusteringColumnsRestrictions.hasContains() && !hasQueryableIndex && !allowFiltering,
                            "Clustering columns can only be restricted with CONTAINS with a secondary index or filtering");
+
+                // A LIKE restriction on a clustering column that no index supports is filtered (CASSANDRA-17198), even
+                // in a single partition, so it needs ALLOW FILTERING.
+                if (!allowFiltering)
+                {
+                    List<Restriction> unsupportedLikes = likesWithoutSupportingIndex(clusteringColumnsRestrictions, indexRegistry);
+                    if (!unsupportedLikes.isEmpty())
+                        throwRequiresAllowFilteringError(table, indexHints, unsupportedLikes, state);
+                }
     
                 if (!clusteringColumnsRestrictions.isEmpty() && clusteringColumnsRestrictions.needFiltering())
                 {
@@ -810,6 +825,21 @@ public class StatementRestrictions
         }
 
         /**
+         * Returns the given restrictions that are LIKE restrictions no index supports. Without an index registry
+         * (views), no index supports anything.
+         */
+        private List<Restriction> likesWithoutSupportingIndex(RestrictionSetWrapper restrictions, IndexRegistry indexRegistry)
+        {
+            List<Restriction> likes = new ArrayList<>();
+            for (SingleRestriction restriction : restrictions.restrictions())
+            {
+                if (restriction.isLIKE() && (indexRegistry == null || !restriction.hasSupportingIndex(indexRegistry, indexHints)))
+                    likes.add(restriction);
+            }
+            return likes;
+        }
+
+        /**
          * This is a hack to push ordering down to indexes.
          * Indexes are selected based on RowFilter only, so we need to turn orderings into restrictions
          * so they end up in the row filter.
@@ -941,7 +971,12 @@ public class StatementRestrictions
 
     public boolean hasIndexBasedOrdering()
     {
-        return nonPrimaryKeyRestrictions.restrictions().stream().anyMatch(SingleRestriction::isIndexBasedOrdering);
+        for (SingleRestriction restriction : nonPrimaryKeyRestrictions.restrictions())
+        {
+            if (restriction.isIndexBasedOrdering())
+                return true;
+        }
+        return false;
     }
 
     public void throwRequiresAllowFilteringError(TableMetadata table, ClientState state)
@@ -1247,7 +1282,8 @@ public class StatementRestrictions
         OptimizerOptions optimizerOptions = selectOptions.parseOptimizerOptions();
 
         RowFilter.Builder filterBuilder = new RowFilter.Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions);
-        return filterBuilder.buildFromRestrictions(this, table, options, clientState, annOptions);
+        return filterBuilder.buildFromRestrictions(this, table, options, clientState, annOptions)
+                            .withReplicaFilteringStrictness(table.keyspace, options.getConsistency());
     }
 
     /**

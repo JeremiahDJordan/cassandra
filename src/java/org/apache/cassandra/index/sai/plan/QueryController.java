@@ -76,7 +76,6 @@ import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
-import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.OptimizerOptions;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
@@ -154,6 +153,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     /** The share of the heap, as a divisor, that the keys of concurrent filter-then-sort reads may take by default. */
     private static final int FILTER_THEN_SORT_HEAP_SHARE = 8;
 
+    /** The least keys, and the multiple of its expected keys, a planned sort-then-filter reads before it falls back. */
+    private static final long MIN_SORT_THEN_FILTER_KEYS = 1024;
+    private static final double SORT_THEN_FILTER_KEYS_FACTOR = 8;
+
     private final ColumnFamilyStore cfs;
     private final ReadCommand command;
     private final Orderer orderer;
@@ -162,6 +165,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private final IndexFeatureSet indexFeatureSet;
     private final List<DataRange> ranges;
     private final AbstractBounds<PartitionPosition> mergeRange;
+    @Nullable
+    private final QueryView.KeyInFilters keyInFilters;
 
     private final PrimaryKey.Factory keyFactory;
     private final PrimaryKey firstPrimaryKey;
@@ -184,10 +189,14 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     /**
      * The plan built by {@link #buildPlan()} before and after optimization. The optimized plan is updated if a
-     * filter-then-sort switches to sort-then-filter as it is executed.
+     * filter-then-sort switches to sort-then-filter, or a sort-then-filter falls back to filter-then-sort, as it is
+     * executed.
      */
     private Plan.RowsIteration originalPlan;
     private Plan.RowsIteration optimizedPlan;
+
+    /** The filter-then-sort that {@link #fallBackToFilterThenSort()} replaces the optimized plan with. */
+    private Plan.RowsIteration fallbackPlan;
 
     /**
      * Holds the primary key iterators for indexed expressions in the query (i.e. leaves of the expression tree).
@@ -202,7 +211,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * But later when we assemble the final key iterator according to the optimized Plan, we need those iterators
      * again. In order to avoid recreating them, which would be costly, we just keep them here in this map.
      */
-    private final Multimap<Expression, KeyRangeIterator> keyIterators = ArrayListMultimap.create();
+    private final Multimap<Pair<IndexContext, Pair<Expression, Plan.DataScope>>, KeyRangeIterator> keyIterators = ArrayListMultimap.create();
 
     private final Map<IndexContext, QueryView> queryViews = new HashMap<>();
 
@@ -247,6 +256,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
         this.ranges = dataRanges(command);
         this.mergeRange = merge(ranges);
+        this.keyInFilters = QueryView.Builder.isSingleKey(mergeRange) ? new QueryView.KeyInFilters((DecoratedKey) mergeRange.left) : null;
 
         this.keyFactory = PrimaryKey.factory(cfs.metadata().comparator, indexFeatureSet);
         this.firstPrimaryKey = keyFactory.createTokenOnly(mergeRange.left.getToken());
@@ -285,6 +295,26 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return command;
     }
 
+    QueryContext queryContext()
+    {
+        return queryContext;
+    }
+
+    /**
+     * Whether the index matches are intersected, and the rows filtered, strictly on local data. A query that needs
+     * reconciliation and restricts several mutable columns (see {@link RowFilter#isStrict()}) can match a row only
+     * after the coordinator merges its partial updates, so its matches on unrepaired data are united (see
+     * {@link #buildNonStrictIntersectionPlan}) and the filter relaxed (CASSANDRA-19018). Ordered queries filter
+     * strictly, and so do the commands of coordinators that don't filter the reconciled rows (see
+     * {@link ReadCommand#isStrictFilteringRequired()}) or don't let replicas relax the filter.
+     */
+    public boolean usesStrictFiltering()
+    {
+        return orderer != null
+               || command.rowFilter().isStrict()
+               || command.isStrictFilteringRequired();
+    }
+
     RowFilter.FilterElement filterOperation()
     {
         // NOTE: we cannot remove the order by filter expression here yet because it is used in the FilterTree class
@@ -301,14 +331,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * Note: merged range may contain subrange that no longer belongs to the local node after range movement.
-     * It should only be used as an optimization to reduce search space. Use {@link #dataRanges()} instead to filter data.
-     *
-     * @return merged token range
+     * @return whether the given SSTable index holds data in the key ranges of the query, as the query view of its column
+     * would include it
      */
-    AbstractBounds<PartitionPosition> mergeRange()
+    boolean indexInRange(SSTableIndex index)
     {
-        return mergeRange;
+        return QueryView.Builder.indexInRange(index, mergeRange, keyInFilters) && isInRanges(index.getSSTable());
     }
 
     /**
@@ -485,10 +513,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                                                  makeFilter(key));
     }
 
-    private void updateIndexMetricsQueriesCount(Plan plan)
+    private void updateIndexMetricsQueriesCount(Plan plan, @Nullable Plan countedPlan)
     {
         HashSet<IndexContext> queriedIndexesContexts = new HashSet<>();
         plan.visitIndexesRecursive(queriedIndexesContexts::add);
+        if (countedPlan != null)
+            countedPlan.visitIndexesRecursive(queriedIndexesContexts::remove);
         queriedIndexesContexts.forEach(indexContext ->
                                        indexContext.getIndexMetrics()
                                                    .ifPresent(m -> m.queriesCount.inc()));
@@ -518,7 +548,19 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         Plan.RowsIteration plan = origPlan;
 
         if (optimizerOptions.queryOptimizationLevel() > 0)
+        {
             plan = origPlan.optimize();
+
+            // Removing the leaves one by one can stop at a filter-then-sort plan whose leaves each cost more on their own
+            // than together, so compare it with sort-then-filter as well. Not for a single partition, because the ordered
+            // scan reads the whole index, and the plan is costed as if the partition had all the rows of its sstables.
+            if (canFallBackToFilterThenSort() && !(command instanceof SinglePartitionReadCommand))
+            {
+                Plan.RowsIteration sortThenFilter = origPlan.withSortThenFilter();
+                if (sortThenFilter != null && sortThenFilter.fullCost() < plan.fullCost() && fallbackOf(sortThenFilter) != null)
+                    plan = sortThenFilter;
+            }
+        }
 
         plan = plan.limitIntersectedClauses(optimizerOptions.intersectionClauseLimit());
 
@@ -528,7 +570,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         queryContext.recordQueryPlan(origPlan, plan);
         originalPlan = origPlan;
         optimizedPlan = plan;
-        updateIndexMetricsQueriesCount(plan);
+        updateIndexMetricsQueriesCount(plan, null);
 
         if (logger.isTraceEnabled())
             logger.trace("Query execution plan:\n" + plan.toStringRecursive(Redaction.REDACT));
@@ -559,7 +601,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     /**
      * Returns the plan being executed: the plan built by {@link #buildPlan()} or, after the execution switched to
-     * sort-then-filter, that plan with its {@link Plan.KeysSort} node replaced by the ordered scan.
+     * sort-then-filter, that plan with its {@link Plan.KeysSort} node replaced by the ordered scan, or the other way
+     * round after it fell back to filter-then-sort.
      */
     Plan optimizedPlan()
     {
@@ -570,9 +613,15 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         // Remove the ORDER BY filter expression from the filter tree, as it is added below.
         var filterElement = filterOperation().filter(e -> !Orderer.isFilterExpressionOrderer(e));
-        whereKeysPlan = Operation.Node.buildTree(this, filterElement)
-                                      .analyzeTree(this)
-                                      .plan(this);
+        Operation.Node tree = Operation.Node.buildTree(this, filterElement).analyzeTree(this);
+
+        // If the intersections can't be evaluated strictly, find out whether any of the indexed expressions has
+        // matches in unrepaired data before building the plan, as the post-filtering depends on it, and the plan
+        // optimizer might not use the index scans that would tell us.
+        if (!usesStrictFiltering())
+            detectUnrepairedMatches(tree, true);
+
+        whereKeysPlan = tree.plan(this);
 
         // Because the orderer has a specific queue view
         Plan.KeysIteration keysIterationPlan = whereKeysPlan;
@@ -620,7 +669,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             Expression expression = new Expression(orderer.context).add(Operator.ANALYZER_MATCHES, term);
             if (existing.contains(expression))
                 continue;
-            long expectedMatchingRowCount = Math.min(estimateMatchingRowCount(expression), planFactory.tableMetrics.rows);
+            long expectedMatchingRowCount = Math.min(estimateMatchingRowCount(expression, Plan.DataScope.ALL), planFactory.tableMetrics.rows);
             termScans.add(planFactory.indexScan(expression, expectedMatchingRowCount));
         }
 
@@ -668,29 +717,122 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             }
             case FILTER_THEN_SORT:
             {
-                // Replace the ordered scan (a ScoredIndexScan for ANN/BM25, or an ordered IndexScan for generic
-                // ORDER BY) with a KeysSort wrapping the WHERE-clause plan, with as many clauses as the optimized
-                // plan may intersect.
-                Plan.Leaf orderedScan = null;
-                for (Plan.Leaf leaf : plan.nodesOfType(Plan.Leaf.class))
-                {
-                    if (isOrderedScan(leaf))
-                    {
-                        orderedScan = leaf;
-                        break;
-                    }
-                }
-                if (orderedScan == null)
+                Plan.RowsIteration overridden = withFilterThenSort(plan);
+                if (overridden == null)
                     return plan; // already filter-then-sort; nothing to do
-                Plan.KeysIteration whereKeys = whereKeysPlan.limitIntersectedClauses(optimizerOptions.intersectionClauseLimit());
-                Plan.KeysSort keysSort = planFactory.sortForced(whereKeys, orderer);
-                Plan.RowsIteration overridden = (Plan.RowsIteration) plan.replaceNode(orderedScan.id, keysSort);
                 Tracing.logAndTrace(logger, "sai_hybrid_sort_order=filter_then_sort: forcing filter-then-sort, replacing sort-then-filter plan");
                 return overridden;
             }
             default:
                 return plan;
         }
+    }
+
+    /**
+     * Replaces the ordered scan (a ScoredIndexScan for ANN/BM25, or an ordered IndexScan for generic ORDER BY) with a
+     * KeysSort wrapping the WHERE-clause plan, with as many clauses as the optimized plan may intersect.
+     *
+     * @return the new plan, or null if the given plan has no ordered scan
+     */
+    @Nullable
+    private Plan.RowsIteration withFilterThenSort(Plan.RowsIteration plan)
+    {
+        Plan.KeysIteration whereKeys = whereKeysPlan.limitIntersectedClauses(optimizerOptions.intersectionClauseLimit());
+        for (Plan.Leaf leaf : plan.nodesOfType(Plan.Leaf.class))
+        {
+            if (isOrderedScan(leaf))
+                return (Plan.RowsIteration) plan.replaceNode(leaf.id, planFactory.sortForced(whereKeys, orderer));
+        }
+        return null;
+    }
+
+    private boolean canFallBackToFilterThenSort()
+    {
+        return CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.getBoolean()
+               && orderer != null
+               && !orderer.isANN()
+               && !orderer.isBM25();
+    }
+
+    /**
+     * Returns how many keys in the queried ranges the planned sort-then-filter may read the rows of before the query
+     * falls back to filter-then-sort: the keys that cost as much as the filter-then-sort, but at least
+     * {@link #MIN_SORT_THEN_FILTER_KEYS} and {@link #SORT_THEN_FILTER_KEYS_FACTOR} times the keys the plan expects to
+     * read. There is no limit if the query can't fall back.
+     */
+    long sortThenFilterKeyBudget()
+    {
+        if (!canFallBackToFilterThenSort() || !originalPlan.isSearchThenOrderHybrid())
+            return Long.MAX_VALUE;
+
+        fallbackPlan = fallbackOf(optimizedPlan);
+        if (fallbackPlan == null)
+            return Long.MAX_VALUE;
+
+        Plan.Fetch fetch = optimizedPlan.firstNodeOfType(Plan.Fetch.class);
+        // a plan that expects no rows has no cost per row
+        double keys = fetch.costPerRow() > 0
+                      ? max(SORT_THEN_FILTER_KEYS_FACTOR * fetch.expectedRows(), fallbackPlan.fullCost() / fetch.costPerRow())
+                      : 0;
+        return max(MIN_SORT_THEN_FILTER_KEYS, (long) Math.ceil(keys));
+    }
+
+    /**
+     * Returns the filter-then-sort that the given sort-then-filter can fall back to, or null if it can't: for an
+     * ordered scan that the query options or an index hint ask for, for indexes whose keys can stand for whole
+     * partitions, or if the filter-then-sort is expected to have too many keys, because it would switch back to the
+     * ordered scan.
+     */
+    @Nullable
+    private Plan.RowsIteration fallbackOf(Plan.RowsIteration sortThenFilter)
+    {
+        if (optimizerOptions.hybridSortOrder() != OptimizerOptions.HybridSortOrder.AUTO
+            || planFactory.hints.includes(orderer.getIndexName()))
+            return null;
+
+        Plan.RowsIteration fallback = withFilterThenSort(sortThenFilter);
+        if (fallback == null || hasPartitionKeys(fallback))
+            return null;
+
+        int maxKeys = maxFilterThenSortKeysInRange();
+        return maxKeys > 0 && fallback.firstNodeOfType(Plan.KeysSort.class).expectedKeys() > maxKeys ? null : fallback;
+    }
+
+    /**
+     * Whether an index of the plan can have keys without a clustering in a table with clustering columns: any
+     * partition-aware index, and the indexes that cover static rows, also of static columns dropped since.
+     */
+    private boolean hasPartitionKeys(Plan plan)
+    {
+        if (!metadata().hasClustering())
+            return false;
+        if (!indexFeatureSet.isRowAware())
+            return true;
+        if (!metadata().hasStaticColumns() && !hasDroppedStaticColumns())
+            return false;
+
+        List<IndexContext> contexts = new ArrayList<>();
+        plan.visitIndexesRecursive(contexts::add);
+        for (IndexContext context : contexts)
+        {
+            if (context.getDefinition().isStatic() || context.getDefinition().isPartitionKey())
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Replaces the plan being executed with the filter-then-sort that {@link #sortThenFilterKeyBudget()} compared it
+     * with, and returns the iterator of the new plan.
+     */
+    Iterator<? extends PrimaryKey> fallBackToFilterThenSort()
+    {
+        updateIndexMetricsQueriesCount(fallbackPlan, optimizedPlan);
+        optimizedPlan = fallbackPlan;
+        // estimated while the query views are open, as in #switchToSortThenFilter
+        optimizedPlan.fullCost();
+        queryContext.recordQueryPlan(originalPlan, optimizedPlan);
+        return buildIterator(optimizedPlan);
     }
 
     private boolean hasDroppedStaticColumns()
@@ -727,13 +869,19 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * Creates an iterator over keys of rows that match the given WHERE predicate.
+     * Creates an iterator over keys of rows that match the given WHERE predicate within the given subset of the
+     * indexed data.
      * Does not cache the iterator!
      */
-    private KeyRangeIterator buildIterator(Expression predicate)
+    private KeyRangeIterator buildIterator(Expression predicate, Plan.DataScope scope)
     {
-        QueryView view = getQueryView(predicate.context);
-        KeyRangeIterator iterator = KeyRangeTermIterator.build(predicate, view, mergeRange, queryContext, false);
+        return buildIterator(predicate, scope, true);
+    }
+
+    private KeyRangeIterator buildIterator(Expression predicate, Plan.DataScope scope, boolean allowSubtraction)
+    {
+        QueryView view = getQueryView(predicate.context).forScope(scope);
+        KeyRangeIterator iterator = KeyRangeTermIterator.build(predicate, view, mergeRange, queryContext, false, allowSubtraction);
 
         // The indexes written before map entries, frozen values and varints were indexed in canonical form hold them as
         // they were written, so they are also searched for the predicate's values as written (see
@@ -744,7 +892,11 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
         try
         {
-            KeyRangeIterator uncanonicalizedIterator = KeyRangeTermIterator.build(uncanonicalized, view, mergeRange, queryContext, false);
+            // (withUncanonicalizedBounds returns null for every negation, i.e. != and NOT CONTAINS KEY/VALUE (see
+            // Expression.Op#isNonEquality), so this build never gets one, and allowSubtraction only matters for the build
+            // of the predicate above)
+            KeyRangeIterator uncanonicalizedIterator =
+                KeyRangeTermIterator.build(uncanonicalized, view, mergeRange, queryContext, false, allowSubtraction);
             return KeyRangeUnionIterator.build(List.of(iterator, uncanonicalizedIterator));
         }
         catch (Throwable t)
@@ -764,7 +916,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         QueryView view = queryViews.get(context);
         while (view == null)
         {
-            QueryView taken = new QueryView.Builder(context, mergeRange, this::isInRanges).build();
+            QueryView taken = new QueryView.Builder(context, mergeRange, this::isInRanges, keyInFilters).build();
             try
             {
                 if (isUsable(taken, context))
@@ -835,24 +987,24 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     public FilterTree buildFilter()
     {
-        return Operation.Node.buildTree(this, filterOperation()).analyzeTree(this).filterTree();
+        return Operation.Node.buildTree(this, filterOperation()).analyzeTree(this).filterTree(this, usesStrictFiltering());
     }
 
-    private Plan.KeysIteration buildHalfRangeFromInequality(Expression originPredicate, Operator op)
+    private Plan.KeysIteration buildHalfRangeFromInequality(Expression originPredicate, Operator op, Plan.DataScope scope)
     {
         assert originPredicate.getOp() == Expression.Op.NOT_EQ : "assumes inequality";
         assert originPredicate.lower.value == originPredicate.upper.value : "assumes lower and upper are the same in inequality";
 
         Expression halfRange = new Expression(originPredicate.context);
         halfRange.add(op, originPredicate.lower.value.raw);
-        return buildIndexScanPlan(halfRange);
+        return buildIndexScanPlan(halfRange, scope);
     }
 
     /**
      * Builds the plan of an index scan for the given predicate, which can be a NOT CONTAINS or NOT CONTAINS KEY but
      * not a != (see #buildInequalityPlan).
      */
-    private Plan.KeysIteration buildIndexScanPlan(Expression predicate)
+    private Plan.KeysIteration buildIndexScanPlan(Expression predicate, Plan.DataScope scope)
     {
         assert predicate.getOp() != Expression.Op.NOT_EQ : "inequalities are planned by buildInequalityPlan";
         if (predicate.hasUnindexedEmptyValue())
@@ -863,18 +1015,18 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             {
                 // The empty value matches no indexed value, so the negation matches all the keys
                 // (see IndexContext#getNonEqIterator and SSTableIndex#getNonEqIterator).
-                return planFactory.indexScan(predicate, planFactory.tableMetrics.rows);
+                return planFactory.indexScan(predicate, planFactory.tableMetrics.rows, scope);
             }
 
             predicate = predicate.withoutUnindexedEmptyBounds();
             if (predicate == null)
                 return planFactory.nothing;
             if (predicate.getOp() == Expression.Op.RANGE && predicate.lower == null && predicate.upper == null)
-                return planFactory.fullIndexScan(predicate.context);
+                return planFactory.fullIndexScan(predicate.context, scope);
         }
 
-        long matchingRowCount = Math.min(estimateMatchingRowCount(predicate), planFactory.tableMetrics.rows);
-        return planFactory.indexScan(predicate, matchingRowCount);
+        long matchingRowCount = Math.min(estimateMatchingRowCount(predicate, scope), planFactory.tableMetrics.rows);
+        return planFactory.indexScan(predicate, matchingRowCount, scope);
     }
 
     /**
@@ -892,7 +1044,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * @param predicate Inequality expression with indexContext
      * @return A plan on the index, which can also result false positives.
      */
-    private Plan.KeysIteration buildInequalityPlan(Expression predicate)
+    private Plan.KeysIteration buildInequalityPlan(Expression predicate, Plan.DataScope scope)
     {
         assert predicate.getOp()== Expression.Op.NOT_EQ : "Only inequality predicate is expected";
 
@@ -902,19 +1054,19 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // and IndexContext#canSubtractMatches).
         if (predicate.context.isNonFrozenCollection())
         {
-            long matchingRowCount = Math.min(estimateMatchingRowCount(predicate), planFactory.tableMetrics.rows);
-            return planFactory.indexScan(predicate, matchingRowCount);
+            long matchingRowCount = Math.min(estimateMatchingRowCount(predicate, scope), planFactory.tableMetrics.rows);
+            return planFactory.indexScan(predicate, matchingRowCount, scope);
         }
 
         if (predicate.unindexed != null
             || TypeUtil.supportsRounding(predicate.validator)
             || TypeUtil.isInetAddress(predicate.validator)
             || searchesByteOrderedTermsBeforeDB(predicate))
-            return planFactory.fullIndexScan(predicate.context);
+            return planFactory.fullIndexScan(predicate.context, scope);
         else
         {
-            Plan.KeysIteration left = buildHalfRangeFromInequality(predicate, Operator.LT);
-            Plan.KeysIteration right = buildHalfRangeFromInequality(predicate, Operator.GT);
+            Plan.KeysIteration left = buildHalfRangeFromInequality(predicate, Operator.LT, scope);
+            Plan.KeysIteration right = buildHalfRangeFromInequality(predicate, Operator.GT, scope);
             return planFactory.union(new ArrayList<>(Arrays.asList(left, right)), true);
         }
     }
@@ -961,22 +1113,72 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             return;
         }
 
-        IndexHints hints = command.rowFilter().indexHints;
+        addIndexScans(builder, scannableExpressions(expressions), Plan.DataScope.ALL);
+    }
 
+    /**
+     * Builds a plan for an intersection of expressions that can't be strictly evaluated on this replica (see
+     * {@link #usesStrictFiltering()}): the union of the matches of each expression in memtable indexes and indexes on
+     * unrepaired SSTables, and of the intersection of their matches on repaired SSTables (consistent across replicas)
+     * with the union of the nested operations' plans. That is a superset of the rows matching the intersection, so
+     * the post-filtering must not intersect strictly either (see {@link FilterTree}).
+     */
+    Plan.KeysIteration buildNonStrictIntersectionPlan(Collection<Expression> expressions, List<Plan.KeysIteration> children)
+    {
+        List<Expression> indexed = scannableExpressions(expressions);
+        if (indexed.isEmpty() && children.isEmpty())
+            return planFactory.everything;
+
+        Plan.Builder union = planFactory.unionBuilder();
+        if (hasRepairedSSTableIndexes(indexed))
+        {
+            addIndexScans(union, indexed, Plan.DataScope.UNREPAIRED);
+
+            Plan.Builder repaired = planFactory.intersectionBuilder();
+            addIndexScans(repaired, indexed, Plan.DataScope.REPAIRED);
+            if (!children.isEmpty())
+                repaired.add(planFactory.union(new ArrayList<>(children)));
+            union.add(repaired.build());
+        }
+        else
+        {
+            // All the indexed data is unrepaired. Searching it as such reuses the searches done to detect unrepaired
+            // matches (see #detectUnrepairedMatches).
+            addIndexScans(union, indexed, Plan.DataScope.UNREPAIRED);
+
+            // A nested operation that can't be served by indexes, such as a disjunction restricting an unindexed
+            // column, selects everything. Like the unindexed expressions of this intersection, it can't narrow down
+            // the candidates, and it doesn't need to: a row that matches the intersection after reconciliation
+            // matches any of the other terms on the replica holding their latest values, which returns it, and replica
+            // filtering protection completes it. Only if there is nothing else does the intersection need everything.
+            int terms = indexed.size();
+            for (Plan.KeysIteration child : children)
+            {
+                if (child != planFactory.everything)
+                {
+                    union.add(child);
+                    terms++;
+                }
+            }
+            if (terms == 0)
+                return planFactory.everything;
+        }
+        return union.build();
+    }
+
+    /**
+     * @return the expressions that can be served by index scans, excluding those using indexes that are excluded by
+     * the user-provided hints
+     */
+    private List<Expression> scannableExpressions(Collection<Expression> expressions)
+    {
+        List<Expression> scannable = new ArrayList<>(expressions.size());
         for (Expression expression : expressions)
         {
-            if (expression.context.isIndexed())
-            {
-                // Skip the expressions using indexes that are excluded by the user-provided hints
-                if (hints.excludes(expression.context.getIndexName()))
-                    continue;
-
-                if (expression.getOp() == Expression.Op.NOT_EQ)
-                    builder.add(buildInequalityPlan(expression));
-                else
-                    builder.add(buildIndexScanPlan(expression));
-            }
+            if (isIndexScanned(expression))
+                scannable.add(expression);
         }
+        return scannable;
     }
 
     /**
@@ -993,19 +1195,119 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return context.isIndexed() && !command.rowFilter().indexHints.excludes(context.getIndexName());
     }
 
+    private void addIndexScans(Plan.Builder builder, Collection<Expression> expressions, Plan.DataScope scope)
+    {
+        for (Expression expression : expressions)
+        {
+            if (expression.getOp() == Expression.Op.NOT_EQ)
+                builder.add(buildInequalityPlan(expression, scope));
+            else
+                builder.add(buildIndexScanPlan(expression, scope));
+        }
+    }
+
+    private boolean hasRepairedSSTableIndexes(Collection<Expression> expressions)
+    {
+        for (Expression expression : expressions)
+        {
+            if (getQueryView(expression.context).hasRepairedSSTableIndexes())
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Records in the query context whether any indexed expression of the tree has matches in memtable indexes or in
+     * indexes on unrepaired SSTables; the searches are kept for the execution of the plan. Negations are searched
+     * without subtracting (see {@link IndexContext#canSubtractMatches}): a stale entry could hide a matching key.
+     */
+    private void detectUnrepairedMatches(Operation.Node node, boolean searched)
+    {
+        if (queryContext.hasUnrepairedMatches())
+            return;
+
+        // the plan doesn't search the indexes of a disjunction that doesn't use them (see Operation.OrNode#plan)
+        searched &= !(node instanceof Operation.OrNode) || node.usesIndexes(this);
+
+        if (node.expressionMap != null)
+        {
+            for (Expression expression : scannableExpressions(node.expressionMap.values()))
+            {
+                // ORDER BY expressions are not filters, and their queries are always strict
+                if (expression.getOp() == Expression.Op.ORDER_BY)
+                    continue;
+
+                // The automaton of a suffix or contains literal that the plan doesn't search may not compile (see
+                // StorageAttachedIndexQueryPlan#validatePatterns): any unrepaired data of its index may match.
+                if (!searched && isLiteralPattern(expression))
+                {
+                    if (hasUnrepairedData(expression.context))
+                    {
+                        queryContext.markUnrepairedMatches();
+                        return;
+                    }
+                    continue;
+                }
+
+                // the index can't search an empty value it doesn't store, as in #buildIndexScanPlan
+                Expression searchedExpression = expression.getOp().isNonEquality() ? expression : expression.withoutUnindexedEmptyBounds();
+                if (searchedExpression == null)
+                    continue;
+
+                KeyRangeIterator iterator = buildIterator(searchedExpression, Plan.DataScope.UNREPAIRED, false);
+                keyIterators.put(keyIteratorsKey(searchedExpression, Plan.DataScope.UNREPAIRED), iterator);
+
+                // The key count is only an upper bound, so we look for an actual match. The iterator keeps the key it
+                // finds, so it can still be used to execute the plan.
+                if (iterator.hasNext())
+                {
+                    queryContext.markUnrepairedMatches();
+                    return;
+                }
+            }
+        }
+
+        for (Operation.Node child : node.children())
+            detectUnrepairedMatches(child, searched);
+    }
+
+    private static boolean isLiteralPattern(Expression expression)
+    {
+        return expression.getOp() == Expression.Op.AUTOMATON
+               && (expression.getPatternOperator() == Operator.LIKE_SUFFIX || expression.getPatternOperator() == Operator.LIKE_CONTAINS);
+    }
+
+    private boolean hasUnrepairedData(IndexContext context)
+    {
+        QueryView unrepaired = getQueryView(context).forScope(Plan.DataScope.UNREPAIRED);
+        if (!unrepaired.sstableIndexes.isEmpty())
+            return true;
+        for (MemtableIndex index : unrepaired.memtableIndexes)
+            if (!index.isEmpty())
+                return true;
+        return false;
+    }
+
     @Override
     public Iterator<? extends PrimaryKey> getKeysFromIndex(Expression predicate)
     {
-        Collection<KeyRangeIterator> rangeIterators = keyIterators.get(predicate);
+        return getKeysFromIndex(predicate, Plan.DataScope.ALL);
+    }
+
+    @Override
+    public Iterator<? extends PrimaryKey> getKeysFromIndex(Expression predicate, Plan.DataScope scope)
+    {
+        Pair<IndexContext, Pair<Expression, Plan.DataScope>> key = keyIteratorsKey(predicate, scope);
+        Collection<KeyRangeIterator> rangeIterators = keyIterators.get(key);
         // This will be non-empty only if we created the iterator as part of the query planning process.
         if (!rangeIterators.isEmpty())
         {
             KeyRangeIterator iterator = rangeIterators.iterator().next();
-            keyIterators.remove(predicate, iterator);  // remove so we never accidentally reuse the same iterator
+            keyIterators.remove(key, iterator);  // remove so we never accidentally reuse the same iterator
             return iterator;
         }
 
-        return buildIterator(predicate);
+        return buildIterator(predicate, scope);
     }
 
     /**
@@ -1039,9 +1341,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         boolean sourceReturned = false;
         try
         {
-            maxKeys = orderer.isANN() || (ranges.size() == 1 && RangeUtil.coversFullRing(mergeRange))
-                      ? maxFilterThenSortKeys()
-                      : 0;
+            maxKeys = maxFilterThenSortKeysInRange();
             primaryKeys = materializeKeys(source, maxKeys);
             if (primaryKeys != null)
                 primaryKeys = expandPartitionKeys(primaryKeys, maxKeys);
@@ -1066,6 +1366,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return primaryKeys == null
                ? switchToSortThenFilter(maxKeys, softLimit)
                : CloseableIterator.emptyIterator();
+    }
+
+    /**
+     * Returns the cap on the keys that a filter-then-sort of this query collects, or zero if it has none.
+     */
+    private int maxFilterThenSortKeysInRange()
+    {
+        return orderer.isANN() || (ranges.size() == 1 && RangeUtil.coversFullRing(mergeRange))
+               ? maxFilterThenSortKeys()
+               : 0;
     }
 
     /**
@@ -1532,9 +1842,18 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         closeQueryViews();
     }
 
+    /**
+     * The expressions of two indexes can be equal: a search for true of the indexes on the keys and on the values of a
+     * map is a range with the same bounds.
+     */
+    private static Pair<IndexContext, Pair<Expression, Plan.DataScope>> keyIteratorsKey(Expression predicate, Plan.DataScope scope)
+    {
+        return Pair.create(predicate.context, Pair.create(predicate, scope));
+    }
+
     private void closeUnusedIterators()
     {
-        Iterator<Map.Entry<Expression, KeyRangeIterator>> entries = keyIterators.entries().iterator();
+        Iterator<Map.Entry<Pair<IndexContext, Pair<Expression, Plan.DataScope>>, KeyRangeIterator>> entries = keyIterators.entries().iterator();
         while (entries.hasNext())
         {
             FileUtils.closeQuietly(entries.next().getValue());
@@ -1617,7 +1936,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * There are no guarantees. The returned value may come with a significant estimation error.
      * You must not rely on this except for query optimization purposes.
      */
-    private long estimateMatchingRowCount(Expression predicate)
+    private long estimateMatchingRowCount(Expression predicate, Plan.DataScope scope)
     {
         switch (predicate.getOp())
         {
@@ -1632,10 +1951,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             case PREFIX:
             case AUTOMATON:
                 return (indexFeatureSet.hasTermsHistogram() && optimizerOptions.useTermStatistics())
-                       ? estimateMatchingRowCountUsingHistograms(predicate)
-                       : estimateMatchingRowCountUsingIndex(predicate);
+                       ? estimateMatchingRowCountUsingHistograms(predicate, scope)
+                       : estimateMatchingRowCountUsingIndex(predicate, scope);
             default:
-                return estimateMatchingRowCountUsingIndex(predicate);
+                return estimateMatchingRowCountUsingIndex(predicate, scope);
         }
     }
 
@@ -1643,10 +1962,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * Estimates the number of matching rows by consulting the terms histograms on the indexes.
      * This is faster but the histograms are not available on indexes before V6.
      */
-    private long estimateMatchingRowCountUsingHistograms(Expression predicate)
+    private long estimateMatchingRowCountUsingHistograms(Expression predicate, Plan.DataScope scope)
     {
         assert indexFeatureSet.hasTermsHistogram();
-        var queryView = getQueryView(predicate.context);
+        var queryView = getQueryView(predicate.context).forScope(scope);
 
         long rowCount = 0;
         for (Expression range : predicate.searchedRanges())
@@ -1691,15 +2010,22 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * Runs the search on the index and returns the size of the iterator.
      * Caches the iterator for future use to avoid doing search twice.
      */
-    private long estimateMatchingRowCountUsingIndex(Expression predicate)
+    private long estimateMatchingRowCountUsingIndex(Expression predicate, Plan.DataScope scope)
     {
+        Pair<IndexContext, Pair<Expression, Plan.DataScope>> key = keyIteratorsKey(predicate, scope);
+
+        // Reuse the iterator if we already built one, e.g. to detect unrepaired matches
+        Collection<KeyRangeIterator> cached = keyIterators.get(key);
+        if (!cached.isEmpty())
+            return cached.iterator().next().getMaxKeys();
+
         // For older indexes we don't have histograms, so we need to construct the iterator
         // and ask for the posting list size.
-        KeyRangeIterator iterator = buildIterator(predicate);
+        KeyRangeIterator iterator = buildIterator(predicate, scope);
 
         // We're not going to consume the iterator here, so memorize it for future uses.
         // It can be used when executing the plan.
-        keyIterators.put(predicate, iterator);
+        keyIterators.put(key, iterator);
         return iterator.getMaxKeys();
     }
 
@@ -1753,7 +2079,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         for (ByteBuffer term : orderer.getQueryTerms())
         {
             Expression termExpression = new Expression(orderer.context).add(Operator.ANALYZER_MATCHES, term);
-            long termMatchingRows = estimateMatchingRowCount(termExpression);
+            long termMatchingRows = estimateMatchingRowCount(termExpression, Plan.DataScope.ALL);
             selectivity *= (double) termMatchingRows / totalRows;
         }
         return Math.min(1.0, selectivity);

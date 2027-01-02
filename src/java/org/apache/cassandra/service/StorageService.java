@@ -2158,6 +2158,18 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         CompactionManager.instance.setConcurrentCompactors(value);
     }
 
+    public String getCompactionThreadPriority()
+    {
+        return CompactionManager.instance.getCompactionThreadPriority();
+    }
+
+    public String setCompactionThreadPriority(String priority)
+    {
+        String result = CompactionManager.instance.setCompactionThreadPriority(priority);
+        logger.info("compaction thread priority set to {}", result);
+        return result;
+    }
+
     public void bypassConcurrentValidatorsLimit()
     {
         logger.info("Enabling the ability to set concurrent validations to an unlimited value");
@@ -4348,10 +4360,22 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
     public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, String overwriteTTLMode, boolean bumpTTLTimestamp, int jobs, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
     {
+        return scrub(disableSnapshot, skipCorrupted, checkData, overwriteTTLMode, bumpTTLTimestamp, false, jobs, keyspaceName, tableNames);
+    }
+
+    public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, String overwriteTTLMode, boolean bumpTTLTimestamp, boolean rewriteTrieForm, int jobs, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
+    {
         IScrubber.OverwriteTTLMode mode = overwriteTTLMode == null || overwriteTTLMode.isEmpty()
                                           ? IScrubber.OverwriteTTLMode.NONE
                                           : IScrubber.OverwriteTTLMode.valueOf(overwriteTTLMode);
-        return scrub(disableSnapshot, skipCorrupted, checkData, mode, bumpTTLTimestamp, jobs, keyspaceName, tableNames);
+        IScrubber.Options options = IScrubber.options()
+                                             .skipCorrupted(skipCorrupted)
+                                             .checkData(checkData)
+                                             .overwriteTTLMode(mode)
+                                             .bumpTTLTimestamp(bumpTTLTimestamp)
+                                             .rewriteTrieForm(rewriteTrieForm)
+                                             .build();
+        return scrub(disableSnapshot, options, jobs, keyspaceName, tableNames);
     }
 
     public int scrub(boolean disableSnapshot, boolean skipCorrupted, boolean checkData, IScrubber.OverwriteTTLMode overwriteTTLMode, int jobs, String keyspaceName, String... tableNames) throws IOException, ExecutionException, InterruptedException
@@ -6391,6 +6415,16 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             // Interrupt ongoing compactions and shutdown CM to prevent further compactions.
             CompactionManager.instance.forceShutdown();
+            // the read meter syncs and the tidiers of obsolete sstables write to the system keyspace, which is flushed and
+            // then closed to mutations below
+            try
+            {
+                SSTableReader.stopReadMeterSync(1L, MINUTES);
+            }
+            catch (TimeoutException t)
+            {
+                logger.warn("Timed out waiting for the sstable read meter sync to finish", t);
+            }
             // Flush the system tables after all other tables are flushed, just in case flushing modifies any system state
             // like CASSANDRA-5151. Don't bother with progress tracking since system data is tiny.
             // Flush system tables after stopping compactions since they modify
@@ -8206,6 +8240,19 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public void setPrioritizeSAIOverLegacyIndex(boolean value)
     {
         DatabaseDescriptor.setPrioritizeSAIOverLegacyIndex(value);
+    }
+
+    @Override
+    public boolean getSAINonStrictReplicaFilteringEnabled()
+    {
+        return DatabaseDescriptor.getSAINonStrictReplicaFilteringEnabled();
+    }
+
+    @Override
+    public void setSAINonStrictReplicaFilteringEnabled(boolean value)
+    {
+        DatabaseDescriptor.setSAINonStrictReplicaFilteringEnabled(value);
+        logger.info("SAI non-strict replica filtering is now {}", value ? "enabled" : "disabled");
     }
 
     @Override

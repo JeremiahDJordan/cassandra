@@ -24,7 +24,6 @@ import java.util.function.Consumer;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
-import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import ch.qos.logback.classic.Level;
@@ -61,16 +60,6 @@ public class ForbiddenLogEntriesFilter extends Filter<ILoggingEvent>
         followedLoggerNames.add(name);
     }
 
-    public void addLoggerToFollow(Class<?> clazz)
-    {
-        followedLoggerNames.add(LoggerFactory.getLogger(clazz).getName());
-    }
-
-    public void addLoggerToFollow(Logger logger)
-    {
-        followedLoggerNames.add(logger.getName());
-    }
-
     public void addExpectedPhrase(String phrase)
     {
         expectedPhrases.add(phrase);
@@ -81,9 +70,11 @@ public class ForbiddenLogEntriesFilter extends Filter<ILoggingEvent>
         expectedPhrases.clear();
     }
 
-    public void setListener(Consumer<ILoggingEvent> listener)
+    public Consumer<ILoggingEvent> setListener(Consumer<ILoggingEvent> listener)
     {
+        Consumer<ILoggingEvent> previous = this.listener;
         this.listener = listener;
+        return previous;
     }
 
     @Override

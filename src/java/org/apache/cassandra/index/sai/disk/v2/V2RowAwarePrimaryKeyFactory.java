@@ -209,10 +209,27 @@ public class V2RowAwarePrimaryKeyFactory implements PrimaryKey.Factory
         @Override
         public int hashCode()
         {
-            if (hasClustering)
-                return Objects.hash(token, clustering());
-            else
+            if (!hasClustering)
                 return Objects.hash(token);
+
+            // the key of a static row or of a whole partition has no values
+            return hasClustering() ? hash(Objects.hash(token), clustering()) : Objects.hash(token, clustering());
+        }
+
+        /**
+         * The hash code of a clustering is the same for many small numbers.
+         */
+        private <V> int hash(int hash, Clustering<V> clustering)
+        {
+            for (int i = 0; i < clustering.size(); i++)
+            {
+                V component = clustering.get(i);
+                int size = component == null ? 0 : clustering.accessor().size(component);
+                for (int j = 0; j < size; j++)
+                    hash = (hash ^ (clustering.accessor().getByte(component, j) & 0xff)) * 0x01000193;
+                hash = hash * 31 + size + 1;
+            }
+            return hash;
         }
 
         @Override

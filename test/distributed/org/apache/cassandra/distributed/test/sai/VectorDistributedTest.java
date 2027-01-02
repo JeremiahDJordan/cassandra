@@ -48,6 +48,8 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.QueryResult;
+import org.apache.cassandra.distributed.api.Row;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.cql.GeoDistanceAccuracyTest;
@@ -262,12 +264,13 @@ public class VectorDistributedTest extends TestBaseImpl
         int sstableCount = getRandom().nextIntBetween(7, 10);
         List<float[]> allVectors = new ArrayList<>(sstableCount * vectorCountPerSSTable);
 
-        int pk = 0;
         for (int i = 0; i < sstableCount; i++)
         {
             List<float[]> vectors = generateUSBoundedGeoVectors(vectorCountPerSSTable);
-            for (float[] vector : vectors)
-                execute("INSERT INTO %s (pk, val) VALUES (" + (pk++) + ", " + vectorString(vector) + " )");
+            int firstPk = allVectors.size();
+            IntStream.range(0, vectors.size())
+                     .parallel()
+                     .forEach(n -> execute("INSERT INTO %s (pk, val) VALUES (" + (firstPk + n) + ", " + vectorString(vectors.get(n)) + " )"));
 
             allVectors.addAll(vectors);
             cluster.forEach(n -> n.flush(KEYSPACE));
@@ -321,6 +324,24 @@ public class VectorDistributedTest extends TestBaseImpl
             float[] queryVector = randomVector();
             searchByKeyWithLimit(key, queryVector, 1, vectors);
         }
+    }
+
+    @Test
+    public void testPagingWithoutSelectingOrderingColumn()
+    {
+        cluster.schemaChange(formatQuery(String.format(CREATE_TABLE, 2)));
+        cluster.schemaChange(formatQuery(String.format(CREATE_INDEX, "val")));
+        SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KEYSPACE);
+
+        for (int pk = 0; pk < 4; pk++)
+            cluster.coordinator(1).execute(formatQuery("INSERT INTO %s (pk, val) VALUES (?, [" + pk + ".0, 1.0])"), ConsistencyLevel.ALL, pk);
+
+        // val is added to the selection for ordering only, so it is not returned
+        String query = formatQuery("SELECT pk FROM %s ORDER BY val ANN OF [0.0, 1.0] LIMIT 3");
+        assertRows(cluster.coordinator(1).execute(query, ConsistencyLevel.ONE), row(0), row(1), row(2));
+        QueryResult result = cluster.coordinator(1).executeWithPagingWithResult(query, ConsistencyLevel.ONE, 1);
+        assertThat(result.names()).containsExactly("pk");
+        assertRows(result.map(Row::toObjectArray), row(0), row(1), row(2));
     }
 
     @Test

@@ -20,11 +20,14 @@ package org.apache.cassandra.db.compaction;
 
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import org.apache.cassandra.concurrent.ExecutorFactory;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
@@ -33,22 +36,128 @@ import static org.junit.Assert.assertNotNull;
 public class CompactionExecutorTest
 {
     static Throwable testTaskThrowable = null;
+    private static Supplier<Boolean> canRaiseThreadPriority;
     private CompactionManager.CompactionExecutor executor;
+
+    @BeforeClass
+    public static void setupClass()
+    {
+        DatabaseDescriptor.daemonInitialization();
+        canRaiseThreadPriority = CompactionManager.CompactionExecutor.canRaiseThreadPriority;
+    }
 
     @Before
     public void setup()
     {
-        executor = new CompactionManager.CompactionExecutor(new ExecutorFactory.Default(null, null, (thread, throwable) -> {
+        executor = newExecutor("test");
+    }
+
+    private static CompactionManager.CompactionExecutor newExecutor(String name)
+    {
+        return new CompactionManager.CompactionExecutor(new ExecutorFactory.Default(null, null, (thread, throwable) -> {
             if (throwable != null)
                 testTaskThrowable = throwable;
-        }), 1, "test", Integer.MAX_VALUE);
+        }), 1, name, Integer.MAX_VALUE);
     }
 
     @After
     public void destroy() throws Exception
     {
+        shutdown(executor);
+        ThreadGroup group = CompactionManager.CompactionExecutor.compactionThreadGroup;
+        Thread[] threads = new Thread[group.activeCount() + 16];
+        for (int i = 0, count = group.enumerate(threads, true); i < count; i++)
+            threads[i].join(TimeUnit.MINUTES.toMillis(1));
+        CompactionManager.CompactionExecutor.canRaiseThreadPriority = canRaiseThreadPriority;
+        CompactionManager.CompactionExecutor.setLowThreadPriority(true);
+    }
+
+    private static void shutdown(CompactionManager.CompactionExecutor executor) throws Exception
+    {
         executor.shutdown();
         Assert.assertTrue(executor.awaitTermination(1, TimeUnit.MINUTES));
+    }
+
+    @Test
+    public void testThreadPriority() throws Exception
+    {
+        assertEquals("low", CompactionManager.CompactionExecutor.describeThreadPriority());
+        assertEquals(Thread.MIN_PRIORITY, thread(executor).getPriority());
+    }
+
+    @Test
+    public void testSetThreadPriority() throws Exception
+    {
+        CompactionManager.CompactionExecutor.canRaiseThreadPriority = () -> true;
+        Thread thread = thread(executor);
+
+        assertEquals("normal", CompactionManager.CompactionExecutor.setLowThreadPriority(false));
+        assertEquals(Thread.NORM_PRIORITY, thread.getPriority());
+        assertNewExecutorThreadPriority(Thread.NORM_PRIORITY);
+
+        assertEquals("low", CompactionManager.CompactionExecutor.setLowThreadPriority(true));
+        assertEquals(Thread.MIN_PRIORITY, thread.getPriority());
+        assertNewExecutorThreadPriority(Thread.MIN_PRIORITY);
+    }
+
+    @Test
+    public void testTaskTakesThreadGroupPriority() throws Exception
+    {
+        CompactionManager.CompactionExecutor.canRaiseThreadPriority = () -> true;
+        CompactionManager.CompactionExecutor.setLowThreadPriority(false);
+        Thread thread = thread(executor);
+        thread.setPriority(Thread.MIN_PRIORITY);
+
+        assertEquals(thread, thread(executor));
+        assertEquals(Thread.NORM_PRIORITY, thread.getPriority());
+    }
+
+    @Test
+    public void testRaiseThreadPriorityRefused() throws Exception
+    {
+        assertRaiseThreadPriorityLeavesRunningThread(false, "still");
+    }
+
+    @Test
+    public void testRaiseThreadPriorityUnchecked() throws Exception
+    {
+        assertRaiseThreadPriorityLeavesRunningThread(null, "may still be");
+    }
+
+    private void assertRaiseThreadPriorityLeavesRunningThread(Boolean raised, String still) throws Exception
+    {
+        CompactionManager.CompactionExecutor.canRaiseThreadPriority = () -> raised;
+        Thread thread = thread(executor);
+
+        assertEquals("normal; 1 running compaction thread " + still + " at low priority until it exits",
+                     CompactionManager.CompactionExecutor.setLowThreadPriority(false));
+        assertEquals(Thread.NORM_PRIORITY, thread.getPriority());
+        assertNewExecutorThreadPriority(Thread.NORM_PRIORITY);
+
+        shutdown(executor);
+        thread.join(TimeUnit.MINUTES.toMillis(1));
+        assertEquals("normal", CompactionManager.CompactionExecutor.describeThreadPriority());
+    }
+
+    private static void assertNewExecutorThreadPriority(int priority) throws Exception
+    {
+        CompactionManager.CompactionExecutor newExecutor = newExecutor("testNewExecutor");
+        Thread thread;
+        try
+        {
+            thread = thread(newExecutor);
+        }
+        finally
+        {
+            shutdown(newExecutor);
+        }
+        thread.join(TimeUnit.MINUTES.toMillis(1));
+        assertEquals(priority, thread.getPriority());
+    }
+
+    private static Thread thread(CompactionManager.CompactionExecutor executor) throws Exception
+    {
+        return executor.submitIfRunning(Thread::currentThread, "compactionExecutorTest").get();
     }
 
     @Test

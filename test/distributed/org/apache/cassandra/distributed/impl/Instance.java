@@ -1066,11 +1066,6 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             {
                 super.shutdown();
                 startedAt.set(0L);
-
-                // when the instance is eventually stopped, we need to release buffer pools manually
-                // they are assumed to gone along with JVM, but this is not the case in dtests
-                BufferPools.forNetworking().unsafeReset(true);
-                BufferPools.forChunkCache().unsafeReset(true);
             }
         });
     }
@@ -1271,6 +1266,9 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
     throws InterruptedException, ExecutionException, TimeoutException
     {
         if (ScheduledExecutors.nonPeriodicTasks.isShutdown())
+            return;
+        // the simulator's executors run tasks only when the simulation schedules them, so a timed wait can expire there
+        if (ScheduledExecutors.nonPeriodicTasks.getClass().getName().startsWith("org.apache.cassandra.simulator."))
             return;
         Future<?> barrier = ScheduledExecutors.nonPeriodicTasks.schedule(Runnables.doNothing(), 0,
                                                                         TimeUnit.MILLISECONDS);

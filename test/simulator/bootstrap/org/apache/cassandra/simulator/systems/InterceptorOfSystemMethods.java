@@ -172,6 +172,15 @@ public interface InterceptorOfSystemMethods
             methods.nemesis(chance);
         }
 
+        /**
+         * Replaces {@link Thread#yield()}, so that a thread yielding until another makes progress lets that one run.
+         */
+        public static void yieldThread()
+        {
+            Thread.yield();
+            methods.nemesis(1.0f);
+        }
+
         public static int advanceProbe(int probe)
         {
             return probe + 1;
@@ -212,6 +221,12 @@ public interface InterceptorOfSystemMethods
         public static int identityHashCode(Object object)
         {
             return identityHashCode.applyAsInt(object);
+        }
+
+        // Class.hashCode() is the identity hash, which can't be made deterministic, so hash a class by its name
+        public static int hashCode(Object object)
+        {
+            return object instanceof Class ? ((Class<?>) object).getName().hashCode() : object.hashCode();
         }
 
         public static Unsafe getUnsafe()

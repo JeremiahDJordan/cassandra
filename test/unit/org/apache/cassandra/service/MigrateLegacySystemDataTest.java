@@ -24,6 +24,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -45,6 +46,9 @@ public class MigrateLegacySystemDataTest
     @Test
     public void testMigrateSystemDataIfNeeded() throws Throwable
     {
+        // the legacy layout keeps the local system keyspaces in the first data directory
+        Assume.assumeFalse(DatabaseDescriptor.useSpecificLocationForLocalSystemData());
+
         File[] dataDirectories = DatabaseDescriptor.getAllDataFileLocations();
         File legacySystemDataDirectory = dataDirectories[0];
 
