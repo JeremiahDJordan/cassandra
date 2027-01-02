@@ -13,4 +13,4 @@ This project includes software from the Apache Lucene project. Relevant
 portions of its NOTICE are excerpted below:
 =======================================================================
 Apache Lucene
-Copyright 2001-2018 The Apache Software Foundation
+Copyright 2001-2024 The Apache Software Foundation
