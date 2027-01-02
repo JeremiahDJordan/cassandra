@@ -47,6 +47,8 @@ final class FilterConditions
     private boolean isComplete = true;
     @Nullable
     private DividedRows divided;
+    /** Of {@link #isExact}, for the rows that aren't divided. */
+    private boolean isExactInOnePart;
     final List<SegmentCondition> conditions = new ArrayList<>();
 
     /**
@@ -93,6 +95,23 @@ final class FilterConditions
                 return false;
         }
         return true;
+    }
+
+    /**
+     * @return whether the row, which was found, matches as long as nothing of it has changed
+     */
+    boolean isExact(JsonIndexView.Source source, int row) throws IOException
+    {
+        if (divided == null)
+            return isExact();
+        if (!isExactInOnePart)
+            return false;
+        for (SegmentCondition condition : conditions)
+        {
+            if (condition.wasSkipped())
+                return false;
+        }
+        return !divided.isDivided(source, row);
     }
 
     /**
@@ -228,6 +247,7 @@ final class FilterConditions
         if (divided.isEmpty())
             return;
         this.divided = divided;
+        isExactInOnePart = isExact();
         isComplete = false;
         if (conditions.isEmpty() && !isInOrder)
             return;

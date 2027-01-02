@@ -364,8 +364,8 @@ final class JsonIndexSearcher implements Index.Searcher
                     if (!view.canHaveRowsIn(shard.documents.bounds) || after != null && shard.documents.bounds.right.compareTo(after.partitionKey) < 0)
                         continue;
                     MemorySearch.Shard searched = view.searchedShard(i);
-                    addBeforeFirst(new MemoryHit(shard.documents, true, () -> searched.rowsToTest(conditions, isCount, work).iterator(), tests.isEmpty() ? null : row -> searched.isLeftOut(tests, row)));
-                    addBeforeFirst(new MemoryHit(shard.documents, false, () -> RowSet.of(shard.notWhole()).iterator(), null));
+                    addBeforeFirst(new MemoryHit(shard, true, () -> searched.rowsToTest(conditions, isCount, work).iterator(), tests.isEmpty() ? null : row -> searched.isLeftOut(tests, row)));
+                    addBeforeFirst(new MemoryHit(shard, false, () -> RowSet.of(shard.notWhole()).iterator(), null));
                 }
                 // most segments don't have a rare value, and the page goes through all of them then
                 if (KeyLookups.count(conditions) * segments.size() <= MAX_LOOKUPS_AT_ONCE)
@@ -416,7 +416,7 @@ final class JsonIndexSearcher implements Index.Searcher
                     // for the rows that are skipped, as only the others are read, which ends when the time is over
                     work.spend(SearchSteps.ROW_TESTED);
                     boolean isSkipped = last != null && key.compareTo(last) <= 0 || !view.isInRanges(key.partitionKey) || hit.isReplaced(key);
-                    Predicate<RowDocument> indexed = !isSkipped && hit.hash != 0 && filter != null && filter.isExact() ? sameDocument(hit.timestamp, hit.hash) : null;
+                    Predicate<RowDocument> indexed = !isSkipped && hit.hash != 0 && filter != null && filter.isExact(hit.source, hit.row) ? sameDocument(hit.timestamp, hit.hash) : null;
                     if (hit.advance())
                         queue.add(hit);
                     if (isSkipped)
@@ -522,6 +522,8 @@ final class JsonIndexSearcher implements Index.Searcher
          */
         private abstract class Hit implements Comparable<Hit>, Closeable
         {
+            final JsonIndexView.Source source;
+            int row;
             long token;
             ByteBuffer key;
             long timestamp;
@@ -529,6 +531,11 @@ final class JsonIndexSearcher implements Index.Searcher
             long hash;
             /** Of no bytes in a table without clustering columns. */
             ByteBuffer clustering = ByteBufferUtil.EMPTY_BYTE_BUFFER;
+
+            private Hit(JsonIndexView.Source source)
+            {
+                this.source = source;
+            }
 
             private RowKey rowKey()
             {
@@ -605,6 +612,7 @@ final class JsonIndexSearcher implements Index.Searcher
 
             private DiskHit(JsonIndexView.Segment segment, List<SegmentCondition> conditions, @Nullable List<int[]> counted)
             {
+                super(segment);
                 this.segment = segment;
                 this.conditions = conditions;
                 this.counted = counted == null ? null : counted.iterator();
@@ -699,7 +707,7 @@ final class JsonIndexSearcher implements Index.Searcher
                     }
                     view.askForKeys(List.of(segment), List.of(Arrays.copyOf(rows, size)), work);
                 }
-                int row = rows[next++];
+                row = rows[next++];
                 token = segment.token(row);
                 key = segment.key(row);
                 clustering = segment.clustering(row);
@@ -750,6 +758,7 @@ final class JsonIndexSearcher implements Index.Searcher
 
             private NotWholeHit(JsonIndexView.Segment segment, int[] rows)
             {
+                super(segment);
                 this.segment = segment;
                 this.rows = rows;
             }
@@ -759,7 +768,7 @@ final class JsonIndexSearcher implements Index.Searcher
             {
                 if (next == rows.length)
                     return false;
-                int row = rows[next++];
+                row = rows[next++];
                 token = segment.token(row);
                 key = segment.key(row);
                 clustering = segment.clustering(row);
@@ -800,10 +809,11 @@ final class JsonIndexSearcher implements Index.Searcher
             /**
              * @param leftOut those of the rows that aren't hits, looked at when it's their turn, {@code null} for none
              */
-            private MemoryHit(MemtableDocuments.Shard shard, boolean isWhole, RowsOfShard search, @Nullable RowTest leftOut)
+            private MemoryHit(JsonIndexView.Shard source, boolean isWhole, RowsOfShard search, @Nullable RowTest leftOut)
             {
+                super(source);
                 this.leftOut = leftOut;
-                this.shard = shard;
+                this.shard = source.documents;
                 this.isWhole = isWhole;
                 this.search = search;
                 token = shard.bounds.left.getToken().getLongValue();
@@ -821,7 +831,6 @@ final class JsonIndexSearcher implements Index.Searcher
             {
                 if (rows == null)
                     rows = inRange(search.rows());
-                int row;
                 do
                 {
                     if (next == rows.length)

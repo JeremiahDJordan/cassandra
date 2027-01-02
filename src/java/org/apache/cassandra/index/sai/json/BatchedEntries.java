@@ -245,7 +245,7 @@ abstract class BatchedEntries implements SortedEntries
             if (next == null || isRead || !isPlacedByRead(next))
                 break;
         }
-        if (next != null && !isRead && conditions.looksUpAll() && filter.isExact() && hasExactPlace(next.place))
+        if (next != null && !isRead && conditions.looksUpAll() && hasExactPlace(next.place) && filter.isExact(next.source, next.row))
             next.hash = next.source.hash(next.row);
         if (next != null)
         {

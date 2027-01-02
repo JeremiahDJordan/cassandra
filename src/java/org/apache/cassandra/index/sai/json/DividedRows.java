@@ -96,6 +96,8 @@ final class DividedRows
     /** See {@link #leftOut}. */
     @Nullable
     private HashCode keysOfOthers;
+    /** Those of {@link #isDivided}. */
+    private final AllOfSegment[] ofSegments;
     /** For some segments all divided rows. */
     private final FixedBitSet[] marked;
 
@@ -117,6 +119,7 @@ final class DividedRows
         inMemory = new ArrayList<>(sources.size());
         isShared = new boolean[sources.size()];
         marked = new FixedBitSet[view.segments().size()];
+        ofSegments = new AllOfSegment[view.segments().size()];
         saying = sayingSomething(columnsOfPlace);
         others = saying != null ? keysOf(saying) : view.canShareWithOthers() ? keysOf(view.segments()) : null;
         boolean hasRows = false;
@@ -235,6 +238,27 @@ final class DividedRows
     private boolean hasRows(int source)
     {
         return inMemory.get(source) != null || isShared[source];
+    }
+
+    /**
+     * @return whether the row has another part, which can say something else of the columns of the search
+     */
+    boolean isDivided(JsonIndexView.Source source, int row) throws IOException
+    {
+        int i = sources.indexOf(source);
+        if (!hasRows(i))
+            return false;
+        work.spend(SearchSteps.LOOKUP_IN_ORDER);
+        if (i < view.segments().size())
+        {
+            if (ofSegments[i] == null)
+                ofSegments[i] = new AllOfSegment(i);
+            return ofSegments[i].contains(row);
+        }
+        try (Walk walk = new Walk(i))
+        {
+            return walk.contains(row);
+        }
     }
 
     /**

@@ -52,6 +52,7 @@ import com.google.common.net.InetAddresses;
 
 import org.apache.cassandra.Util;
 import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.matcher.MatchedDocument;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
@@ -2854,6 +2855,42 @@ public class RowIndexTest extends JsonIndexTester
             before = reads.get();
             assertThat(count("{\"a\": 5, \"b\": 7}")).isOne();
             assertThat(reads.get() - before).isZero();
+        });
+    }
+
+    /**
+     * The index has decided a row with one part, whatever has happened to others.
+     */
+    @Test
+    public void testTextsBesideUpdatedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, title text)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        for (int id = 0; id < 200; id++)
+            execute("INSERT INTO %s (id, a, title) VALUES (?, ?, ?)", id, id, id % 2 == 0 ? "red shoes" : "blue shoes");
+        flush();
+        execute("UPDATE %s SET title = 'blue boots' WHERE id = 10");
+        execute("UPDATE %s SET title = 'red boots' WHERE id = 11");
+        execute("UPDATE %s SET a = 300 WHERE id = 12");
+        Set<Integer> expected = IntStream.range(0, 100).mapToObj(i -> 2 * i).collect(Collectors.toSet());
+        expected.remove(10);
+        expected.add(11);
+        Injections.Counter tested = Injections.newCounter("texts_tested")
+                                              .add(InvokePointBuilder.newInvokePoint().onClass(MatchedDocument.class).onMethod("text").atEntry())
+                                              .build();
+        Injections.inject(tested);
+        beforeAndAfterFlush(() -> {
+            for (String sort : List.of("", ", \"sort\": {\"a\": -1}"))
+            {
+                long before = tested.get();
+                Set<Integer> found = new HashSet<>();
+                for (UntypedResultSet.Row row : executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 500", "{\"filter\": {\"title\": {\"$match\": \"red\"}}" + sort + '}'))
+                    found.add(row.getInt("id"));
+                assertThat(found).as(sort).isEqualTo(expected);
+                // at most those that were updated, some of them for each part
+                assertThat(tested.get() - before).as(sort).isLessThan(10L);
+            }
         });
     }
 

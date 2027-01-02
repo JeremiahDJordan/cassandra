@@ -492,6 +492,14 @@ public final class SegmentCondition
     }
 
     /**
+     * @return whether a search has left it to the documents in one of its segments so far
+     */
+    public boolean wasSkipped()
+    {
+        return wasSkipped;
+    }
+
+    /**
      * @return whether no other rows than the right ones match, or the matches in a segment tell about which of them only the documents decide
      */
     public boolean canBeCounted()
