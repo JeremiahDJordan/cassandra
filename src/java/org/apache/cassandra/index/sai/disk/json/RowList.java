@@ -189,6 +189,8 @@ final class RowList implements MarkedRows, RowsOnDisk
     {
         if (blocks == 1)
             return size;
+        long startOfPages = 0;
+        long endOfPages = 0;
         for (int i = first; i < size; i++)
         {
             int next = Arrays.binarySearch(marks, rows[i]);
@@ -198,11 +200,16 @@ final class RowList implements MarkedRows, RowsOnDisk
             int high = next < marks.length ? blockOfMark(next, marks.length, blocks) : blocks;
             int highRow = next < marks.length ? marks[next] : segment.rowCount();
             int guess = low + (int) ((long) (rows[i] - lowRow) * (high - low) / Math.max(1, highRow - lowRow));
-            long from = start + (long) Math.max(0, guess - BLOCKS_BESIDE_GUESS) * BLOCK_BYTES;
+            long from = PageAware.pageStart(start + (long) Math.max(0, guess - BLOCKS_BESIDE_GUESS) * BLOCK_BYTES);
             long to = start + Math.min(bytes, (long) (guess + BLOCKS_BESIDE_GUESS + 1) * BLOCK_BYTES);
             long end = PageAware.pageLimit(to - 1);
-            if (segment.askForRows(PageAware.pageStart(from), end) < end)
+            // rows near to each other have the same pages
+            if (from >= startOfPages && end <= endOfPages)
+                continue;
+            if (segment.askForRows(from, end) < end)
                 return i;
+            startOfPages = from;
+            endOfPages = end;
         }
         return size;
     }
