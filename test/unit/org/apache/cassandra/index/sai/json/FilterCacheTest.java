@@ -121,7 +121,12 @@ public class FilterCacheTest extends JsonIndexTester
 
     private Object[][] count(String search)
     {
-        return getRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", '{" + search + "}')"));
+        return getRows(execute(countOf(search)));
+    }
+
+    private String countOf(String search)
+    {
+        return "SELECT count(*) FROM %s WHERE expr(" + index + ", '{" + search + "}')";
     }
 
     private static String filter(String... members)
@@ -318,6 +323,52 @@ public class FilterCacheTest extends JsonIndexTester
 
         dropIndex("DROP INDEX %s." + index);
         assertThat(FilterCache.instance.size()).isZero();
+    }
+
+    /**
+     * The index has the number of rows with a word that begins with some letters. To find these rows for the cache would take much longer.
+     */
+    @Test
+    public void testRowsOfAKnownNumberArentKept()
+    {
+        createRows();
+        // it isn't stored for a beginning that few rows have
+        for (int pk = 0; pk < 6000; pk++)
+            execute("INSERT INTO %s (pk, price, title) VALUES (?, ?, ?)", pk, pk % 7, WORDS[pk % WORDS.length] + pk % 50);
+        flush();
+        String typed = "{\"match_bool_prefix\": {\"title\": \"sh\"}}";
+        long before = FilterCache.instance.metrics().misses();
+        for (int time = 0; time < 5; time++)
+            assertRows(execute(countOf(filter(typed))), row(2571L));
+        assertThat(FilterCache.instance.metrics().misses()).isEqualTo(before);
+        for (int pk = 0; pk < 20; pk++)
+            execute("UPDATE %s SET price = 9 WHERE pk = ?", pk);
+        flush();
+        for (int time = 0; time < 5; time++)
+            assertRows(execute(countOf(filter(typed))), row(2571L));
+        // the small SSTable has no title, so it has no number either
+        long withoutTitle = FilterCache.instance.metrics().misses();
+        assertThat(withoutTitle - before).isLessThanOrEqualTo(1);
+
+        // rows with another title have to be left out of the number, so the rows of both SSTables with titles are found, but only once
+        for (int pk = 0; pk < 20; pk++)
+            execute("UPDATE %s SET title = ? WHERE pk = ?", pk % 2 == 0 ? "blue" : "shoe", pk);
+        flush();
+        for (int time = 0; time < 3; time++)
+            assertRows(execute(countOf(filter(typed))), row(2572L));
+        long found = FilterCache.instance.metrics().misses();
+        assertThat(found - withoutTitle).isGreaterThanOrEqualTo(2);
+        for (int time = 0; time < 5; time++)
+            assertRows(execute(countOf(filter(typed))), row(2572L));
+        assertThat(FilterCache.instance.metrics().misses()).isEqualTo(found);
+        // with another condition the rows are needed, and each count would look up the values of a list again
+        for (String search : List.of(filter(typed, "{\"term\": {\"price\": 3}}"), filter("{\"terms\": {\"price\": [1, 2, 3]}}")))
+        {
+            long taken = FilterCache.instance.metrics().hits();
+            for (int time = 0; time < 5; time++)
+                count(search);
+            assertThat(FilterCache.instance.metrics().hits()).as(search).isGreaterThan(taken);
+        }
     }
 
     @Test

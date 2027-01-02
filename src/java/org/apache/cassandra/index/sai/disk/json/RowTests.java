@@ -52,7 +52,7 @@ public final class RowTests implements Closeable
         this.work = work;
         try (SegmentCursor cursor = segment.cursor())
         {
-            this.matches = SegmentMatches.of(segment, conditions, cursor, RowRuns.of(runs, segment.rowCount()), false, isEstimate, work);
+            this.matches = SegmentMatches.of(segment, conditions, cursor, RowRuns.of(runs, segment.rowCount()), false, isEstimate, false, work);
         }
         catch (Throwable t)
         {

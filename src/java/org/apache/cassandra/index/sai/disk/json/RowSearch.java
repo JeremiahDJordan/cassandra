@@ -172,12 +172,17 @@ public final class RowSearch implements Closeable
             byte[] key = SegmentKeys.prefix("", SegmentKeys.NO_VALUE);
             long block = segment.blockOf(key, key.length);
             segment.askForKeys(block, segment.endOfBlock(block));
+            // together with that block
+            KeyLookups.askForConditions(List.of(segment), conditions, work);
+            withoutValue = cursor.find(key, key.length) ? new KeyRows(cursor, segment.rowCount()) : null;
             RowRuns wanted = RowRuns.of(runs, segment.rowCount());
-            matches = SegmentMatches.of(segment, conditions, cursor, wanted, true, work);
+            boolean canBeCounted = wanted == null && (marked == null || !marked.areNeeded());
+            // rows that are left out are looked for among those that match, which takes long without all of them
+            boolean isNumberEnough = canBeCounted && conditions.size() == 1 && without.length == 0 && withoutValue == null;
+            matches = SegmentMatches.of(segment, conditions, cursor, wanted, true, false, isNumberEnough, work);
             if (matches.get(0).isEmpty())
                 return 0;
-            withoutValue = cursor.find(key, key.length) ? new KeyRows(cursor, segment.rowCount()) : null;
-            long known = wanted == null && (marked == null || !marked.areNeeded()) ? countOfLists(segment, matches, without, withoutValue, doubtful, work) : -1;
+            long known = canBeCounted ? countOfLists(segment, matches, without, withoutValue, doubtful, work) : -1;
             if (known >= 0)
             {
                 if (marked != null)
