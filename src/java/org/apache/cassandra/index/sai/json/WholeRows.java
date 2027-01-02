@@ -2292,6 +2292,23 @@ final class WholeRows implements Closeable
     }
 
     /**
+     * @return about how many rows of a source have parts in others and match in one of their parts, as if matches were spread evenly
+     */
+    double estimatedCandidates(JsonIndexView.Source of, SegmentCondition condition) throws IOException
+    {
+        int source = sources.indexOf(of);
+        double found = 0;
+        long parts = 0;
+        for (int other : partners(source))
+        {
+            long shared = pairsOf(source, other).count();
+            parts += shared;
+            found += estimatedRows(other, condition) * shared / Math.max(1, rowCount(other));
+        }
+        return found + estimatedRows(source, condition) * Math.min(1, (double) parts / Math.max(1, rowCount(source)));
+    }
+
+    /**
      * @return about how many rows of all sources match
      */
     double estimatedRows(SegmentCondition condition) throws IOException

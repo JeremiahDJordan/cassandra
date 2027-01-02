@@ -434,7 +434,7 @@ final class DividedRows
     {
         long parts = countParts(source);
         SegmentCondition rarest = parts <= MAX_WITHOUT_ESTIMATE && !isAnyDear() ? null : decided().rarest();
-        double matches = rarest == null ? parts : decided().estimatedRows(rarest);
+        double matches = rarest == null ? parts : decided().estimatedCandidates(sources.get(source), rarest);
         // an estimate can be too low, and none at all would mean that there is no such row
         return (int) Math.max(1, Math.min(matches, parts));
     }
