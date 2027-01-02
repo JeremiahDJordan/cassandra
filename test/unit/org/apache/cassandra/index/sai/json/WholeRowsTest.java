@@ -45,6 +45,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
@@ -245,6 +246,45 @@ public class WholeRowsTest extends JsonIndexTester
         update(0, 10, 30, "tags = tags - {7}");
         update(10, 15, 30, "tags = tags - {2}");
         beforeAndAfterFlush(() -> assertAnswers(15));
+    }
+
+    /**
+     * A write of a whole collection replaces all that older parts have of it, so these rows needn't be read.
+     */
+    @Test
+    public void testCollectionsWrittenAgain() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, tags set<int>, list list<text>, m map<text, int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 400; id++)
+            execute("INSERT INTO %s (id, a, tags, list, m) VALUES (?, ?, {1, 9}, ['red', 'blue'], {'x': 1, 'y': 9}) USING TIMESTAMP 10", id, id);
+        flush();
+        update(0, 200, 20, "tags = {2, 9}, list = ['red', 'green'], m = {'x': 2}");
+        for (int id = 200; id < 300; id++)
+            execute("INSERT INTO %s (id, a, tags, list, m) VALUES (?, ?, {1, 3}, ['green'], {'y': 9}) USING TIMESTAMP 20", id, id);
+        flush();
+        update(0, 50, 30, "tags = tags + {4}, m['z'] = 5");
+        update(50, 80, 30, "tags = {}, list = null, m = {}");
+        beforeAndAfterFlush(() -> {
+            long before = rowsRead();
+            assertTotal("{\"tags\": 1}", row -> row.has("tags") && row.getSet("tags", Int32Type.instance).contains(1));
+            assertTotal("{\"tags\": 9}", row -> row.has("tags") && row.getSet("tags", Int32Type.instance).contains(9));
+            assertTotal("{\"tags\": 4}", row -> row.has("tags") && row.getSet("tags", Int32Type.instance).contains(4));
+            assertTotal("{\"list\": \"blue\"}", row -> row.has("list") && row.getList("list", UTF8Type.instance).contains("blue"));
+            assertTotal("{\"list\": \"green\"}", row -> row.has("list") && row.getList("list", UTF8Type.instance).contains("green"));
+            assertTotal("{\"m.x\": {\"$lt\": 9}}", row -> row.has("m") && row.getMap("m", UTF8Type.instance, Int32Type.instance).getOrDefault("x", 9) < 9);
+            assertTotal("{\"m.y\": 9}", row -> row.has("m") && row.getMap("m", UTF8Type.instance, Int32Type.instance).getOrDefault("y", 0) == 9);
+            assertThat(rowsRead() - before).isZero();
+        });
+    }
+
+    private void assertTotal(String filter, Predicate<UntypedResultSet.Row> matches)
+    {
+        long expected = 0;
+        for (UntypedResultSet.Row row : execute("SELECT * FROM %s"))
+            expected += matches.test(row) ? 1 : 0;
+        assertRows(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}'), row(expected));
     }
 
     /**

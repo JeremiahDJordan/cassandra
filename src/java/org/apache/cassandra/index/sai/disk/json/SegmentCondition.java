@@ -247,6 +247,16 @@ public final class SegmentCondition
     }
 
     /**
+     * A part of a row deletes all that older ones have of a collection, so that they have nothing of it.
+     */
+    public static SegmentCondition hasDeletionOfAll(String column)
+    {
+        SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, column);
+        condition.addKey(column, SegmentKeys.DELETION, new byte[]{ SegmentKeys.OF_ALL });
+        return condition;
+    }
+
+    /**
      * A part of a row has neither a row marker nor a value that is indexed. Only a read tells whether the row is there.
      */
     public static SegmentCondition hasNoValue()

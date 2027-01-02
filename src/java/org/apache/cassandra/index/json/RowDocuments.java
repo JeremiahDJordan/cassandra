@@ -489,7 +489,11 @@ final class RowDocuments implements DocumentSource
             {
                 String name = ofColumn.column().name.toString();
                 if (isIndexed(ofColumn.column()) && hasDeletion(ofColumn, values.get(name)))
+                {
                     document.addDeletion(EscapedPaths.join(List.of(name)));
+                    if (ofColumn instanceof ComplexColumnData && !((ComplexColumnData) ofColumn).complexDeletion().isLive())
+                        document.addDeletionOfAll(EscapedPaths.join(List.of(name)));
+                }
                 long expiry = isIndexed(ofColumn.column()) ? firstExpiry(ofColumn) : NEVER;
                 if (expiry < ofRow)
                     document.addExpiry(EscapedPaths.join(List.of(name)), expiry);

@@ -50,6 +50,8 @@ public final class SegmentKeys
     static final byte DELETION = 5;
     /** After {@link #DELETION}, before the time when something expires. */
     private static final byte EXPIRY = 1;
+    /** After {@link #DELETION} at the name of a collection: the part deletes all that older ones have of it, and not only some elements. */
+    static final byte OF_ALL = 2;
     /** Somewhat more than an hour in seconds. A year has less than 8000 of them, and a search only reads in vain what expires in the current one. */
     static final int STEP = 1 << 12;
     /** The rows that have the path. The writer of a segment makes it from the values. */

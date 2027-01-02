@@ -45,7 +45,7 @@ final class ReplacedRows implements RowChanges
     {
         /** It has another value in its place or deletes it. */
         WHOLE,
-        /** As for a whole column, but of an entry of a map or a field of a type. Of a deletion in the column nobody knows what it deletes. */
+        /** As for a whole column, but of an entry of a map or a field of a type. Of a deletion in the column nobody knows what it deletes, if it isn't of all. */
         ENTRY,
         /** It adds elements, or deletes some or all of them. */
         ELEMENTS,
@@ -248,7 +248,9 @@ final class ReplacedRows implements RowChanges
 
     private static boolean isInDoubt(int row, Parts parts, int other, Parts others, boolean isNewer) throws IOException
     {
-        return isNewer ? others.adding != null && others.adding.contains(other) : parts.canChange(row, others, other);
+        if (!isNewer)
+            return parts.canChange(row, others, other);
+        return others.adding != null && others.adding.contains(other) && !(parts.replacing != null && parts.replacing.contains(row));
     }
 
     /**

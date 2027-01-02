@@ -201,6 +201,17 @@ public final class PreparedDocument
     }
 
     /**
+     * As {@link #addDeletion}, which has to be called, too.
+     *
+     * @param path the name of a column of which older parts have nothing that is left
+     */
+    public void addDeletionOfAll(String path)
+    {
+        byte[] key = SegmentKeys.key(path, SegmentKeys.DELETION, new byte[]{ SegmentKeys.OF_ALL });
+        add(key, key.length);
+    }
+
+    /**
      * @param path the name of a column of which something isn't there any more at a time, or an empty one if nothing of the row is
      */
     public void addExpiry(String path, long localDeletionTime)

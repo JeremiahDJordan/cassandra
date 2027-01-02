@@ -2238,12 +2238,17 @@ final class WholeRows implements Closeable
         if (kind == Kind.ROW)
             return new ReplacedRows.Parts(documents[source], deletions, deleting, null);
         RowTest values = new Matching(source, DividedRows.hasValue(value.paths));
-        if (kind == Kind.ELEMENTS)
-            return new ReplacedRows.Parts(values, deletions, deleting, null);
         RowTest any = row -> values.contains(row) || deleting.contains(row);
+        if (kind == Kind.WHOLE)
+            return new ReplacedRows.Parts(any, any, any, null);
+        // of several columns a part can replace one and leave the others
+        RowTest ofAll = value.columns.size() == 1 ? new Matching(source, SegmentCondition.hasDeletionOfAll(value.columns.get(0))) : null;
+        RowTest replacing = ofAll == null ? deletions : row -> isDeletion(source, row) || ofAll.contains(row);
+        if (kind == Kind.ELEMENTS)
+            return new ReplacedRows.Parts(values, replacing, deleting, null);
         if (kind == Kind.ENTRY)
-            return new ReplacedRows.Parts(values, values, any, null);
-        return kind == Kind.WHOLE ? new ReplacedRows.Parts(any, any, any, null) : new ReplacedRows.Parts(values, deletions, any, values);
+            return new ReplacedRows.Parts(values, row -> values.contains(row) || replacing.contains(row), any, null);
+        return new ReplacedRows.Parts(values, replacing, any, values);
     }
 
     /**
