@@ -217,6 +217,9 @@ final class WholeRows implements Closeable
         /** The piece with the last row that was tested, and how many were. */
         private int testedPiece = -1;
         private int tested;
+        /** Of the row that was tested last, as several ask about it one after the other. */
+        private int lastRow = -1;
+        private boolean isLastMatching;
         @Nullable
         private SegmentFilter test;
         @Nullable
@@ -267,8 +270,14 @@ final class WholeRows implements Closeable
                 return hasAll;
             if (row < first || row >= end)
             {
+                if (row == lastRow)
+                    return isLastMatching;
                 if (isSegment(source) && !isMarkedNext(row))
-                    return test(row);
+                {
+                    isLastMatching = test(row);
+                    lastRow = row;
+                    return isLastMatching;
+                }
                 mark(row);
             }
             asked++;
@@ -357,7 +366,7 @@ final class WholeRows implements Closeable
         {
             this.value = value;
             this.source = source;
-            matching = value.condition == null ? null : new Matching(source, value.condition);
+            matching = value.condition == null ? null : matching(source, value.condition);
             // a part without a value that is indexed can have others, so only a read tells whether the row is there
             withoutValue = value.kind == Kind.ROW ? new Matching(source, SegmentCondition.hasNoValue()) : null;
             expired = canExpire && !value.columns.isEmpty() ? new Matching(source, SegmentCondition.canHaveExpired(value.pathsThatExpire(), nowInSec, work)) : null;
@@ -556,14 +565,14 @@ final class WholeRows implements Closeable
                 windows[i] = new InWindow(words);
 
             int steps = words;
-            for (int other = 0; other < sources.size(); other++)
+            boolean isAfterSource = false;
+            for (int other : partners(source))
             {
                 // often an older source has all rows of one with updates
-                if (isHome && other == source && areAllIn(elsewhere))
+                if (isHome && other > source && !isAfterSource && areAllIn(elsewhere))
                     break;
-                PairedRows rows = other == source ? null : pairsOf(source, other);
-                if (rows == null)
-                    continue;
+                isAfterSource = other > source;
+                PairedRows rows = pairsOf(source, other);
                 Said[] said = said(other);
                 for (int row = nextPair(rows, wanted, start, end()); row < end(); row = nextPair(rows, wanted, row + 1, end()))
                 {
@@ -843,11 +852,9 @@ final class WholeRows implements Closeable
             piece = new long[words];
             Matching[] matching = matchingRarest();
             int looked = 0;
-            for (int other = 0; other < sources.size(); other++)
+            for (int other : partners(source))
             {
-                PairedRows rows = other == source ? null : pairsOf(source, other);
-                if (rows == null)
-                    continue;
+                PairedRows rows = pairsOf(source, other);
                 for (int row = nextPair(rows, null, first, endOfPiece); row < endOfPiece; row = nextPair(rows, null, row + 1, endOfPiece))
                 {
                     looked++;
@@ -947,11 +954,11 @@ final class WholeRows implements Closeable
             Matching[] matching = matchingRarest();
             if (matching[source].contains(row) || isRead(source, row))
                 return true;
-            for (int other = 0; other < sources.size(); other++)
+            for (int other : partners(source))
             {
-                PairedRows rows = other == source || !matching[other].hasAny() && toRead[other].length == 0 ? null : pairsOf(source, other);
-                if (rows == null)
+                if (!matching[other].hasAny() && toRead[other].length == 0)
                     continue;
+                PairedRows rows = pairsOf(source, other);
                 rows.skipTo(row);
                 if (rows.first == row && (matching[other].contains(rows.second) || isRead(other, rows.second)))
                     return true;
@@ -970,11 +977,11 @@ final class WholeRows implements Closeable
                 return placedElsewhere.get(row);
             boolean isMade = ++askedWithoutPlace > ROWS_BEFORE_A_WALK && work.tryHold(WholeRows.this, WholeRows.this, bytes + bytesOfSet(source));
             FixedBitSet all = isMade ? newSet(source) : null;
-            for (int other = 0; other < sources.size(); other++)
+            for (int other : partners(source))
             {
-                PairedRows rows = other == source ? null : pairsOf(source, other);
-                Said placed = rows == null ? null : ofPlace.in(other);
-                if (rows == null || !placed.matching.hasAny())
+                PairedRows rows = pairsOf(source, other);
+                Said placed = ofPlace.in(other);
+                if (!placed.matching.hasAny())
                     continue;
                 if (!isMade)
                 {
@@ -1229,6 +1236,9 @@ final class WholeRows implements Closeable
     /** For each source the rows that match it. */
     @Nullable
     private Matching[] matchingRarest;
+    private final Map<SegmentCondition, Matching[]> matchings = new IdentityHashMap<>();
+    /** For each source that was asked about the others that it shares rows with. */
+    private final int[][] partners;
     /** How many rows a search has asked for. */
     private long asked;
     /** Whether the search goes through all rows that can match, which pays off what is made for all of an SSTable and kept. */
@@ -1260,6 +1270,7 @@ final class WholeRows implements Closeable
         documents = new Matching[count];
         said = new Said[count][];
         pairs = new PairedRows[count][count];
+        partners = new int[count][];
         wordsOfWindows = new int[count];
         Arrays.fill(wordsOfWindows, WORDS_OF_A_WINDOW);
         canExpire = nowInSec != DividedRows.NOTHING_EXPIRES;
@@ -1451,10 +1462,21 @@ final class WholeRows implements Closeable
         {
             Matching[] ofSources = new Matching[sources.size()];
             for (int source = 0; source < ofSources.length; source++)
-                ofSources[source] = new Matching(source, rarest());
+                ofSources[source] = matching(source, rarest());
             matchingRarest = ofSources;
         }
         return matchingRarest;
+    }
+
+    /**
+     * @return the same for all who ask about a condition
+     */
+    private Matching matching(int source, SegmentCondition condition)
+    {
+        Matching[] ofSources = matchings.computeIfAbsent(condition, any -> new Matching[sources.size()]);
+        if (ofSources[source] == null)
+            ofSources[source] = new Matching(source, condition);
+        return ofSources[source];
     }
 
     private List<SegmentCondition> needed() throws IOException
@@ -1823,15 +1845,31 @@ final class WholeRows implements Closeable
     private int firstShared(int source, int row) throws IOException
     {
         int first = DocIdSetIterator.NO_MORE_DOCS;
-        for (int other = 0; other < sources.size(); other++)
+        for (int other : partners(source))
         {
-            PairedRows rows = other == source ? null : pairsOf(source, other);
-            if (rows == null)
-                continue;
+            PairedRows rows = pairsOf(source, other);
             rows.skipTo(row);
             first = Math.min(first, rows.first);
         }
         return first;
+    }
+
+    /**
+     * @return the sources that have rows of this one, ascending. Often they are few of many
+     */
+    private int[] partners(int source) throws IOException
+    {
+        if (partners[source] == null)
+        {
+            IntArrayList found = new IntArrayList();
+            for (int other = 0; other < sources.size(); other++)
+            {
+                if (other != source && pairsOf(source, other) != null)
+                    found.add(other);
+            }
+            partners[source] = found.toArray();
+        }
+        return partners[source];
     }
 
     /**
