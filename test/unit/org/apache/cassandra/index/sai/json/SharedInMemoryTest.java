@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.json;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.TreeMap;
 import java.util.TreeSet;
 
 import org.junit.Test;
@@ -60,5 +61,53 @@ public class SharedInMemoryTest
                     assertThat(walk.firstFrom(row) == row).isEqualTo(expected.contains(row));
             }
         }
+    }
+
+    @Test
+    public void testReplacedRowsLeftOut()
+    {
+        Random random = new Random(11);
+        SharedInMemory ofShard = new SharedInMemory(true);
+        SharedInMemory ofOther = new SharedInMemory();
+        int[] others = new int[20_000];
+        int before = 0;
+        long bytes = 0;
+        for (int row = 0; row < others.length; row++)
+        {
+            if (row % 4000 == 3999)
+            {
+                List<SharedInMemory.Rows> taken = new ArrayList<>();
+                assertThat(ofOther.addTo(taken, row)).isTrue();
+                SharedInMemory.leaveOutReplaced(ofShard, ofOther, before);
+                // a view goes on with what it has taken
+                assertLast(taken, others, row);
+                for (int end : new int[]{ before, before + 1, (before + row) / 2, row })
+                {
+                    List<SharedInMemory.Rows> all = new ArrayList<>();
+                    assertThat(ofOther.addTo(all, end)).isTrue();
+                    assertLast(all, others, end);
+                }
+                assertThat(ofOther.addTo(new ArrayList<>(), before - 1)).isFalse();
+                bytes = ofOther.bytes();
+                assertThat(bytes).isEqualTo(ofShard.bytes()).isLessThanOrEqualTo((4000 + 300 + 256) * Long.BYTES);
+                before = row;
+            }
+            others[row] = random.nextInt(300);
+            ofShard.add(row, others[row]);
+            bytes += ofOther.add(others[row], row);
+            assertThat(bytes).isEqualTo(ofOther.bytes());
+        }
+    }
+
+    private static void assertLast(List<SharedInMemory.Rows> all, int[] others, int end)
+    {
+        TreeMap<Integer, Integer> expected = new TreeMap<>();
+        for (int row = 0; row < end; row++)
+            expected.put(others[row], row);
+        TreeMap<Integer, Integer> found = new TreeMap<>();
+        SharedInMemory.Pairs pairs = new SharedInMemory.Pairs(all, null, null, false);
+        while (pairs.goToNext())
+            found.put(pairs.first, pairs.second);
+        assertThat(found).isEqualTo(expected);
     }
 }

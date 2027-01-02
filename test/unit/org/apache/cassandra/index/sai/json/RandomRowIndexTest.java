@@ -152,6 +152,7 @@ public class RandomRowIndexTest extends JsonIndexTester
     public void restore()
     {
         SharedRows.rowsOfAPart = 1 << 18;
+        VersionPairs.InMemory.minAddedBeforeCleanUp = 4096;
         RowSearch.rowsOfWindow = 1 << 20;
         SharedWalk.nanosAlone = nanosAlone;
         setBatches(false);
@@ -189,6 +190,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         purges = random.nextInt(3) == 0;
         // the ways for many rows
         SharedRows.rowsOfAPart = random.nextBoolean() ? 2 : 1 << 18;
+        VersionPairs.InMemory.minAddedBeforeCleanUp = random.nextBoolean() ? 2 : 4096;
         RowSearch.rowsOfWindow = random.nextBoolean() ? 1 + random.nextInt(5) : 1 << 20;
         // other threads help with each pattern
         SharedWalk.nanosAlone = random.nextBoolean() ? 0 : nanosAlone;

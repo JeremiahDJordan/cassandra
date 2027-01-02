@@ -463,7 +463,8 @@ final class ComparedRows
                 VersionPairs.RowsInSegment ofSegment = compared.get(number);
                 if (ofSegment.pair.deletedBefore(shard.end) && ofSegment.segment.mayHavePurgedDeletions())
                     return false;
-                apply(ofSegment.pair, shard, ofSegment.segment, divisions, work);
+                if (!apply(ofSegment.pair, shard, ofSegment.segment, divisions, work))
+                    return false;
             }
             for (int j = 0; j < earlier; j++)
             {
@@ -572,19 +573,20 @@ final class ComparedRows
         VersionPairs.InMemory pair = shard.comparison(source, key);
         if (!pair.compare(shard, source, null, rule, budget))
             return false;
-        apply(pair, shard, source, divisions, work);
-        return true;
+        return apply(pair, shard, source, divisions, work);
     }
 
-    private void apply(VersionPairs.InMemory pair, Shard shard, Source source, List<Runnable> divisions, SearchLimit work)
+    private boolean apply(VersionPairs.InMemory pair, Shard shard, Source source, List<Runnable> divisions, SearchLimit work)
     {
         Part left = parts.get(shard);
         Part right = parts.get(source);
-        pair.apply(shard.end, left, right);
+        if (!pair.apply(shard.end, left, right))
+            return false;
         left.sharesWith(source);
         right.sharesWith(shard);
         if (pair.hasDivisions())
             divisions.add(() -> pair.divide(shard.end, left, right, work));
+        return true;
     }
 
     private static final class Prefix

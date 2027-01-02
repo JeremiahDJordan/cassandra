@@ -26,6 +26,7 @@ import javax.annotation.Nullable;
 
 import com.carrotsearch.hppc.BitMixer;
 import com.carrotsearch.hppc.IntArrayList;
+import com.google.common.annotations.VisibleForTesting;
 import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.SparseFixedBitSet;
 
@@ -400,6 +401,8 @@ final class VersionPairs
     static final class InMemory
     {
         private static final int ROWS_BETWEEN_WAITERS = 1024;
+        @VisibleForTesting
+        static volatile int minAddedBeforeCleanUp = 4096;
 
         @Nullable
         private final Memtable memtable;
@@ -409,6 +412,10 @@ final class VersionPairs
         /** In place of the marks for merged documents. */
         private final SharedInMemory ownShared = new SharedInMemory(true);
         private final SharedInMemory otherShared = new SharedInMemory();
+        /** The rows of the shard at the last clean-up of these, how many others they had then, and how many entries came since. */
+        private int cleanedAt;
+        private int sharedAtCleanUp;
+        private int addedSince;
         private volatile long[] divided = new long[0];
         private volatile int count;
         /** Publishes marks and divisions for all preceding rows. */
@@ -559,9 +566,11 @@ final class VersionPairs
             else if (relation == Relation.BOTH_PARTS)
             {
                 long added = ownShared.add(row, found) + otherShared.add(found, row);
-                if (added > 0 && memtable == null)
+                if (++addedSince >= Math.max(minAddedBeforeCleanUp, sharedAtCleanUp))
+                    added -= leaveOutReplaced(row);
+                if (added != 0 && memtable == null)
                     allocate(added, work);
-                else if (added > 0)
+                else if (added != 0)
                     allocateForMemtable(added);
             }
             else
@@ -577,19 +586,36 @@ final class VersionPairs
             return size;
         }
 
+        /**
+         * A row that is updated again and again has an entry for each time. Views have the rows of the shard up to some moment and take the entries a little later, so only those
+         * are left out that were replaced before the last clean-up.
+         *
+         * @return how many bytes are free
+         */
+        private long leaveOutReplaced(int row)
+        {
+            long before = ownShared.bytes() + otherShared.bytes();
+            sharedAtCleanUp = SharedInMemory.leaveOutReplaced(ownShared, otherShared, cleanedAt);
+            cleanedAt = row;
+            addedSince = 0;
+            return before - ownShared.bytes() - otherShared.bytes();
+        }
+
         boolean deletedBefore(int end)
         {
             return firstDeleted < end;
         }
 
-        void apply(int end, ComparedRows.Part shard, ComparedRows.Part segment)
+        /**
+         * @return false if the view is so old that it has to be taken again
+         */
+        boolean apply(int end, ComparedRows.Part shard, ComparedRows.Part segment)
         {
             if (own.table != Marks.EMPTY)
                 shard.include(own, end);
             if (other.table != Marks.EMPTY)
                 segment.include(other, end);
-            ownShared.addTo(shard.shared, end);
-            otherShared.addTo(segment.shared, end);
+            return ownShared.addTo(shard.shared, end) && otherShared.addTo(segment.shared, end);
         }
 
         boolean hasDivisions()

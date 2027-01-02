@@ -40,16 +40,19 @@ public final class SharedInMemory
         /** Those that came last, in the order in which they came. */
         private final long[] last;
         private volatile int size;
+        /** Only views with the rows of the shard before this one can have these. */
+        private final int from;
 
-        private State(long[][] sorted, int maxLast)
+        private State(long[][] sorted, int maxLast, int from)
         {
             this.sorted = sorted;
             this.last = new long[maxLast];
+            this.from = from;
         }
     }
 
     /** Most pairs share no row. */
-    private static final State EMPTY = new State(new long[0][], 0);
+    private static final State EMPTY = new State(new long[0][], 0, 0);
 
     private volatile State state = EMPTY;
     /** Whether the rows are those of the shard, and the others those of the source that it is compared with. */
@@ -73,7 +76,7 @@ public final class SharedInMemory
         State current = state;
         boolean isFirst = current == EMPTY;
         if (isFirst)
-            state = current = new State(new long[0][], MAX_LAST);
+            state = current = new State(new long[0][], MAX_LAST, 0);
         current.last[current.size] = (long) row << 32 | by;
         current.size++;
         if (current.size < MAX_LAST)
@@ -86,8 +89,61 @@ public final class SharedInMemory
             added = merge(current.sorted[--kept], added);
         long[][] sorted = Arrays.copyOf(current.sorted, kept + 1);
         sorted[kept] = added;
-        state = new State(sorted, MAX_LAST);
+        state = new State(sorted, MAX_LAST, current.from);
         return (long) MAX_LAST * Long.BYTES;
+    }
+
+    /**
+     * Leaves out the rows of the shard that a later one has replaced. Lists that a view has taken stay as they are.
+     *
+     * @param ofShard the same rows with those of the shard first
+     * @param ofOther the same rows with those of the other source first
+     * @param before only rows before this one leave out others, so that each view with all of these still finds its own
+     * @return how many other rows there are
+     */
+    static int leaveOutReplaced(SharedInMemory ofShard, SharedInMemory ofOther, int before)
+    {
+        long[] all = ofOther.sorted();
+        int others = 0;
+        int kept = 0;
+        for (int i = 0; i < all.length; i++)
+        {
+            boolean isLast = i + 1 == all.length || all[i] >>> 32 != all[i + 1] >>> 32;
+            if (isLast)
+                others++;
+            if (isLast || (int) all[i + 1] >= before)
+                all[kept++] = all[i];
+        }
+        long[] rows = Arrays.copyOf(all, kept);
+        long[] swapped = new long[kept];
+        for (int i = 0; i < kept; i++)
+            swapped[i] = rows[i] << 32 | rows[i] >>> 32;
+        Arrays.sort(swapped);
+        ofOther.state = new State(new long[][]{ rows }, MAX_LAST, before);
+        ofShard.state = new State(new long[][]{ swapped }, MAX_LAST, before);
+        return others;
+    }
+
+    private long[] sorted()
+    {
+        State current = state;
+        long[] all = Arrays.copyOf(current.last, current.size);
+        Arrays.sort(all);
+        for (int i = current.sorted.length - 1; i >= 0; i--)
+            all = merge(current.sorted[i], all);
+        return all;
+    }
+
+    /**
+     * @return what the entries take, with the places for the next ones
+     */
+    long bytes()
+    {
+        State current = state;
+        int size = current.last.length;
+        for (long[] sorted : current.sorted)
+            size += sorted.length;
+        return (long) size * Long.BYTES;
     }
 
     private static long[] merge(long[] left, long[] right)
@@ -102,18 +158,22 @@ public final class SharedInMemory
      * Adds the rows that are here for a view.
      *
      * @param end of the rows of the shard that the view has
+     * @return false if some of them were left out for views with more rows
      */
-    public void addTo(List<Rows> all, int end)
+    public boolean addTo(List<Rows> all, int end)
     {
         State current = state;
+        if (end < current.from)
+            return false;
         for (long[] sorted : current.sorted)
             all.add(new Rows(sorted, end, isOfShard));
         int size = current.size;
         if (size == 0)
-            return;
+            return true;
         long[] last = Arrays.copyOf(current.last, size);
         Arrays.sort(last);
         all.add(new Rows(last, end, isOfShard));
+        return true;
     }
 
     /**
