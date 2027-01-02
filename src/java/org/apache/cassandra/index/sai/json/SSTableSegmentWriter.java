@@ -31,14 +31,17 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.ClusteringPrefix;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.index.json.DocumentSource;
 import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.json.DeletionsWriter;
 import org.apache.cassandra.index.sai.disk.json.KeyedRows;
 import org.apache.cassandra.index.sai.disk.json.RowKeysReader;
 import org.apache.cassandra.index.sai.disk.json.RowKeysWriter;
@@ -76,6 +79,7 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     private final Runnable onRefused;
 
     private final RowKeysWriter rowKeys;
+    private final DeletionsWriter deletions;
     private final ClusteringComparator comparator;
     /** For each source the rows from the current token on, or {@code null} after the last one. */
     private final KeyedRows[] sources;
@@ -90,6 +94,8 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     private MemtableDocuments.Shard shard;
     /** Whether the row keys have the current partition. */
     private boolean isPartitionStarted;
+    /** Whether the deletions of ranges have it. */
+    private boolean hasRanges;
     /** The write time of the deletion of the current partition. Without clustering columns also that of its row or document, if that is newer. */
     private long deletion = RowKeysReader.NO_DELETION;
     private DeletionTime partitionDeletion = DeletionTime.LIVE;
@@ -120,6 +126,7 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
         this.sources = new KeyedRows[operation.sources().size()];
         this.numbers = new RowNumbers[sources.length];
         this.rowKeys = new RowKeysWriter(files, comparator.size() > 0);
+        this.deletions = new DeletionsWriter(files);
         operation.add(this);
     }
 
@@ -153,10 +160,16 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     @Override
     public void nextUnfilteredCluster(Unfiltered unfiltered)
     {
-        if (!unfiltered.isRow() || isGivenUp)
+        if (isGivenUp)
             return;
+        if (!unfiltered.isRow())
+        {
+            add((RangeTombstoneMarker) unfiltered);
+            return;
+        }
         Row row = (Row) unfiltered;
-        RowDocument document = documents.documentOf(key, row, partitionDeletion);
+        // with clustering columns the deletion of the partition isn't a part of the row
+        RowDocument document = documents.documentOf(key, row, comparator.size() == 0 ? partitionDeletion : DeletionTime.LIVE);
         boolean hasDocument = document != null && !document.isDeletion();
         long deletionOfRow = row.deletion().time().markedForDeleteAt();
         if (document != null && !hasDocument)
@@ -177,18 +190,25 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     }
 
     /**
-     * Adds the deletion of the last partition, unless its rows have.
+     * Adds the deletion of the last partition. Without clustering columns its row has it, if there is one.
      */
     void finishPartition()
     {
-        if (!isPartitionStarted && deletion != RowKeysReader.NO_DELETION && !isGivenUp)
+        if (deletion != RowKeysReader.NO_DELETION && !isGivenUp)
         {
             try
             {
                 if (comparator.size() == 0)
-                    add(Clustering.EMPTY, null, deletion, deletion);
+                {
+                    if (!isPartitionStarted)
+                        add(Clustering.EMPTY, null, deletion, deletion);
+                }
                 else
-                    startPartition();
+                {
+                    if (!isPartitionStarted)
+                        startPartition();
+                    deletions.addPartition(deletion);
+                }
             }
             catch (IOException e)
             {
@@ -196,6 +216,7 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
             }
         }
         isPartitionStarted = false;
+        hasRanges = false;
         deletion = RowKeysReader.NO_DELETION;
     }
 
@@ -208,22 +229,56 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
         isPartitionStarted = true;
     }
 
+    private void add(RangeTombstoneMarker marker)
+    {
+        try
+        {
+            if (!canHave(marker.clustering(), deletions.bounds(), "bounds of deleted ranges"))
+                return;
+            if (!isPartitionStarted)
+                startPartition();
+            if (!hasRanges)
+                deletions.startPartition(key.getToken().getLongValue(), key.getKey());
+            hasRanges = true;
+            rowKeys.coverPartition();
+            deletions.add(ByteBuffer.wrap(RowKey.bytesOf(marker.clustering(), comparator)),
+                          marker.isClose(false) ? marker.closeDeletionTime(false).markedForDeleteAt() : RowKeysReader.NO_DELETION,
+                          marker.isOpen(false) ? marker.openDeletionTime(false).markedForDeleteAt() : RowKeysReader.NO_DELETION);
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e, descriptor.baseFile());
+        }
+    }
+
+    /**
+     * @param place of a row or a bound
+     * @param count how many of these there are
+     * @return whether the segment can have it, else the sstable gets none
+     */
+    private boolean canHave(ClusteringPrefix<?> place, int count, String kind)
+    {
+        if (TypeUtil.hasEmptyFieldEncodedAsNull(comparator, place))
+        {
+            // searches would read another row in place of this one, and the two bounds of a range can be the same
+            refuse(String.format(StorageAttachedIndex.EMPTY_CLUSTERING_FIELD_ROW_ERROR, key + ", " + place.clusteringString(comparator.subtypes())));
+            return false;
+        }
+        if (count >= maxRows)
+        {
+            refuse("It has more than " + maxRows + ' ' + kind + ", which is the most that a segment can number");
+            return false;
+        }
+        return true;
+    }
+
     /**
      * @return the number of the next row, or -1 if the segment can't have it
      */
     private int startRow(Clustering<?> clustering) throws IOException
     {
-        if (TypeUtil.hasEmptyFieldEncodedAsNull(comparator, clustering))
-        {
-            // searches would read another row in place of this one
-            refuse(String.format(StorageAttachedIndex.EMPTY_CLUSTERING_FIELD_ROW_ERROR, key + ", " + clustering.clusteringString(comparator.subtypes())));
+        if (!canHave(clustering, rowKeys.rows(), "rows"))
             return -1;
-        }
-        if (rowKeys.rows() >= maxRows)
-        {
-            refuse("It has more than " + maxRows + " rows, which is the most that a segment can number");
-            return -1;
-        }
         if (!isPartitionStarted)
             startPartition();
         return rowKeys.rows();
@@ -392,7 +447,7 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     void giveUp()
     {
         parsed.close();
-        FileUtils.closeQuietly(rowKeys);
+        FileUtils.closeQuietly(rowKeys, deletions);
         files.delete();
     }
 
@@ -411,6 +466,8 @@ final class SSTableSegmentWriter implements SSTableFlushObserver
     {
         rowKeys.finish();
         rowKeys.close();
+        deletions.finish();
+        deletions.close();
     }
 
     Descriptor descriptor()

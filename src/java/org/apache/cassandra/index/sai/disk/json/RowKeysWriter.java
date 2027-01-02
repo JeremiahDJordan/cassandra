@@ -53,6 +53,9 @@ public final class RowKeysWriter implements Closeable
     private final SegmentFiles files;
     private final boolean hasClusterings;
     private final IndexOutput output;
+    /** The parts of the last file with the places of the pages and with the trie. */
+    private final String directoryPart;
+    private final String triePart;
     @Nullable
     private IndexOutputWriter trieOutput;
     @Nullable
@@ -82,6 +85,7 @@ public final class RowKeysWriter implements Closeable
     private ByteBuffer plainKey;
     private long deletion = RowKeysReader.NO_DELETION;
     private boolean partitionHasRows;
+    private boolean isPartitionCovered;
     private final ByteCollector lastClustering = new ByteCollector(64);
 
     /** WholeKey of the last entry of the previous page, and scratch for page separators and bounds. */
@@ -95,6 +99,7 @@ public final class RowKeysWriter implements Closeable
     private final IntArrayList places = new IntArrayList();
     private final LongArrayList firstTokens = new LongArrayList();
     private int rows;
+    private long oldest = Long.MAX_VALUE;
     private int longestPage;
     @Nullable
     private byte[] firstBound;
@@ -107,12 +112,27 @@ public final class RowKeysWriter implements Closeable
 
     public RowKeysWriter(SegmentFiles files, boolean hasClusterings) throws IOException
     {
-        this.files = files;
-        this.hasClusterings = hasClusterings;
-        output = files.create(SegmentFiles.Component.ROW_KEYS);
+        this(files, hasClusterings, files.create(SegmentFiles.Component.ROW_KEYS), MetaWriter.PAGES_OF_ROW_KEYS, MetaWriter.WHOLE_KEYS);
         SAICodecUtils.writeHeader(output);
         int padding = (int) (RowKeysPage.BYTES - output.getFilePointer());
         output.writeBytes(new byte[padding], 0, padding);
+    }
+
+    private RowKeysWriter(SegmentFiles files, boolean hasClusterings, IndexOutput output, String directoryPart, String triePart)
+    {
+        this.files = files;
+        this.hasClusterings = hasClusterings;
+        this.output = output;
+        this.directoryPart = directoryPart;
+        this.triePart = triePart;
+    }
+
+    /**
+     * @return for the bounds of deletions in place of rows, in a part of the last file
+     */
+    static RowKeysWriter ofDeletions(SegmentFiles files) throws IOException
+    {
+        return new RowKeysWriter(files, true, SegmentFiles.create(files.metaWriter().create(MetaWriter.DELETIONS)), MetaWriter.PAGES_OF_DELETIONS, MetaWriter.KEYS_OF_DELETIONS);
     }
 
     public void startPartition(long token, ByteBuffer key, long deletion) throws IOException
@@ -136,14 +156,24 @@ public final class RowKeysWriter implements Closeable
         currentKey.putCopy(key);
         this.deletion = deletion;
         this.partitionHasRows = false;
+        this.isPartitionCovered = false;
         hasDeletions |= deletion != RowKeysReader.NO_DELETION;
-        if (firstBound == null && deletion != RowKeysReader.NO_DELETION)
-        {
-            WholeKey.set(pageStartKey, token, currentKey.bytes, 0, currentKey.length, null);
-            firstBound = Arrays.copyOf(pageStartKey.bytes, Math.min(pageStartKey.length, MAX_BOUND_BYTES));
-        }
+        if (deletion != RowKeysReader.NO_DELETION)
+            coverPartition();
         isContinued = isContinued && !keyEnds.isEmpty();
         addPartition(null);
+    }
+
+    /**
+     * To be called if the sstable deletes rows of the last partition that it doesn't have, so that the segment is compared with others that can have them.
+     */
+    public void coverPartition()
+    {
+        isPartitionCovered = true;
+        if (firstBound != null)
+            return;
+        WholeKey.set(pageStartKey, token, currentKey.bytes, 0, currentKey.length, null);
+        firstBound = Arrays.copyOf(pageStartKey.bytes, Math.min(pageStartKey.length, MAX_BOUND_BYTES));
     }
 
     private int compareLastPlainKey(ByteBuffer key)
@@ -212,7 +242,7 @@ public final class RowKeysWriter implements Closeable
         {
             if (trie == null)
             {
-                trieOutput = SegmentFiles.create(files.metaWriter().create(MetaWriter.WHOLE_KEYS));
+                trieOutput = SegmentFiles.create(files.metaWriter().create(triePart));
                 trie = IncrementalTrieWriter.open(TrieTermsDictionaryReader.trieSerializer, trieOutput.asSequentialWriter(), MemorySegment.KEY_VERSION);
             }
             if (hasPendingSep)
@@ -238,6 +268,7 @@ public final class RowKeysWriter implements Closeable
     {
         assert oldestTimestamp <= timestamp : "The oldest time of a row is after its newest one";
         long age = timestamp - oldestTimestamp;
+        oldest = Math.min(oldest, oldestTimestamp);
         assert hash >>> RowKeysPage.HASH_BYTES * Byte.SIZE == 0 : "The hash has more than " + RowKeysPage.HASH_BYTES + " bytes";
         if (!hasClusterings)
         {
@@ -448,11 +479,11 @@ public final class RowKeysWriter implements Closeable
     }
 
     /**
-     * @return a place after the last row, or after all that the last partition can have if it has a deletion. It has no bytes if none is short enough
+     * @return a place after the last row, or after all that the last partition can have if rows of it are deleted. It has no bytes if none is short enough
      */
     private byte[] endBound()
     {
-        if (hasClusterings && deletion != RowKeysReader.NO_DELETION)
+        if (hasClusterings && isPartitionCovered)
             WholeKey.setAfter(pageStartKey, token, currentKey.bytes, 0, currentKey.length);
         else
         {
@@ -478,6 +509,14 @@ public final class RowKeysWriter implements Closeable
      */
     public void finish() throws IOException
     {
+        files.metaWriter().setRowKeys(end());
+    }
+
+    /**
+     * @return what the head of the segment says of it
+     */
+    SegmentHead.RowKeys end() throws IOException
+    {
         if (!keyEnds.isEmpty())
             writePage();
         long checksum = SAICodecUtils.writeFooter(output);
@@ -490,19 +529,18 @@ public final class RowKeysWriter implements Closeable
             trie = null;
             trieOutput = null;
         }
-        writeDirectory(files, firstRows, places, firstTokens);
+        writeDirectory();
         boolean isEmpty = places.isEmpty();
-        files.metaWriter().setRowKeys(new SegmentHead.RowKeys(rows, places.size(), isEmpty ? 0 : firstTokens.getLong(0), isEmpty ? 0 : token, checksum,
-                                                              hasClusterings, hasDeletions, longestPage, root,
-                                                              isEmpty ? new byte[0] : firstBound, isEmpty ? new byte[0] : endBound()));
+        return new SegmentHead.RowKeys(rows, places.size(), isEmpty ? 0 : firstTokens.getLong(0), isEmpty ? 0 : token, oldest, checksum, hasClusterings, hasDeletions, longestPage, root,
+                                       isEmpty ? new byte[0] : firstBound, isEmpty ? new byte[0] : endBound());
     }
 
     /**
      * Writes an entry for each page.
      */
-    private static void writeDirectory(SegmentFiles files, IntArrayList firstRows, IntArrayList places, LongArrayList firstTokens) throws IOException
+    private void writeDirectory() throws IOException
     {
-        try (IndexOutputWriter directory = SegmentFiles.create(files.metaWriter().create(MetaWriter.PAGES_OF_ROW_KEYS)))
+        try (IndexOutputWriter directory = SegmentFiles.create(files.metaWriter().create(directoryPart)))
         {
             ByteBuffer entry = ByteBuffer.allocate(DIRECTORY_ENTRY_BYTES).order(ByteOrder.LITTLE_ENDIAN);
             for (int i = 0; i < places.size(); i++)

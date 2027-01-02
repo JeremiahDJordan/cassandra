@@ -48,12 +48,18 @@ import com.datastax.driver.core.exceptions.DriverException;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.Slice;
+import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
@@ -243,6 +249,9 @@ public class JsonClusteringsTest extends JsonClusteringsTester
 
         assertInvalidMessage(error, "INSERT INTO %s (k, c, body) VALUES (0, (blobAsInt(0x), 1), '{\"price\": 1}')");
         assertInvalidMessage(error, "DELETE FROM %s WHERE k = 0 AND c = (blobAsInt(0x), 1)");
+        String ofBounds = String.format(AbstractJsonIndex.EMPTY_FIELD_IN_BOUND_ERROR, index);
+        assertInvalidMessage(ofBounds, "DELETE FROM %s WHERE k = 0 AND c >= (null, 1) AND c < (blobAsInt(0x), 1)");
+        assertInvalidMessage(ofBounds, "DELETE FROM %s WHERE k = 0 AND c > (blobAsInt(0x), 1)");
 
         execute("INSERT INTO %s (k, c, body) VALUES (0, (null, 1), '{\"price\": 1}')");
         assertRows(execute("SELECT c FROM %s WHERE k = 0 AND expr(" + index + ", '" + PRICE_1 + "')"), row(tuple(null, 1)));
@@ -271,6 +280,35 @@ public class JsonClusteringsTest extends JsonClusteringsTester
         }
         assertThat(scans.get()).isZero();
         assertThat(execute("SELECT c FROM %s")).hasSize(1);
+    }
+
+    /**
+     * Both bounds have the same byte-comparable form. A write from another replica or the commit log isn't checked, and the flush goes on without a segment.
+     */
+    @Test
+    public void testRangeWithAnEmptyFieldInABound() throws Throwable
+    {
+        for (String memtable : new String[]{ "skiplist", "trie" })
+        {
+            for (boolean isReplayed : new boolean[]{ false, true })
+            {
+                String as = memtable + ", replayed " + isReplayed;
+                createTable("CREATE TABLE %s (k int, c frozen<tuple<int, int>>, body text, PRIMARY KEY (k, c)) WITH memtable = '" + memtable + '\'');
+                disableCompaction();
+                createTenantsIndex();
+                execute("INSERT INTO %s (k, c, body) VALUES (1, (1, 1), '{\"price\": 1}')");
+                ByteBuffer withNull = TupleType.buildValue(new ByteBuffer[]{ null, ByteBufferUtil.bytes(1) });
+                ByteBuffer withEmpty = TupleType.buildValue(new ByteBuffer[]{ ByteBufferUtil.EMPTY_BYTE_BUFFER, ByteBufferUtil.bytes(1) });
+                Slice range = Slice.make(ClusteringBound.inclusiveStartOf(Clustering.make(withNull)), ClusteringBound.exclusiveEndOf(Clustering.make(withEmpty)));
+                new RowUpdateBuilder(currentTableMetadata(), 1, 1).addRangeTombstone(new RangeTombstone(range, DeletionTime.build(1, 1))).build().apply();
+                if (isReplayed)
+                    CommitLog.instance.resetUnsafe(false);
+                flush();
+                assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).as(as).isNotEmpty();
+                assertThat(getCurrentColumnFamilyStore().getCurrentMemtable().isClean()).as(as).isTrue();
+                assertThat(execute("SELECT c FROM %s")).as(as).hasSize(1);
+            }
+        }
     }
 
     /**

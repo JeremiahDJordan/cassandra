@@ -39,7 +39,7 @@ import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.lucene.codecs.CodecUtil;
 
 /**
- * Packs the small parts of a segment into its last file, behind the {@link SegmentHead head}. They are written to files on the local disk first, as they end at different times.
+ * Packs the parts of a segment that have no file of their own into its last file, behind the {@link SegmentHead head}. They are written to files on the local disk first, as they end at different times.
  */
 final class MetaWriter
 {
@@ -51,8 +51,12 @@ final class MetaWriter
     static final String PAGES_OF_ROW_KEYS = "PagesOfRowKeys";
     /** A trie from the start of the first key of each page of the keys of the rows to its place, in a table with clustering columns. */
     static final String WHOLE_KEYS = "WholeKeys";
-    /** In their order, the largest one last. */
-    private static final List<String> PARTS = List.of(TextFiles.META, PAGES_OF_ROW_KEYS, WHOLE_KEYS, TextFiles.TREE, BLOCKS);
+    /** The bounds of the deletions of ranges, in pages like those of the keys of the rows. Only if there are some, as the next two. */
+    static final String DELETIONS = "Deletions";
+    static final String PAGES_OF_DELETIONS = "PagesOfDeletions";
+    static final String KEYS_OF_DELETIONS = "KeysOfDeletions";
+    /** In their order. */
+    private static final List<String> PARTS = List.of(TextFiles.META, PAGES_OF_ROW_KEYS, WHOLE_KEYS, PAGES_OF_DELETIONS, KEYS_OF_DELETIONS, DELETIONS, TextFiles.TREE, BLOCKS);
 
     private static final byte[] ZEROS = new byte[PageAware.PAGE_SIZE];
 
@@ -66,6 +70,7 @@ final class MetaWriter
     private final Map<SegmentFiles.Component, PageChecksumsOutput> outputs = new EnumMap<>(SegmentFiles.Component.class);
     @Nullable
     private SegmentHead.RowKeys rowKeys;
+    private SegmentHead.Deletions deletions = SegmentHead.Deletions.NONE;
 
     MetaWriter(SegmentFiles files)
     {
@@ -107,6 +112,11 @@ final class MetaWriter
         this.rowKeys = rowKeys;
     }
 
+    void setDeletions(SegmentHead.Deletions deletions)
+    {
+        this.deletions = deletions;
+    }
+
     /**
      * Makes the segment complete, when all of its other files are on the disk.
      */
@@ -130,7 +140,8 @@ final class MetaWriter
 
     private void write(SegmentHead head) throws IOException
     {
-        head.rowKeys = rowKeys;
+        head.rowKeys = rowKeys == null ? null : rowKeys.with(deletions);
+        head.deletions = deletions;
         if (files.textPaths != null)
             head.textPaths = files.textPaths.hash();
         for (SegmentFiles.Component component : files.components())

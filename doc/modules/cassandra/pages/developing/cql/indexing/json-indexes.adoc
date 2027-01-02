@@ -1050,6 +1050,7 @@ Clustering restrictions, `DISTINCT`, `GROUP BY`, `PER PARTITION LIMIT`, and `_id
 If a batch deletes a partition or range and writes a row in it, the deletion wins, as in a table without the index.
 To replace the rows, delete them first and insert the new ones in a second statement, or give the new rows a later timestamp.
 Empty tuple or user-type values in clustering keys and `ALTER TYPE ... ADD` on clustering types are refused, as with SAI.
+A `DELETE` of a range is refused, too, if one of its bounds has such an empty value. SAI accepts these.
 
 === Masked columns
 

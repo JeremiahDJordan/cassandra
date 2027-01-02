@@ -46,6 +46,8 @@ public final class RowKeysReader implements Closeable
 
     private final SegmentFiles files;
     private final SegmentHead head;
+    /** The file with the pages. */
+    private final SegmentFiles.Component component;
     private final FileHandle file;
     private final boolean isForMerge;
     /** Has the directory of the pages and the optional trie. */
@@ -54,7 +56,9 @@ public final class RowKeysReader implements Closeable
     /** Start of the trie root in {@link #meta}, or -1 if no trie was written. */
     private final long root;
     private final int pages;
-    /** Of the pages. */
+    /** Of the place that the directory and the trie count from, of the first page, and of the end of the pages. */
+    private final long start;
+    private final long firstPage;
     private final long end;
     private final SegmentHead.RowKeys rows;
     /** What a reader has found, also one of a copy, if the file isn't as it was written. */
@@ -67,17 +71,35 @@ public final class RowKeysReader implements Closeable
      */
     public RowKeysReader(SegmentReader segment)
     {
+        this(segment, segment.head().rowKeys, null, MetaWriter.PAGES_OF_ROW_KEYS, MetaWriter.WHOLE_KEYS);
+    }
+
+    /**
+     * @return for the bounds of the deletions, which are in the last file of the segment
+     */
+    static RowKeysReader ofDeletions(SegmentReader segment)
+    {
+        return new RowKeysReader(segment, segment.head().deletions.keys, MetaWriter.DELETIONS, MetaWriter.PAGES_OF_DELETIONS, MetaWriter.KEYS_OF_DELETIONS);
+    }
+
+    /**
+     * @param part with the pages, {@code null} if they have a file of their own
+     */
+    private RowKeysReader(SegmentReader segment, @Nullable SegmentHead.RowKeys rows, @Nullable String part, String directoryPart, String triePart)
+    {
         SegmentHead head = segment.head();
-        SegmentHead.Entry entries = head.entry(MetaWriter.PAGES_OF_ROW_KEYS);
-        SegmentHead.Entry ofTrie = head.entry(MetaWriter.WHOLE_KEYS);
-        if (head.rowKeys == null || head.rowKeys.rows != head.rowCount
-            || entries == null || entries.length != (long) head.rowKeys.pages * RowKeysWriter.DIRECTORY_ENTRY_BYTES
-            || (head.rowKeys.root >= 0) != (ofTrie != null))
-            throw new CorruptSSTableException(new IOException("The segment doesn't have the keys of its rows"), segment.meta().file());
+        SegmentHead.Entry entries = head.entry(directoryPart);
+        SegmentHead.Entry ofTrie = head.entry(triePart);
+        SegmentHead.Entry ofPages = part == null ? null : head.entry(part);
+        if (rows == null || part == null && rows.rows != head.rowCount || (part == null) != (ofPages == null)
+            || entries == null || entries.length != (long) rows.pages * RowKeysWriter.DIRECTORY_ENTRY_BYTES
+            || (rows.root >= 0) != (ofTrie != null))
+            throw new CorruptSSTableException(new IOException("The segment doesn't have the keys of its " + (part == null ? "rows" : "deletions")), segment.meta().file());
         files = segment.files();
         isForMerge = false;
         this.head = head;
-        rows = head.rowKeys;
+        this.rows = rows;
+        this.component = part == null ? SegmentFiles.Component.ROW_KEYS : SegmentFiles.Component.META;
         pages = rows.pages;
         directory = entries.place;
         root = ofTrie == null ? -1 : ofTrie.place + rows.root;
@@ -87,7 +109,7 @@ public final class RowKeysReader implements Closeable
         {
             SegmentChecksums checksums = new SegmentChecksums(files, damage::set);
             checksums.start(head, metaCopy);
-            file = files.open(SegmentFiles.Component.ROW_KEYS, head, checksums);
+            file = part == null ? files.open(component, head, checksums) : metaCopy.sharedCopy();
         }
         catch (Throwable t)
         {
@@ -95,12 +117,15 @@ public final class RowKeysReader implements Closeable
             throw t;
         }
         meta = metaCopy;
-        end = file.dataLength() - CodecUtil.footerLength();
+        start = part == null ? 0 : ofPages.place;
+        firstPage = part == null ? RowKeysPage.BYTES : start;
+        end = (part == null ? file.dataLength() : start + ofPages.length) - CodecUtil.footerLength();
     }
 
     private RowKeysReader(RowKeysReader other)
     {
         files = other.files;
+        component = other.component;
         isForMerge = true;
         head = other.head;
         damage = other.damage;
@@ -109,7 +134,7 @@ public final class RowKeysReader implements Closeable
         {
             SegmentChecksums checksums = new SegmentChecksums(files, damage::set);
             checksums.start(head, metaCopy);
-            file = SegmentFiles.copyForMerge(other.file, checksums.of(SegmentFiles.Component.ROW_KEYS));
+            file = SegmentFiles.copyForMerge(other.file, checksums.of(component));
         }
         catch (Throwable t)
         {
@@ -120,6 +145,8 @@ public final class RowKeysReader implements Closeable
         directory = other.directory;
         root = other.root;
         pages = other.pages;
+        start = other.start;
+        firstPage = other.firstPage;
         end = other.end;
         rows = other.rows;
     }
@@ -185,6 +212,14 @@ public final class RowKeysReader implements Closeable
     public boolean hasDeletions()
     {
         return rows.hasDeletions;
+    }
+
+    /**
+     * @return the least write time of anything in the rows, {@link Long#MAX_VALUE} if there are none
+     */
+    public long oldestTimestamp()
+    {
+        return rows.oldest;
     }
 
     public long firstToken()
@@ -361,7 +396,7 @@ public final class RowKeysReader implements Closeable
                 {
                     int number = pageOf(row);
                     entries.read(number);
-                    openPage(number, (long) entries.place * RowKeysPage.BYTES);
+                    openPage(number, start + (long) entries.place * RowKeysPage.BYTES);
                 }
                 if (row < page.firstRow() || row >= page.firstRow() + page.rows())
                     throw damaged(file);
@@ -393,7 +428,7 @@ public final class RowKeysReader implements Closeable
             int number = entries.lastBefore(token, true, rows.firstToken, rows.lastToken);
             entries.read(number);
             pageOfFirst = number;
-            placeOfFirst = (long) entries.place * RowKeysPage.BYTES;
+            placeOfFirst = start + (long) entries.place * RowKeysPage.BYTES;
             pageOfSecond = -1;
             placeOfSecond = -1;
             for (int next = number + 1; next < pages && hasKey; next++)
@@ -404,7 +439,7 @@ public final class RowKeysReader implements Closeable
                 if (placeOfSecond >= 0)
                     return false;
                 pageOfSecond = next;
-                placeOfSecond = (long) entries.place * RowKeysPage.BYTES;
+                placeOfSecond = start + (long) entries.place * RowKeysPage.BYTES;
             }
             return true;
         }
@@ -416,7 +451,7 @@ public final class RowKeysReader implements Closeable
             try (TrieTermsDictionaryReader reader = new TrieTermsDictionaryReader(pagesOfTrie(), root, MemorySegment.KEY_VERSION))
             {
                 long found = reader.floor(ByteComparable.preencoded(MemorySegment.KEY_VERSION, keyBytes, 0, keyLen));
-                return found == TrieTermsDictionaryReader.NOT_FOUND ? placeOfFirst : Math.max(placeOfFirst, found * RowKeysPage.BYTES);
+                return found == TrieTermsDictionaryReader.NOT_FOUND ? placeOfFirst : Math.max(placeOfFirst, start + found * RowKeysPage.BYTES);
             }
         }
 
@@ -791,7 +826,7 @@ public final class RowKeysReader implements Closeable
                     partition++;
                     continue;
                 }
-                long next = placeOfPage == 0 ? RowKeysPage.BYTES : placeOfPage + page.length();
+                long next = placeOfPage == 0 ? firstPage : placeOfPage + page.length();
                 if (next >= end)
                     return false;
                 if (!page.read(input, next, end))

@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
@@ -39,14 +40,17 @@ import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.cql3.restrictions.DocumentSearch;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
+import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.SortedReadCommand;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
@@ -85,6 +89,7 @@ import org.apache.cassandra.index.json.vector.VectorColumn;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
@@ -107,6 +112,11 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
  */
 public abstract class AbstractJsonIndex implements Index
 {
+    @VisibleForTesting
+    public static final String EMPTY_FIELD_IN_BOUND_ERROR =
+    "Cannot delete a range with an empty value, such as blobAsInt(0x), in a tuple or UDT field of its bounds that the type orders like a null value, from a table with the " +
+    "JSON index %s: use a bound with a value in this field";
+
     /** The paths whose strings are found by any three of their characters, for patterns that begin with a wildcard. */
     public static final String PATTERN_PATHS_OPTION = "pattern_paths";
     /**
@@ -672,10 +682,27 @@ public abstract class AbstractJsonIndex implements Index
             validateClauses(command);
     }
 
+    /**
+     * Refuses the deletions of ranges whose bounds have no place among the rows, for the same reason as {@link StorageAttachedIndex#validateClusterings} rows.
+     */
+    private void validateRanges(PartitionUpdate update)
+    {
+        if (!update.deletionInfo().hasRanges())
+            return;
+        ClusteringComparator comparator = update.metadata().comparator;
+        for (Iterator<RangeTombstone> ranges = update.deletionInfo().rangeIterator(false); ranges.hasNext(); )
+        {
+            Slice range = ranges.next().deletedSlice();
+            if (TypeUtil.hasEmptyFieldEncodedAsNull(comparator, range.start()) || TypeUtil.hasEmptyFieldEncodedAsNull(comparator, range.end()))
+                throw new InvalidRequestException(String.format(EMPTY_FIELD_IN_BOUND_ERROR, metadata.name));
+        }
+    }
+
     @Override
     public void validate(PartitionUpdate update, ClientState state)
     {
         StorageAttachedIndex.validateClusterings(update, metadata.name);
+        validateRanges(update);
         // without clusterings that is all, and to go through the rows takes time
         if (update.metadata().comparator.size() == 0 && !documents.canBeInvalid(update, minBytesToCount))
             return;

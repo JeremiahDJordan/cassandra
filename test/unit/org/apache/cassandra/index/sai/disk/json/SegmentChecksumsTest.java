@@ -166,7 +166,7 @@ public class SegmentChecksumsTest
         head.patternPaths = Collections.emptySet();
         head.documentsMarks = new int[0];
         head.notWhole = new int[0];
-        files.metaWriter().setRowKeys(new SegmentHead.RowKeys(0, 0, 0, 0, 0, false, false, 0, -1, new byte[0], new byte[0]));
+        files.metaWriter().setRowKeys(new SegmentHead.RowKeys(0, 0, 0, 0, 0, 0, false, false, 0, -1, new byte[0], new byte[0]));
         files.metaWriter().finish(head);
     }
 

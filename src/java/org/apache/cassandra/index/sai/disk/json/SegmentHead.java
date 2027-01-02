@@ -45,7 +45,7 @@ import org.apache.cassandra.io.util.PageAware;
 final class SegmentHead
 {
     /** The format of all files of the segment. */
-    static final int VERSION = 4;
+    static final int VERSION = 5;
     /** "JSIX" */
     private static final int MAGIC = 0x5849534A;
     private static final int PLACE_OF_CHECKSUM = 3 * Integer.BYTES;
@@ -86,7 +86,9 @@ final class SegmentHead
         /** Of the first and the last partition. */
         final long firstToken;
         final long lastToken;
-        /** Of all of the file, which only files with the same rows and deletions have in common. */
+        /** The least write time of anything in the rows. */
+        final long oldest;
+        /** Of all of the file and of the deletions of ranges, which only files with the same rows and deletions have in common. */
         final long checksum;
         final boolean hasClusterings;
         final boolean hasDeletions;
@@ -94,18 +96,19 @@ final class SegmentHead
         final int maxPageBytes;
         /** Of the trie from its start, or -1 if no token spans more than two pages. */
         final long root;
-        /** A {@link WholeKey} that isn't after the first row, or the first partition if it has a deletion. */
+        /** A {@link WholeKey} that isn't after the first row, or the first partition if rows of it are deleted. */
         final byte[] first;
-        /** One after the last row, or after the last partition if it has a deletion. Of no bytes if there is no bound. */
+        /** One after the last row, or after the last partition if rows of it are deleted. Of no bytes if there is no bound. */
         final byte[] end;
 
-        RowKeys(int rows, int pages, long firstToken, long lastToken, long checksum, boolean hasClusterings,
+        RowKeys(int rows, int pages, long firstToken, long lastToken, long oldest, long checksum, boolean hasClusterings,
                 boolean hasDeletions, int maxPageBytes, long root, byte[] first, byte[] end)
         {
             this.rows = rows;
             this.pages = pages;
             this.firstToken = firstToken;
             this.lastToken = lastToken;
+            this.oldest = oldest;
             this.checksum = checksum;
             this.hasClusterings = hasClusterings;
             this.hasDeletions = hasDeletions;
@@ -114,8 +117,88 @@ final class SegmentHead
             this.first = first;
             this.end = end;
         }
+
+        /**
+         * @return the same for a segment with these deletions, too
+         */
+        RowKeys with(Deletions deletions)
+        {
+            if (deletions.keys == null)
+                return this;
+            return new RowKeys(rows, pages, firstToken, lastToken, oldest, 31 * checksum + deletions.keys.checksum, hasClusterings, hasDeletions, maxPageBytes, root, first, end);
+        }
+
+        private void write(DataOutputBuffer out) throws IOException
+        {
+            out.writeUnsignedVInt32(rows);
+            out.writeUnsignedVInt32(pages);
+            out.writeLong(firstToken);
+            out.writeLong(lastToken);
+            out.writeLong(oldest);
+            out.writeLong(checksum);
+            out.writeBoolean(hasClusterings);
+            out.writeBoolean(hasDeletions);
+            out.writeUnsignedVInt32(maxPageBytes);
+            out.writeVInt(root);
+            writeBytes(out, first);
+            writeBytes(out, end);
+        }
+
+        private static RowKeys read(DataInputBuffer in) throws IOException
+        {
+            return new RowKeys(in.readUnsignedVInt32(), in.readUnsignedVInt32(), in.readLong(), in.readLong(), in.readLong(), in.readLong(),
+                               in.readBoolean(), in.readBoolean(), in.readUnsignedVInt32(), in.readVInt(), readBytes(in), readBytes(in));
+        }
     }
 
+    /**
+     * What the head says of the deletions of ranges and partitions in a table with clustering columns. Without these a partition is one row, and its deletion a part of it.
+     */
+    static final class Deletions
+    {
+        static final Deletions NONE = new Deletions(0, 0, 0, null);
+
+        /** Of the write times, 0 if there are no deletions. */
+        final long oldest;
+        final long newest;
+        final int ranges;
+        /** Of the bounds, {@code null} if there are no ranges. */
+        @Nullable
+        final RowKeys keys;
+
+        Deletions(long oldest, long newest, int ranges, @Nullable RowKeys keys)
+        {
+            this.oldest = oldest;
+            this.newest = newest;
+            this.ranges = ranges;
+            this.keys = keys;
+        }
+
+        private void write(DataOutputBuffer out) throws IOException
+        {
+            out.writeBoolean(this != NONE);
+            if (this == NONE)
+                return;
+            out.writeLong(oldest);
+            out.writeLong(newest);
+            out.writeUnsignedVInt32(ranges);
+            if (keys != null)
+                keys.write(out);
+        }
+
+        private static Deletions read(DataInputBuffer in) throws IOException
+        {
+            if (!in.readBoolean())
+                return NONE;
+            long oldest = in.readLong();
+            long newest = in.readLong();
+            int ranges = in.readUnsignedVInt32();
+            return new Deletions(oldest, newest, ranges, ranges == 0 ? null : RowKeys.read(in));
+        }
+    }
+
+    /** For contents that a reader has to know of, which has none of them yet. Parts that it doesn't know are ignored. */
+    int flags;
     /** By name. */
     final Map<String, Entry> entries = new LinkedHashMap<>();
     String column;
@@ -139,6 +222,7 @@ final class SegmentHead
     /** {@code null} for a part of a build, whose rows have no keys. */
     @Nullable
     RowKeys rowKeys;
+    Deletions deletions = Deletions.NONE;
     /** {@link TextPaths#hash} of the paths whose words the segment has, {@code null} if there are none. */
     @Nullable
     byte[] textPaths;
@@ -155,6 +239,7 @@ final class SegmentHead
     {
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
+            out.writeUnsignedVInt32(flags);
             out.writeUnsignedVInt32(entries.size());
             for (Map.Entry<String, Entry> entry : entries.entrySet())
             {
@@ -189,19 +274,8 @@ final class SegmentHead
                 writeNumbers(out, notWhole);
             out.writeBoolean(rowKeys != null);
             if (rowKeys != null)
-            {
-                out.writeUnsignedVInt32(rowKeys.rows);
-                out.writeUnsignedVInt32(rowKeys.pages);
-                out.writeLong(rowKeys.firstToken);
-                out.writeLong(rowKeys.lastToken);
-                out.writeLong(rowKeys.checksum);
-                out.writeBoolean(rowKeys.hasClusterings);
-                out.writeBoolean(rowKeys.hasDeletions);
-                out.writeUnsignedVInt32(rowKeys.maxPageBytes);
-                out.writeVInt(rowKeys.root);
-                writeBytes(out, rowKeys.first);
-                writeBytes(out, rowKeys.end);
-            }
+                rowKeys.write(out);
+            deletions.write(out);
             out.writeBoolean(textPaths != null);
             if (textPaths != null)
                 writeBytes(out, textPaths);
@@ -269,6 +343,9 @@ final class SegmentHead
         SegmentHead head = new SegmentHead();
         try (DataInputBuffer in = new DataInputBuffer(body.slice(), false))
         {
+            head.flags = in.readUnsignedVInt32();
+            if (head.flags != 0)
+                throw new OtherVersionException("Unknown flags " + head.flags + " of a JSON index of version " + VERSION);
             for (int i = in.readUnsignedVInt32(); i > 0; i--)
                 head.entries.put(in.readUTF(), new Entry(in.readLong(), in.readLong()));
             head.column = in.readUTF();
@@ -293,10 +370,8 @@ final class SegmentHead
             if (in.readBoolean())
                 head.notWhole = readNumbers(in);
             if (in.readBoolean())
-            {
-                head.rowKeys = new RowKeys(in.readUnsignedVInt32(), in.readUnsignedVInt32(), in.readLong(), in.readLong(), in.readLong(),
-                                           in.readBoolean(), in.readBoolean(), in.readUnsignedVInt32(), in.readVInt(), readBytes(in), readBytes(in));
-            }
+                head.rowKeys = RowKeys.read(in);
+            head.deletions = Deletions.read(in);
             if (in.readBoolean())
                 head.textPaths = readBytes(in);
         }

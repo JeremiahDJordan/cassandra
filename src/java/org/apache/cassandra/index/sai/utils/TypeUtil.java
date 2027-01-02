@@ -38,8 +38,8 @@ import javax.annotation.Nullable;
 import com.googlecode.concurrenttrees.radix.ConcurrentRadixTree;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
-import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.ClusteringPrefix;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
 import org.apache.cassandra.db.marshal.BooleanType;
@@ -362,7 +362,7 @@ public class TypeUtil
      * has the byte-comparable form of a null field, which sorts before it, so the byte-comparable order of primary
      * keys, which SAI requires to be the order of the rows, can differ from it, and the row decodes with a null field.
      */
-    public static boolean hasEmptyFieldEncodedAsNull(ClusteringComparator comparator, Clustering<?> clustering)
+    public static boolean hasEmptyFieldEncodedAsNull(ClusteringComparator comparator, ClusteringPrefix<?> clustering)
     {
         for (int i = 0; i < clustering.size(); i++)
         {
