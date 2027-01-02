@@ -25,7 +25,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.SortedMap;
@@ -68,6 +67,7 @@ import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexManager;
@@ -494,6 +494,16 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         return true;
     }
 
+    private static boolean hasOtherColumn(Row row, RegularAndStaticColumns columns)
+    {
+        for (ColumnData data : row)
+        {
+            if (!columns.contains(data.column()))
+                return true;
+        }
+        return false;
+    }
+
     private static boolean mayIndex(StorageAttachedIndex index, RegularAndStaticColumns columns)
     {
         ColumnMetadata column = index.getIndexContext().getDefinition();
@@ -509,18 +519,28 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                                     IndexTransaction.Type transactionType,
                                     Memtable memtable)
     {
-        final Set<Index.Indexer> indexers =
-                indices.stream().filter(indexSelector)
-                                .map(i -> i.indexerFor(key, columns, nowInSec, ctx, transactionType, memtable))
-                                .filter(Objects::nonNull)
-                                .collect(Collectors.toSet());
+        if (transactionType != IndexTransaction.Type.UPDATE)
+            return null;
+
+        final List<Index.Indexer> indexers = new ArrayList<>(4);
+        // those whose column isn't in the update, which only a deletion can change
+        final List<StorageAttachedIndex> others = new ArrayList<>(indices.size());
+        for (StorageAttachedIndex index : indices)
+        {
+            if (!indexSelector.test(index))
+                continue;
+            if (memtable == null || mayIndex(index, columns))
+                indexers.add(index.indexerFor(key, columns, nowInSec, ctx, transactionType, memtable));
+            else
+                others.add(index);
+        }
 
         // Only a memtable that applies updates atomically, always or on request (which this indexer makes, see
         // requiresAtomicUpdates), delivers events for an update it has already applied. On any other memtable an
         // indexer failure fails the update before it is applied, so stop at the first one.
         final boolean deliverToAll = memtable != null && (memtable.appliesUpdatesAtomically() || memtable.appliesUpdatesAtomicallyOnRequest());
 
-        return indexers.isEmpty() ? null : new StorageAttachedIndex.IndexerAdapter()
+        return indexers.isEmpty() && others.isEmpty() ? null : new StorageAttachedIndex.IndexerAdapter()
         {
             // The memtable indexes must see each applied update once, in memtable order: they remove the old values of
             // a row on update, count the occurrences of a value and keep BM25 document lengths.
@@ -533,36 +553,59 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             @Override
             public void insertRow(Row row)
             {
-                forEach(indexer -> indexer.insertRow(row));
+                // the row has nothing for the others, but queries only read the memtables of the indexes
+                Consumer<StorageAttachedIndex> initialize = index -> index.getIndexContext().initializeMemtableIndex(memtable);
+                if (!deliverToAll)
+                {
+                    indexers.forEach(indexer -> indexer.insertRow(row));
+                    others.forEach(initialize);
+                    return;
+                }
+                Throwable failures = deliver(indexers, indexer -> indexer.insertRow(row), null);
+                Throwables.maybeFail(deliver(others, initialize, failures));
             }
 
             @Override
             public void updateRow(Row oldRow, Row newRow)
             {
+                // the rows only have the cells that the update changed or removed
+                if (!others.isEmpty() && hasOtherColumn(oldRow, columns))
+                    includeOthers();
                 forEach(indexer -> indexer.updateRow(oldRow, newRow));
+            }
+
+            private void includeOthers()
+            {
+                for (int i = 0; i < others.size(); i++)
+                    indexers.add(others.get(i).indexerFor(key, columns, nowInSec, ctx, transactionType, memtable));
+                others.clear();
             }
 
             @Override
             public void removeRow(Row row)
             {
+                includeOthers();
                 forEach(indexer -> indexer.removeRow(row));
             }
 
             @Override
             public void removeRowData(Row oldRowData)
             {
+                includeOthers();
                 forEach(indexer -> indexer.removeRowData(oldRowData));
             }
 
             @Override
             public void partitionDelete(DeletionTime deletionTime)
             {
+                includeOthers();
                 forEach(indexer -> indexer.partitionDelete(deletionTime));
             }
 
             @Override
             public void rangeTombstone(RangeTombstone tombstone)
             {
+                includeOthers();
                 forEach(indexer -> indexer.rangeTombstone(tombstone));
             }
 
@@ -588,19 +631,23 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             // delivers the event to every SAI index, then throws the first failure
             private void forAll(Consumer<Index.Indexer> action)
             {
-                Throwable failures = null;
-                for (Index.Indexer indexer : indexers)
+                Throwables.maybeFail(deliver(indexers, action, null));
+            }
+
+            private <T> Throwable deliver(List<T> targets, Consumer<T> action, @Nullable Throwable failures)
+            {
+                for (T target : targets)
                 {
                     try
                     {
-                        action.accept(indexer);
+                        action.accept(target);
                     }
                     catch (Throwable t)
                     {
                         failures = SecondaryIndexManager.addFailure(failures, t);
                     }
                 }
-                Throwables.maybeFail(failures);
+                return failures;
             }
         };
     }

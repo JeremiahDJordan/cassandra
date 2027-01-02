@@ -29,6 +29,7 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.inject.ActionBuilder;
@@ -129,6 +130,39 @@ public class IndexFailureAfterApplyTest extends SAITester
             for (SSTableReader sstable : cfs.getLiveSSTables())
                 assertEquals(memtable, 5, sstable.getMinTimestamp());
             assertRows(execute("SELECT ck, v, x FROM %s WHERE pk = 0"), row(1, 1, "abc"));
+        }
+    }
+
+    /** The memtable index can't be made for an index whose column isn't in the write. The other indexes get the row. */
+    @Test
+    public void testFailureOfAnIndexThatTheWriteDoesNotConcern() throws Throwable
+    {
+        Injection noMemtableIndex = Injections.newCustom("memtable_index_fails")
+                                              .add(InvokePointBuilder.newInvokePoint()
+                                                                     .onClass(IndexContext.class)
+                                                                     .onMethod("initializeMemtableIndex")
+                                                                     .atEntry())
+                                              .add(ActionBuilder.newActionBuilder()
+                                                                .conditions()
+                                                                .when("$0.getColumnName().equals(\"other\")")
+                                                                .actions()
+                                                                .doThrow(RuntimeException.class, "\"Injected memtable index failure\""))
+                                              .build();
+        Injections.inject(noMemtableIndex);
+        noMemtableIndex.disable();
+        for (String memtable : MEMTABLES)
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, v int, w int, other int, PRIMARY KEY (pk, ck)) WITH memtable = '" + memtable + "'");
+            disableCompaction();
+            for (String column : new String[]{ "v", "other", "w" })
+                createIndex("CREATE CUSTOM INDEX ON %s(" + column + ") USING 'StorageAttachedIndex'");
+
+            failingWrite(noMemtableIndex, "INSERT INTO %s (pk, ck, v, w) VALUES (0, 1, 2, 3)");
+
+            beforeAndAfterFlush(() -> {
+                assertRows(execute("SELECT ck FROM %s WHERE v = 2"), row(1));
+                assertRows(execute("SELECT ck FROM %s WHERE w = 3"), row(1));
+            });
         }
     }
 
