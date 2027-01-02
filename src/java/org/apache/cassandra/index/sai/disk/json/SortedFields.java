@@ -206,11 +206,19 @@ public final class SortedFields
             int[] ranks = first.ranks(rows, count, asked);
             steps.add((long) count * SearchSteps.ENTRY);
             int ties = 0;
+            int worst = -1;
             for (int i = 0; i < count; i++)
             {
                 int rank = ranks[i];
                 if (best.size() == limit)
                 {
+                    if (best.peek().rank(0) != worst)
+                    {
+                        worst = best.peek().rank(0);
+                        first.findWorseRanks(worst);
+                    }
+                    if (rank >= first.firstWorse && rank <= first.lastWorse)
+                        continue;
                     int c = first.compare(rank, best.peek().rank(0));
                     if (first.field.isDescending ? c < 0 : c > 0)
                         continue;
@@ -561,6 +569,8 @@ public final class SortedFields
             private boolean atStart;
             private boolean cutStart;
             private int[] missingRanks;
+            private int firstWorse;
+            private int lastWorse;
             private int lastRank;
             private byte[] last;
 
@@ -574,6 +584,17 @@ public final class SortedFields
             {
                 if (rank == 0)
                     return true;
+                for (int missing : missingRanks())
+                    if (rank == missing)
+                        return true;
+                return false;
+            }
+
+            /**
+             * @return the ranks of the values that count as missing
+             */
+            private int[] missingRanks() throws IOException
+            {
                 if (missingRanks == null)
                 {
                     int[] ranks = new int[SortedKeys.UNORDERED.length];
@@ -597,10 +618,7 @@ public final class SortedFields
                     }
                     missingRanks = Arrays.copyOf(ranks, found);
                 }
-                for (int missing : missingRanks)
-                    if (rank == missing)
-                        return true;
-                return false;
+                return missingRanks;
             }
 
             private int compare(int left, int right) throws IOException
@@ -610,6 +628,26 @@ public final class SortedFields
                 boolean a = isMissingRank(left);
                 boolean b = isMissingRank(right);
                 return a || b ? compareMissing(a, b) : Integer.compare(left, right);
+            }
+
+            /**
+             * Sets {@link #firstWorse} and {@link #lastWorse}, between which each rank comes after this one in the order. Others can, too.
+             */
+            private void findWorseRanks(int rank) throws IOException
+            {
+                boolean isMissing = field.missing != null && isMissingRank(rank);
+                firstWorse = field.isDescending ? 0 : rank + 1;
+                lastWorse = field.isDescending ? rank - 1 : Integer.MAX_VALUE;
+                if (field.missing == null || field.missing == SortOrder.Missing.LAST && !isMissing)
+                    return;
+                firstWorse = Math.max(1, firstWorse);
+                if (isMissing)
+                {
+                    firstWorse = 1;
+                    lastWorse = Integer.MAX_VALUE;
+                }
+                if (field.missing == SortOrder.Missing.LAST || missingRanks().length > 0)
+                    lastWorse = 0;
             }
 
             private int compareMissing(boolean left, boolean right)
