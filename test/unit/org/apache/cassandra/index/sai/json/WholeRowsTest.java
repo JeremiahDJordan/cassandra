@@ -416,6 +416,45 @@ public class WholeRowsTest extends JsonIndexTester
     }
 
     /**
+     * Other SSTables have only other columns of most rows, so they don't make the search longer.
+     */
+    @Test
+    public void testRankedBesideUpdatesOfOtherColumns() throws Throwable
+    {
+        String search = "{\"sort\": {\"$search\": {\"query\": \"red w6\", \"path\": [\"title\", \"body\"], \"matchCriteria\": \"any\"}}}";
+        long before = leastSteps(search);
+        for (int time = 0; time < 3; time++)
+        {
+            update(0, ROWS, 20 + time, "a = " + time);
+            flush();
+        }
+        assertThat(leastSteps(search)).isLessThan(before * 3 / 2);
+        // and one that has a title, too
+        update(5, 10, 30, "title = 'blue'");
+        flush();
+        assertThat(leastSteps(search)).isLessThan(before * 2);
+    }
+
+    /**
+     * @return about the least limit with which the search isn't refused
+     */
+    private long leastSteps(String search)
+    {
+        for (long steps = 1000; ; steps += steps / 16)
+        {
+            try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, steps))
+            {
+                executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 10", search);
+                return steps;
+            }
+            catch (ExpensiveSearch e)
+            {
+                assertThat(steps).isLessThan(1L << 32);
+            }
+        }
+    }
+
+    /**
      * However much room there is, no search makes again what one before it has made or found no room for.
      */
     @Test

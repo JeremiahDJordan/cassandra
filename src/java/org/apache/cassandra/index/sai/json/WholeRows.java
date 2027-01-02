@@ -107,7 +107,7 @@ final class WholeRows implements Closeable
         private final boolean isReadAtStart;
         /** What one of the parts of a row with a place matches, {@code null} if each row has one. */
         @Nullable
-        private final SegmentCondition hasPlace;
+        final SegmentCondition hasPlace;
         /** What the parts of such a row match together, {@code null} if nobody knows more than {@link #hasPlace}. */
         @Nullable
         final SegmentCondition needed;

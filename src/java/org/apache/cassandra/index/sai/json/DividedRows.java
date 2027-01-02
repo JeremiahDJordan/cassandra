@@ -143,7 +143,11 @@ final class DividedRows
     {
         Set<String> columns = new LinkedHashSet<>(columnsOfPlace);
         boolean isValueAskedFor = false;
-        for (SegmentCondition condition : conditions)
+        List<SegmentCondition> needed = new ArrayList<>(conditions);
+        // a part of a row with a score has one of the words
+        if (place != null && place.hasPlace != null)
+            needed.add(place.hasPlace);
+        for (SegmentCondition condition : needed)
         {
             Set<String> ofCondition = condition.columns(view.textPaths());
             if (ofCondition == null)
