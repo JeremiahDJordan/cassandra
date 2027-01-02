@@ -25,11 +25,14 @@ import java.nio.channels.FileChannel;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.List;
 import java.util.Map;
 import java.util.SplittableRandom;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.TimeUnit;
@@ -75,6 +78,8 @@ import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.FloatArray;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
+import org.agrona.collections.Int2ObjectHashMap;
+import org.agrona.collections.IntArrayList;
 import org.agrona.collections.IntHashSet;
 import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -99,6 +104,7 @@ import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter;
 import org.apache.cassandra.index.sai.disk.v5.V5VectorPostingsWriter.Structure;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression.CompressionType;
 import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
+import org.apache.cassandra.index.sai.metrics.IndexMetrics;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.util.File;
@@ -108,6 +114,7 @@ import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.SyncUtil;
 import org.apache.lucene.util.StringHelper;
 
@@ -126,20 +133,23 @@ public class CassandraOnHeapGraph<T> implements Accountable
     /** minimum number of rows to perform PQ codebook generation */
     public static final int MIN_PQ_ROWS = 1024;
 
+    /** How many nodes a graph has before others are added to it at the same time. */
+    private static final int NODES_ADDED_ONE_BY_ONE = 32;
+
     private static final Logger logger = LoggerFactory.getLogger(CassandraOnHeapGraph.class);
     private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
 
     @VisibleForTesting
     public static boolean PARALLEL_FLUSH_WRITING = CassandraRelevantProperties.SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_ENABLED.getBoolean();
 
-    // The graph writer SAI created last and the parallel writer settings it was given (used only by the parallel
-    // writer), set by recordGraphWriter, so tests can check what a flush, an index build or a compaction used.
+    // The class of the graph writer SAI created last, set by recordGraphWriter, so tests can check what a flush, an
+    // index build or a compaction used.
     public static volatile Class<?> lastGraphWriterClass;
-    public static volatile int lastParallelWriterThreads;
-    public static volatile boolean lastParallelWriterDirectBuffers;
 
     // We use the metable reference for easier tracing.
     private final String source;
+    private final String indexName;
+    private final Optional<IndexMetrics> indexMetrics;
     private final ColumnQueryMetrics.VectorIndexMetrics columnQueryMetrics;
     private final ConcurrentVectorValues vectorValues;
     private final GraphIndexBuilder builder;
@@ -149,6 +159,8 @@ public class CassandraOnHeapGraph<T> implements Accountable
     private final DenseIntMap<VectorPostings<T>> postingsByOrdinal;
     private final NonBlockingHashMap<T, VectorFloat<?>> vectorsByKey;
     private final AtomicInteger nextOrdinal = new AtomicInteger();
+    private final Object firstNodesLock = new Object();
+    private volatile int firstNodes;
     private final VectorSourceModel sourceModel;
     private final InvalidVectorBehavior invalidVectorBehavior;
     private final IntHashSet deletedOrdinals;
@@ -175,6 +187,8 @@ public class CassandraOnHeapGraph<T> implements Accountable
      */
     public CassandraOnHeapGraph(IndexContext context, boolean forSearching, Memtable memtable, Version version)
     {
+        this.indexName = context.getIndexName();
+        this.indexMetrics = context.getIndexMetrics();
         this.source = memtable == null
                       ? "null"
                       : memtable.getClass().getSimpleName() + '@' + Integer.toHexString(memtable.hashCode());
@@ -344,9 +358,8 @@ public class CassandraOnHeapGraph<T> implements Accountable
 
         var bytesUsed = 0L;
 
-        // Store a cached reference to the vector for brute force computations later. There is a small race
-        // condition here: if inserts for the same PrimaryKey add different vectors, vectorsByKey might
-        // become out of sync with the graph.
+        // Store a cached reference to the vector for brute force computations later. The memtable serializes the
+        // writes of a row (see Index.Indexer#requiresAtomicUpdates), so vectorsByKey stays in sync with the graph.
         if (vectorsByKey != null)
         {
             vectorsByKey.put(key, vector);
@@ -376,7 +389,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
                 bytesUsed += postings.ramBytesUsed();
                 var success = postingsByOrdinal.compareAndPut(ordinal, null, postings);
                 assert success : "postingsByOrdinal already contains an entry for ordinal " + ordinal;
-                bytesUsed += builder.addGraphNode(ordinal, vector);
+                bytesUsed += addGraphNode(ordinal, vector);
 
                 // If necessary, check if the vector is unit length.
                 if (!sourceModel.hasKnownUnitLengthVectors() && allVectorsAreUnitLength)
@@ -399,9 +412,37 @@ public class CassandraOnHeapGraph<T> implements Accountable
         return bytesUsed;
     }
 
+    /**
+     * Concurrent inserts can each drop a link that another one counts on, and no search finds a node without links to it
+     * until the graph is flushed. That happens while the graph has only a few nodes, so the first ones are added one by one.
+     * It can still happen later, but hardly ever, to concurrent inserts of vectors that are far from all others.
+     */
+    private long addGraphNode(int ordinal, VectorFloat<?> vector)
+    {
+        if (firstNodes >= NODES_ADDED_ONE_BY_ONE)
+            return builder.addGraphNode(ordinal, vector);
+
+        synchronized (firstNodesLock)
+        {
+            long bytesUsed = builder.addGraphNode(ordinal, vector);
+            firstNodes++;
+            return bytesUsed;
+        }
+    }
+
     public Collection<T> keysFromOrdinal(int node)
     {
         return postingsByOrdinal.get(node).getPostings();
+    }
+
+    /**
+     * @return the keys in the postings of the given vector, empty if the graph doesn't have the vector
+     */
+    @VisibleForTesting
+    public Collection<T> keysOf(ByteBuffer term)
+    {
+        VectorPostings<T> postings = postingsMap.get(vts.createFloatVector(serializer.deserializeFloatArray(term)));
+        return postings == null ? List.of() : postings.getPostings();
     }
 
     public VectorFloat<?> vectorForKey(T key)
@@ -415,8 +456,13 @@ public class CassandraOnHeapGraph<T> implements Accountable
     {
         assert term != null && term.remaining() != 0;
 
-        var rawVector = serializer.deserializeFloatArray(term);
-        VectorFloat<?> v = vts.createFloatVector(rawVector);
+        remove(vts.createFloatVector(serializer.deserializeFloatArray(term)), key);
+    }
+
+    public void remove(VectorFloat<?> v, T key)
+    {
+        assert v != null;
+
         var postings = postingsMap.get(v);
         if (postings == null)
         {
@@ -495,14 +541,31 @@ public class CassandraOnHeapGraph<T> implements Accountable
      * <p>
      * This is split out from flush per se because of (3); we don't want to flush empty
      * index segments, but until we do (1) and (2) we don't know if the segment is empty.
+     * <p>
+     * For graphs where each key has one vector (built from sstable rows).
      */
     public boolean preFlush(ToIntFunction<T> postingTransformer)
     {
-        var it = postingsMap.entrySet().iterator();
-        while (it.hasNext()) {
-            var entry = it.next();
-            var vp = entry.getValue();
+        return preFlush(postingTransformer, key -> {
+            throw new IllegalStateException("The row id of " + key + " is claimed by more than one vector");
+        });
+    }
+
+    /**
+     * Same as {@link #preFlush(ToIntFunction)}, for a graph where a row id can be claimed by more than one vector.
+     *
+     * @param currentValue the indexed value of the flushed row of the key, or null; only called for the row ids claimed
+     *                     by more than one vector
+     */
+    public boolean preFlush(ToIntFunction<T> postingTransformer, Function<T, ByteBuffer> currentValue)
+    {
+        for (VectorPostings<T> vp : postingsMap.values())
             vp.computeRowIds(postingTransformer);
+
+        removeStaleRowIds(postingTransformer, currentValue);
+
+        for (VectorPostings<T> vp : postingsMap.values())
+        {
             if (vp.isEmpty() || vp.shouldAppendDeletedOrdinal())
                 deletedOrdinals.add(vp.getOrdinal());
         }
@@ -517,6 +580,55 @@ public class CassandraOnHeapGraph<T> implements Accountable
     {
         return JVectorVersionUtil.shouldWriteNVQ(vectorValues.dimension(), version)
                && (!forSearching || JVectorVersionUtil.FLUSH_ENABLE_NVQ);
+    }
+
+    /**
+     * The postings writers need each row id to belong to one vector at most (V5VectorPostingsWriter and
+     * V2VectorPostingsWriter fail the flush otherwise): keep a row id that several vectors claim (a key in the
+     * postings of several vectors) only in the postings of the vector the row has.
+     */
+    private void removeStaleRowIds(ToIntFunction<T> postingTransformer, Function<T, ByteBuffer> currentValue)
+    {
+        BitSet claimed = new BitSet();
+        IntHashSet claimedMoreThanOnce = new IntHashSet();
+        for (VectorPostings<T> vp : postingsMap.values())
+        {
+            IntArrayList rowIds = vp.getRowIds();
+            for (int i = 0; i < rowIds.size(); i++)
+            {
+                int rowId = rowIds.getInt(i);
+                if (claimed.get(rowId))
+                    claimedMoreThanOnce.add(rowId);
+                else
+                    claimed.set(rowId);
+            }
+        }
+        if (claimedMoreThanOnce.isEmpty())
+            return;
+
+        // the postings of the vector that the row of each of those row ids has, if any
+        Int2ObjectHashMap<Optional<VectorPostings<T>>> currentPostings = new Int2ObjectHashMap<>();
+        for (VectorPostings<T> vp : postingsMap.values())
+        {
+            for (T key : vp.getPostings())
+            {
+                int rowId = postingTransformer.applyAsInt(key);
+                if (rowId < 0 || !claimedMoreThanOnce.contains(rowId))
+                    continue;
+                Optional<VectorPostings<T>> current = currentPostings.computeIfAbsent(rowId, r -> {
+                    ByteBuffer value = currentValue.apply(key);
+                    if (value == null || value.remaining() == 0)
+                        return Optional.empty();
+                    return Optional.ofNullable(postingsMap.get(vts.createFloatVector(serializer.deserializeFloatArray(value))));
+                });
+                if (current.orElse(null) != vp)
+                    vp.removeRowId(rowId);
+            }
+        }
+        indexMetrics.ifPresent(m -> m.memtableIndexFlushVectorRowIdConflicts.inc(claimedMoreThanOnce.size()));
+        NoSpamLogger.log(logger, NoSpamLogger.Level.INFO, 1, TimeUnit.MINUTES,
+                         "Flushing vector index {} ({}) found {} row ids claimed by more than one vector; kept each under the vector of its row",
+                         indexName, source, claimedMoreThanOnce.size());
     }
 
     public SegmentMetadata.ComponentMetadataMap flush(IndexComponents.ForWrite perIndexComponents) throws IOException
@@ -570,7 +682,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
         OrdinalMapper ordinalMapper = remappedPostings.ordinalMapper;
 
         IndexComponent.ForWrite termsDataComponent = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA);
-        var indexFile = termsDataComponent.file();
+        var indexFile = termsDataComponent.fileToWrite();
         long termsOffset = SAICodecUtils.headerSize();
         if (indexFile.exists())
             termsOffset += indexFile.length();
@@ -682,14 +794,12 @@ public class CassandraOnHeapGraph<T> implements Accountable
             indexWriterBuilder.with(new FusedPQ(context.getIndexWriterConfig().getAnnMaxDegree(), (ProductQuantization) compressor));
 
         var writer = indexWriterBuilder.build();
-        recordGraphWriter(writer, parallelThreads, parallelDirectBuffers);
+        recordGraphWriter(writer);
         return writer;
     }
 
-    static void recordGraphWriter(RandomAccessOnDiskGraphIndexWriter writer, int parallelThreads, boolean parallelDirectBuffers)
+    static void recordGraphWriter(RandomAccessOnDiskGraphIndexWriter writer)
     {
-        lastParallelWriterThreads = parallelThreads;
-        lastParallelWriterDirectBuffers = parallelDirectBuffers;
         lastGraphWriterClass = writer.getClass();
     }
 
@@ -745,13 +855,33 @@ public class CassandraOnHeapGraph<T> implements Accountable
         return metadataMap;
     }
 
+    /**
+     * Encodes {@code vector} for the graph. NVQ divides by the range of the numbers in each sub-vector, which is zero if
+     * they are all the same after the mean is taken off. JVector then loses that number, so store it as the minimum of a
+     * range that isn't empty. With its midpoint on that number JVector decodes it without a rounding error.
+     */
+    static NVQuantization.QuantizedVector encodeNvq(NVQuantization nvq, VectorFloat<?> vector)
+    {
+        NVQuantization.QuantizedVector encoded = nvq.encode(vector);
+        for (NVQuantization.QuantizedSubVector subVector : encoded.subVectors)
+        {
+            if (subVector.minValue != subVector.maxValue)
+                continue;
+            subVector.maxValue = subVector.minValue + Math.max(Math.abs(subVector.minValue), Float.MIN_NORMAL);
+            subVector.growthRate = 1;
+            subVector.midpoint = subVector.minValue / (subVector.maxValue - subVector.minValue);
+            subVector.bytes.zero();
+        }
+        return encoded;
+    }
+
     private EnumMap<FeatureId, IntFunction<Feature.State>> suppliers(ImmutableGraphIndex.View view, VectorCompressor<?> compressor, NVQuantization nvq, boolean writeFusedPQ)
     {
         var features = new EnumMap<FeatureId, IntFunction<Feature.State>>(FeatureId.class);
 
         // We either write NVQ or inline (full precision) vectors in the graph. nvq is null when it is not enabled.
         if (nvq != null)
-            features.put(FeatureId.NVQ_VECTORS, nodeId -> new NVQ.State(nvq.encode(vectorValues.getVector(nodeId))));
+            features.put(FeatureId.NVQ_VECTORS, nodeId -> new NVQ.State(encodeNvq(nvq, vectorValues.getVector(nodeId))));
         else
             features.put(FeatureId.INLINE_VECTORS, nodeId -> new InlineVectors.State(vectorValues.getVector(nodeId)));
 

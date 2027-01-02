@@ -544,7 +544,7 @@ public class BatchStatement implements CQLStatement
         {
             return new ResultMessage.Rows(ModificationStatement.buildCasResultSet(ksName,
                                                                                   tableName,
-                                                                                  result,
+                                                                                  result == null ? null : casRequest.withoutDataReadForUpdates(result),
                                                                                   columnsWithConditions,
                                                                                   true,
                                                                                   state,
@@ -554,7 +554,6 @@ public class BatchStatement implements CQLStatement
 
     private Pair<CQL3CasRequest, Set<ColumnMetadata>> makeCasRequest(BatchQueryOptions options, QueryState state)
     {
-        long batchTimestamp = options.getTimestamp(state);
         long nowInSeconds = options.getNowInSeconds(state);
         DecoratedKey key = null;
         CQL3CasRequest casRequest = null;
@@ -564,7 +563,6 @@ public class BatchStatement implements CQLStatement
         {
             ModificationStatement statement = statements.get(i);
             QueryOptions statementOptions = options.forStatement(i);
-            long timestamp = attrs.getTimestamp(batchTimestamp, statementOptions);
             List<ByteBuffer> pks = statement.buildPartitionKeyNames(statementOptions, state.getClientState());
             if (statement.getRestrictions().keyIsInRelation())
                 throw new IllegalArgumentException("Batch with conditions cannot span multiple partitions (you cannot use IN on the partition key)");
@@ -594,7 +592,7 @@ public class BatchStatement implements CQLStatement
 
                 for (Slice slice : slices)
                 {
-                    casRequest.addRangeDeletion(slice, statement, statementOptions, timestamp, nowInSeconds);
+                    casRequest.addRangeDeletion(slice, statement, statementOptions, nowInSeconds);
                 }
             }
             else
@@ -609,7 +607,7 @@ public class BatchStatement implements CQLStatement
                     else if (columnsWithConditions != null)
                         Iterables.addAll(columnsWithConditions, statement.getColumnsWithConditions());
                 }
-                casRequest.addRowUpdate(clustering, statement, statementOptions, timestamp, nowInSeconds);
+                casRequest.addRowUpdate(clustering, statement, statementOptions, nowInSeconds);
             }
         }
 
@@ -659,7 +657,7 @@ public class BatchStatement implements CQLStatement
             ResultSet resultSet =
             ModificationStatement.buildCasResultSet(ksName,
                                                     tableName,
-                                                    result,
+                                                    result == null ? null : request.withoutDataReadForUpdates(result),
                                                     columnsWithConditions,
                                                     true,
                                                     state,

@@ -32,6 +32,7 @@ import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.IntFunction;
 import java.util.stream.IntStream;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -149,6 +150,10 @@ public class CompactionGraph implements Closeable, Accountable
     // not final; will be updated to different objects after fine-tuning
     private ProductQuantization compressor;
     private MutablePQVectors compressedVectors;
+    // The full vectors, if the graph is built from them. GEO_DISTANCE searches need this, because compressed
+    // two-dimensional vectors are too coarse to tell the points of a dense area apart.
+    @Nullable
+    private final ConcurrentVectorValues fullVectors;
     // tracks compressedVectors.ramBytesUsed() without calling it for every inserted vector
     private CompressedPQVectorsBytesTracker compressedVectorsBytes;
     private GraphIndexBuilder builder;
@@ -208,9 +213,11 @@ public class CompactionGraph implements Closeable, Accountable
         vectorsByOrdinalTmpFile = perIndexComponents.tmpFileFor("vectors_by_ordinal");
         onDiskVectorValuesWriter = new OnDiskVectorValuesWriter(vectorsByOrdinalTmpFile, dimension);
 
+        fullVectors = dimension == 2 && similarityFunction == VectorSimilarityFunction.EUCLIDEAN ? new ConcurrentVectorValues(dimension) : null;
         compressedVectors = new MutablePQVectors(this.compressor);
         compressedVectorsBytes = new CompressedPQVectorsBytesTracker(compressedVectors);
-        BuildScoreProvider bsp = BuildScoreProvider.pqBuildScoreProvider(similarityFunction, compressedVectors);
+        BuildScoreProvider bsp = fullVectors == null ? BuildScoreProvider.pqBuildScoreProvider(similarityFunction, compressedVectors)
+                                                     : BuildScoreProvider.randomAccessScoreProvider(fullVectors, similarityFunction);
         int jvectorVersion = version.onDiskFormat().jvectorFileFormatVersion();
         if (indexConfig.isHierarchyEnabled() && jvectorVersion < 4)
             logger.warn("Hierarchical graphs configured but node configured with V3OnDiskFormat.JVECTOR_VERSION {}. " +
@@ -277,7 +284,7 @@ public class CompactionGraph implements Closeable, Accountable
         if (JVectorVersionUtil.shouldWriteFused(version))
             writerBuilder.with(new FusedPQ(context.getIndexWriterConfig().getAnnMaxDegree(), compressor));
         var writer = writerBuilder.build();
-        CassandraOnHeapGraph.recordGraphWriter(writer, PARALLEL_ENCODING_WRITING_NUM_THREADS, PARALLEL_ENCODING_WRITING_USE_DIRECT_BUFFERS);
+        CassandraOnHeapGraph.recordGraphWriter(writer);
         return writer;
     }
 
@@ -395,8 +402,9 @@ public class CompactionGraph implements Closeable, Accountable
                         compressedVectorsBytes = new CompressedPQVectorsBytesTracker(compressedVectors);
                         bytesUsed += (compressedVectorsBytes.bytesUsed() - originalBytesUsed);
 
-                        // Keep the existing edges but recompute their scores
-                        builder = GraphIndexBuilder.rescore(builder, BuildScoreProvider.pqBuildScoreProvider(similarityFunction, compressedVectors));
+                        // Keep the existing edges but recompute their scores, unless they are those of the full vectors
+                        if (fullVectors == null)
+                            builder = GraphIndexBuilder.rescore(builder, BuildScoreProvider.pqBuildScoreProvider(similarityFunction, compressedVectors));
                     }
                     finally
                     {
@@ -412,6 +420,8 @@ public class CompactionGraph implements Closeable, Accountable
                 // Store the vector on disk in a mapping from ordinal -> vector for fast retrieval later. This mapping
                 // is only needed during index build. It is a temp file.
                 onDiskVectorValuesWriter.write(ordinal, vector);
+                if (fullVectors != null)
+                    bytesUsed += fullVectors.add(ordinal, vector);
 
                 // Fill in any holes in the pqVectors (setZero has the side effect of increasing the count)
                 while (compressedVectors.count() < ordinal)
@@ -546,7 +556,7 @@ public class CompactionGraph implements Closeable, Accountable
             // Null if we not using nvq
             NVQuantization nvq = createNVQ();
             // registered only now, so that an index whose vectors are all invalid has no graph component
-            File termsFile = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA).file();
+            File termsFile = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA).fileToWrite();
             long termsOffset = (termsFile.exists() ? termsFile.length() : 0) + SAICodecUtils.headerSize();
             long termsLength;
             try(var writer = createTermsWriter(termsFile, termsOffset, ordinalMapper.get(), nvq))
@@ -560,7 +570,7 @@ public class CompactionGraph implements Closeable, Accountable
                     if (nvq != null)
                     {
                         supplier = Feature.singleStateFactory(FeatureId.NVQ_VECTORS, ordinal -> {
-                            return new NVQ.State(nvq.encode(vectorValues.getVector(ordinal)));
+                            return new NVQ.State(CassandraOnHeapGraph.encodeNvq(nvq, vectorValues.getVector(ordinal)));
                         });
                     }
                     else
@@ -610,8 +620,9 @@ public class CompactionGraph implements Closeable, Accountable
         // If we don't have a global mean, we are not using NVQ
         if (globalMean == null)
             return null;
-        // Scale in place then create the NVQ
-        VectorUtil.scale(globalMean, 1.0f / compressedVectors.count());
+        // Scale in place then create the NVQ. The sum has each distinct vector once; compressedVectors also counts the
+        // ordinals of rows without a vector of their own.
+        VectorUtil.scale(globalMean, 1.0f / postingsMap.size());
         return NVQuantization.create(globalMean, JVectorVersionUtil.NUM_SUB_VECTORS);
     }
 
@@ -632,7 +643,7 @@ public class CompactionGraph implements Closeable, Accountable
 
     public long ramBytesUsed()
     {
-        return compressedVectors.ramBytesUsed() + builder.getGraph().ramBytesUsed();
+        return compressedVectors.ramBytesUsed() + builder.getGraph().ramBytesUsed() + (fullVectors == null ? 0 : fullVectors.ramBytesUsed());
     }
 
     public boolean requiresFlush()

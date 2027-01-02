@@ -20,6 +20,7 @@ package org.apache.cassandra.index.sai;
 import java.lang.invoke.MethodHandles;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -69,6 +70,8 @@ public class SSTableContextManager
      * @param removed SSTables being removed
      * @param added SSTables being added
      * @param validate if true, header and footer will be validated.
+     * @param unloadable to add the indexes that have complete components on an added SSTable whose per-SSTable
+     *                   components are incomplete, with those SSTables, as the indexes can't load them
      *
      * @return if all the added (and still "live" at the time of this call) sstable with complete index build have
      * valid per-sstable components, then an optional with the context for all those sstables. Otherwise, if any sstable
@@ -76,7 +79,11 @@ public class SSTableContextManager
      * context removed, after a call to onInvalid).
      */
     @SuppressWarnings("resource")
-    public Optional<Set<SSTableContext>> update(Collection<SSTableReader> removed, Iterable<SSTableReader> added, boolean validate, Set<StorageAttachedIndex> indices)
+    public Optional<Set<SSTableContext>> update(Collection<SSTableReader> removed,
+                                                Iterable<SSTableReader> added,
+                                                boolean validate,
+                                                Set<StorageAttachedIndex> indices,
+                                                Map<StorageAttachedIndex, Set<SSTableReader>> unloadable)
     {
         release(removed);
 
@@ -91,6 +98,15 @@ public class SSTableContextManager
                 continue;
             }
 
+            if (sstable.openReason == SSTableReader.OpenReason.EARLY)
+            {
+                // The index components of a compaction result opened early may still be being written, and the
+                // final reader that the compaction adds is equal to this one. A descriptor loaded now would be
+                // cached, incomplete, for it.
+                logger.debug("Skipped tracking sstable {} because it's opened early", sstable);
+                continue;
+            }
+
             IndexDescriptor indexDescriptor = getOrLoadIndexDescriptor(sstable, indices);
             var perSSTableComponents = indexDescriptor.perSSTableComponents();
             if (!perSSTableComponents.isComplete())
@@ -101,6 +117,14 @@ public class SSTableContextManager
                 // not ready yet. We know a future call of this method will be triggered for that sstable once the
                 // index finishes building.
                 logger.debug("Skipped tracking sstable {} because per sstable components are not complete (components={})", sstable, perSSTableComponents.all());
+                // An index with complete components here was built on per-SSTable components that are gone
+                // (deleted by a full rebuild of another index): it can't load the sstable. Our caller decides, once
+                // the views are updated, whether it can stay queryable.
+                for (StorageAttachedIndex index : indices)
+                {
+                    if (indexDescriptor.perIndexComponents(index.getIndexContext()).isComplete())
+                        unloadable.computeIfAbsent(index, i -> new HashSet<>()).add(sstable);
+                }
                 continue;
             }
 
@@ -209,6 +233,20 @@ public class SSTableContextManager
         sstableContexts.clear();
     }
 
+    /**
+     * Forgets the cached descriptors of those of the specified SSTables that aren't tracked, i.e. that have no
+     * {@link SSTableContext}. An index can be built on SSTables before they are added to the table, which may never
+     * happen: their descriptors are loaded again if they are.
+     */
+    void forgetUntrackedDescriptors(Collection<SSTableReader> sstables)
+    {
+        for (SSTableReader sstable : sstables)
+        {
+            if (!sstableContexts.containsKey(sstable))
+                sstableDescriptors.remove(sstable);
+        }
+    }
+
     @SuppressWarnings("resource")
     private void remove(SSTableReader sstable)
     {
@@ -237,6 +275,10 @@ public class SSTableContextManager
     IndexDescriptor getOrLoadIndexDescriptor(SSTableReader sstable, Set<StorageAttachedIndex> indices)
     {
         Set<IndexContext> requested = contexts(indices);
+        // A compaction result opened early may not have all its index components yet, and the final reader that the
+        // compaction adds is equal to it, so its descriptor must not be cached, whoever asks for it (see update).
+        if (sstable.openReason == SSTableReader.OpenReason.EARLY)
+            return IndexDescriptor.load(sstable, requested);
         return sstableDescriptors.compute(sstable, (k, existing) -> {
             // load for the 1st time
             if (existing == null)
@@ -252,6 +294,12 @@ public class SSTableContextManager
             existing = existing.loadIfAbsent(sstable, requested);
             return existing;
         });
+    }
+
+    void forgetPerIndexComponentsOfName(String indexName)
+    {
+        for (IndexDescriptor descriptor : sstableDescriptors.values())
+            descriptor.forgetPerIndexComponentsOfName(indexName);
     }
 
     @VisibleForTesting

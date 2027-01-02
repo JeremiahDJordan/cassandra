@@ -265,6 +265,8 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.CONSISTENT
 import static org.apache.cassandra.config.CassandraRelevantProperties.CONSISTENT_SIMULTANEOUS_MOVES_ALLOW;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DRAIN_EXECUTOR_TIMEOUT_MS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DTEST_IS_IN_JVM_DTEST;
+import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORED_SCHEMA_CHECK_ENDPOINTS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.IGNORED_SCHEMA_CHECK_VERSIONS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.JOIN_RING;
 import static org.apache.cassandra.config.CassandraRelevantProperties.LOAD_RING_STATE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.OVERRIDE_DECOMMISSION;
@@ -718,7 +720,15 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (isGossipActive())
         {
             logger.error("Stopping gossiper");
-            stopGossiping();
+            try
+            {
+                stopGossiping();
+            }
+            catch (IllegalStateException e)
+            {
+                // thrown if the node isn't in the normal state, and the caller still has to finish handling a failure
+                logger.error("Failed to stop gossip", e);
+            }
         }
     }
 
@@ -2375,6 +2385,18 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     }
 
     /**
+     * With the skip_schema_check properties a node also goes on when it can't pull the schema from any live node, as from
+     * DataStax 4.0 nodes, and would then join without streaming any table.
+     */
+    private static void checkHasSchema()
+    {
+        if (Schema.instance.isEmpty())
+            throw new IllegalStateException(String.format("Could not get the schema. At least one node with the same major version must be up to supply it, " +
+                                                          "and not be skipped with -D%s or -D%s; DataStax 4.0 nodes can't supply it",
+                                                          IGNORED_SCHEMA_CHECK_ENDPOINTS.getKey(), IGNORED_SCHEMA_CHECK_VERSIONS.getKey()));
+    }
+
+    /**
      * Bootstrap node by fetching data from other nodes.
      * If node is bootstrapping as a new node, then this also announces bootstrapping to the cluster.
      *
@@ -2386,6 +2408,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     @VisibleForTesting
     public boolean bootstrap(final Collection<Token> tokens, long bootstrapTimeoutMillis)
     {
+        // before the node announces itself; one that hasn't seen a seed fails below
+        if (Gossiper.instance.seenAnySeed())
+            checkHasSchema();
+
         isBootstrapMode = true;
         SystemKeyspace.updateTokens(tokens); // DON'T use setToken, that makes us part of the ring locally which is incorrect until we are done bootstrapping
 
@@ -2416,6 +2442,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             Gossiper.instance.announceShutdown();
             throw new IllegalStateException("Unable to contact any seeds: " + Gossiper.instance.getSeeds());
         }
+        checkHasSchema();
 
         if (RESET_BOOTSTRAP_PROGRESS.getBoolean())
         {
@@ -2747,7 +2774,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             keyspace = Schema.instance.distributedKeyspaces().iterator().next().name;
 
         Map<List<String>, List<String>> map = new HashMap<>();
-        for (Map.Entry<Range<Token>, EndpointsForRange> entry : getTokenMetadata().getPendingRangesMM(keyspace).asMap().entrySet())
+        for (Map.Entry<Range<Token>, EndpointsForRange> entry : getTokenMetadataForKeyspace(keyspace).getPendingRangesMM(keyspace).asMap().entrySet())
         {
             map.put(entry.getKey().asList(), Replicas.stringify(entry.getValue(), withPort));
         }
@@ -3542,7 +3569,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (logger.isDebugEnabled())
             logger.debug("Node {} state left, tokens {}", endpoint, tokens);
 
-        excise(tokens, endpoint, extractExpireTime(pieces));
+        // The new owners have streamed their data from the node, or from nowhere if it was assassinated. So they lack the
+        // writes that there are hints for.
+        excise(tokens, endpoint, extractExpireTime(pieces), true);
     }
 
     /**
@@ -3596,7 +3625,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
             if (VersionedValue.REMOVED_TOKEN.equals(state))
             {
-                excise(removeTokens, endpoint, extractExpireTime(pieces));
+                excise(removeTokens, endpoint, extractExpireTime(pieces), false);
             }
             else if (VersionedValue.REMOVING_TOKEN.equals(state))
             {
@@ -3624,7 +3653,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         }
     }
 
-    private void excise(Collection<Token> tokens, InetAddressAndPort endpoint)
+    private void excise(Collection<Token> tokens, InetAddressAndPort endpoint, boolean convertHints)
     {
         logger.info("Removing tokens {} for {}", tokens, endpoint);
 
@@ -3634,7 +3663,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             // enough time for writes to expire and MessagingService timeout reporter callback to fire, which is where
             // hints are mostly written from - using getMinRpcTimeout() / 2 for the interval.
             long delay = DatabaseDescriptor.getMinRpcTimeout(MILLISECONDS) + DatabaseDescriptor.getWriteRpcTimeout(MILLISECONDS);
-            ScheduledExecutors.optionalTasks.schedule(() -> HintsService.instance.excise(hostId), delay, MILLISECONDS);
+            ScheduledExecutors.optionalTasks.schedule(() -> HintsService.instance.excise(hostId, convertHints), delay, MILLISECONDS);
         }
 
         removeEndpoint(endpoint);
@@ -3645,10 +3674,10 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         PendingRangeCalculatorService.instance.update();
     }
 
-    private void excise(Collection<Token> tokens, InetAddressAndPort endpoint, long expireTime)
+    private void excise(Collection<Token> tokens, InetAddressAndPort endpoint, long expireTime, boolean convertHints)
     {
         addExpireTimeIfFound(endpoint, expireTime);
-        excise(tokens, endpoint);
+        excise(tokens, endpoint, convertHints);
     }
 
     /** unlike excise we just need this endpoint gone without going through any notifications **/
@@ -4292,7 +4321,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         if (SchemaConstants.isLocalSystemKeyspace(keyspaceName))
             throw new RuntimeException("Cleanup of the system keyspace is neither necessary nor wise");
 
-        if (getTokenMetadata().getPendingRanges(keyspaceName, getBroadcastAddressAndPort()).size() > 0)
+        if (getTokenMetadataForKeyspace(keyspaceName).getPendingRanges(keyspaceName, getBroadcastAddressAndPort()).size() > 0)
             throw new RuntimeException("Node is involved in cluster membership changes. Not safe to run cleanup.");
 
         CompactionManager.AllSSTableOpStatus status = CompactionManager.AllSSTableOpStatus.SUCCESSFUL;
@@ -5572,7 +5601,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
                                                                     + " Perform a forceful decommission to ignore.");
                     }
                     // TODO: do we care about fixing transient/full self-movements here? probably
-                    if (getTokenMetadata().getPendingRanges(keyspaceName, FBUtilities.getBroadcastAddressAndPort()).size() > 0)
+                    if (getTokenMetadataForKeyspace(keyspaceName).getPendingRanges(keyspaceName, FBUtilities.getBroadcastAddressAndPort()).size() > 0)
                         throw new UnsupportedOperationException("data is currently moving to this node; unable to leave the ring");
                 }
             }
@@ -5963,7 +5992,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
         for (String keyspaceName : keyspacesToProcess)
         {
             // TODO: do we care about fixing transient/full self-movements here?
-            if (getTokenMetadata().getPendingRanges(keyspaceName, localAddress).size() > 0)
+            if (getTokenMetadataForKeyspace(keyspaceName).getPendingRanges(keyspaceName, localAddress).size() > 0)
                 throw new UnsupportedOperationException("data is currently moving to this node; unable to leave the ring");
         }
 
@@ -6055,7 +6084,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             {
                 UUID hostId = getTokenMetadata().getHostId(endpoint);
                 Gossiper.instance.advertiseTokenRemoved(endpoint, hostId);
-                excise(getTokenMetadata().getTokens(endpoint), endpoint);
+                excise(getTokenMetadata().getTokens(endpoint), endpoint, false);
             }
             replicatingNodes.clear();
             removingNode = null;
@@ -6141,7 +6170,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             Uninterruptibles.sleepUninterruptibly(100, MILLISECONDS);
         }
 
-        excise(tokens, endpoint);
+        excise(tokens, endpoint, false);
 
         // gossiper will indicate the token has left
         Gossiper.instance.advertiseTokenRemoved(endpoint, hostId);

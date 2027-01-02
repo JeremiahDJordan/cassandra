@@ -159,6 +159,11 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         this.tableMetrics = tableMetrics;
     }
 
+    public long rowCount()
+    {
+        return existingRowIds == null ? sstableRowId : existingRowIds.count();
+    }
+
     @Override
     public void begin()
     {

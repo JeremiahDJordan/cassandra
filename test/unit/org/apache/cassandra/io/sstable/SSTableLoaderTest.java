@@ -17,9 +17,15 @@
  */
 package org.apache.cassandra.io.sstable;
 
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -42,8 +48,11 @@ import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.Schema;
@@ -65,6 +74,7 @@ import org.jboss.byteman.contrib.bmunit.BMUnitRunner;
 import org.jboss.byteman.rule.Rule;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -77,6 +87,8 @@ public class SSTableLoaderTest
     public static final String CF_STANDARD2 = "Standard2";
     public static final String CF_BACKUPS = Directories.BACKUPS_SUBDIR;
     public static final String CF_SNAPSHOTS = Directories.SNAPSHOT_SUBDIR;
+
+    private static volatile SSTableReader sstableWithoutHeader;
 
     private static final String schema = "CREATE TABLE %s.%s (key ascii, name ascii, val ascii, val1 ascii, PRIMARY KEY (key, name))";
     private static final String query = "INSERT INTO %s.%s (key, name, val) VALUES (?, ?, ?)";
@@ -141,7 +153,7 @@ public class SSTableLoaderTest
         }
     }
 
-    private static final class TestClient extends SSTableLoader.Client
+    private static class TestClient extends SSTableLoader.Client
     {
         private String keyspace;
 
@@ -434,6 +446,137 @@ public class SSTableLoaderTest
         assertThat(result.isSuccess()).isFalse();
 
         checkAllRefsAreClosed(loader);
+    }
+
+    @Test
+    public void testCorruptSSTableReleasesTheOthers() throws Exception
+    {
+        File dataDir = dataDir(CF_STANDARD1);
+        for (int i = 0; i < 2; i++)
+        {
+            try (CQLSSTableWriter writer = CQLSSTableWriter.builder()
+                                                           .inDirectory(dataDir)
+                                                           .forTable(String.format(schema, KEYSPACE1, CF_STANDARD1))
+                                                           .using(String.format(query, KEYSPACE1, CF_STANDARD1))
+                                                           .build())
+            {
+                writer.addRow("key" + i, "col1", "100");
+            }
+        }
+        // the loader opens the sstables in the order of their file names
+        File[] statistics = dataDir.tryList(file -> file.name().endsWith(SSTableFormat.Components.STATS.name));
+        Arrays.sort(statistics, Comparator.comparing(File::name));
+        assertEquals(2, statistics.length);
+        FileUtils.truncate(statistics[1].absolutePath(), 10);
+
+        SSTableLoader[] loader = new SSTableLoader[1];
+        Set<SSTableReader> opened = new HashSet<>();
+        TestClient client = new TestClient()
+        {
+            @Override
+            public TableMetadataRef getTableMetadata(String tableName)
+            {
+                opened.addAll(loader[0].getSSTables());
+                return super.getTableMetadata(tableName);
+            }
+        };
+        loader[0] = new SSTableLoader(dataDir, client, new OutputHandler.SystemOutput(false, false));
+        assertThatThrownBy(() -> loader[0].stream()).hasCauseInstanceOf(CorruptSSTableException.class);
+
+        assertEquals(1, opened.size());
+        for (SSTableReader sstable : opened)
+            assertEquals(0, sstable.selfRef().globalCount());
+    }
+
+    @Test
+    @BMRule(name = "fail_stream_header",
+    targetClass = "org.apache.cassandra.db.streaming.CassandraOutgoingFile",
+    targetMethod = "makeHeader",
+    targetLocation = "AT ENTRY",
+    action = "org.apache.cassandra.io.sstable.SSTableLoaderTest.recordSSTable($1); throw new IllegalStateException(\"No stream header\");")
+    public void testFailedStreamHeaderReleasesTheSSTable() throws Exception
+    {
+        Rule.disableTriggers();
+        File dataDir = dataDirWithSSTable();
+        Rule.enableTriggers();
+
+        SSTableLoader loader = new SSTableLoader(dataDir, new TestClient(), new OutputHandler.SystemOutput(false, false));
+        assertThatThrownBy(loader::stream).hasStackTraceContaining("No stream header");
+
+        assertEquals(0, sstableWithoutHeader.selfRef().globalCount());
+    }
+
+    @Test
+    @BMRule(name = "fail_read_for_stream_header",
+    targetClass = "org.apache.cassandra.db.streaming.CassandraOutgoingFile",
+    targetMethod = "makeHeader",
+    targetLocation = "AT ENTRY",
+    action = "org.apache.cassandra.io.sstable.SSTableLoaderTest.recordSSTable($1); throw new org.apache.cassandra.io.FSWriteError(new java.io.IOException(\"Input/output error\"));")
+    public void testSkippedSSTableIsReleased() throws Exception
+    {
+        Rule.disableTriggers();
+        File dataDir = dataDirWithSSTable();
+        Rule.enableTriggers();
+
+        SSTableLoader loader = new SSTableLoader(dataDir, new TestClient(), new OutputHandler.SystemOutput(false, false));
+        CountDownLatch latch = new CountDownLatch(1);
+        loader.stream(Collections.emptySet(), completionStreamListener(latch)).get();
+
+        assertTrue(latch.await(1, TimeUnit.MINUTES));
+        assertEquals(0, sstableWithoutHeader.selfRef().globalCount());
+    }
+
+    public static void recordSSTable(SSTableReader sstable)
+    {
+        sstableWithoutHeader = sstable;
+    }
+
+    @Test
+    public void testIgnoredEndpointKeepsNoReferences() throws Exception
+    {
+        InetAddressAndPort ignored = InetAddressAndPort.getByName("127.0.0.2");
+        TestClient client = new TestClient()
+        {
+            @Override
+            public void init(String keyspace)
+            {
+                super.init(keyspace);
+                for (Replica replica : StorageService.instance.getLocalReplicas(KEYSPACE1))
+                    addRangeForEndpoint(replica.range(), ignored);
+            }
+        };
+        SSTableLoader[] loader = new SSTableLoader[1];
+        List<Integer> references = new ArrayList<>();
+        OutputHandler output = new OutputHandler.SystemOutput(false, false)
+        {
+            @Override
+            public void output(String msg)
+            {
+                for (SSTableReader sstable : loader[0].getSSTables())
+                    references.add(sstable.selfRef().globalCount());
+            }
+        };
+        loader[0] = new SSTableLoader(dataDirWithSSTable(), client, output);
+        CountDownLatch latch = new CountDownLatch(1);
+        loader[0].stream(Collections.singleton(ignored), completionStreamListener(latch)).get();
+        latch.await();
+
+        // the loader's own reference and the one of the stream to the node that isn't ignored
+        assertEquals(Collections.singletonList(2), references);
+    }
+
+    private File dataDirWithSSTable() throws IOException
+    {
+        File dataDir = dataDir(CF_STANDARD1);
+        try (CQLSSTableWriter writer = CQLSSTableWriter.builder()
+                                                       .inDirectory(dataDir)
+                                                       .forTable(String.format(schema, KEYSPACE1, CF_STANDARD1))
+                                                       .using(String.format(query, KEYSPACE1, CF_STANDARD1))
+                                                       .build())
+        {
+            writer.addRow("key1", "col1", "100");
+        }
+        return dataDir;
     }
 
     private File dataDir(String cf)

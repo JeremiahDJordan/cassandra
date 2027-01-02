@@ -61,6 +61,7 @@ import org.apache.cassandra.io.sstable.ReducingKeyIterator;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.RequestSensors;
@@ -69,6 +70,7 @@ import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Refs;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CESSATION_WAIT_SECONDS;
@@ -248,7 +250,11 @@ public abstract class CassandraIndex implements Index
         metadata = indexDef;
         Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(baseCfs.metadata(), indexDef);
         functions = getFunctions(indexDef, target);
-        TableMetadataRef tableRef = TableMetadataRef.forOfflineTools(indexCfsMetadata(baseCfs.metadata(), indexDef));
+        // The schema's ref is updated with the base table, whose clustering types the index table has, before the
+        // index table is reloaded. There is none for a table that isn't in the schema yet (CQLSSTableWriter).
+        TableMetadataRef tableRef = Schema.instance.getIndexTableMetadataRef(baseCfs.getKeyspaceName(), indexDef.name);
+        if (tableRef == null)
+            tableRef = TableMetadataRef.forOfflineTools(indexCfsMetadata(baseCfs.metadata(), indexDef));
         indexCfs = ColumnFamilyStore.createColumnFamilyStore(baseCfs.keyspace,
                                                              tableRef.name,
                                                              tableRef,
@@ -376,6 +382,9 @@ public abstract class CassandraIndex implements Index
 
         return new Indexer()
         {
+            // A search deletes an entry whose row it doesn't find, so entries are written once the rows can be read
+            private final List<PartitionUpdate> indexUpdates = new ArrayList<>();
+
             public void begin()
             {
             }
@@ -422,18 +431,19 @@ public abstract class CassandraIndex implements Index
             public void updateRow(Row oldRow, Row newRow)
             {
                 assert oldRow.isStatic() == newRow.isStatic();
-                if (newRow.isStatic() != indexedColumn.isStatic())
+                if (newRow.isStatic() != indexedColumn.isStatic() && !indexedColumn.isPartitionKey())
                     return;
 
                 if (isPrimaryKeyIndex())
+                {
                     indexPrimaryKey(newRow.clustering(),
                                     getPrimaryKeyIndexLiveness(newRow),
                                     newRow.deletion());
-
-                if (indexedColumn.isComplex())
+                }
+                else if (indexedColumn.isComplex())
                 {
                     indexCells(newRow.clustering(), newRow.getComplexColumnData(indexedColumn));
-                    removeCells(oldRow.clustering(), oldRow.getComplexColumnData(indexedColumn));
+                    removeReplacedCells(oldRow, newRow);
                 }
                 else
                 {
@@ -444,6 +454,34 @@ public abstract class CassandraIndex implements Index
 
             public void finish()
             {
+                // an entry that can't be written must not cost the others
+                Throwable failures = null;
+                for (PartitionUpdate indexUpdate : indexUpdates)
+                {
+                    try
+                    {
+                        write(indexUpdate);
+                    }
+                    catch (Throwable t)
+                    {
+                        failures = Throwables.merge(failures, t);
+                    }
+                }
+                Throwables.maybeFail(failures);
+            }
+
+            private void apply(PartitionUpdate indexUpdate)
+            {
+                // only a write to the memtable can be seen by a search before it is complete
+                if (memtable != null)
+                    indexUpdates.add(indexUpdate);
+                else
+                    write(indexUpdate);
+            }
+
+            private void write(PartitionUpdate indexUpdate)
+            {
+                indexCfs.getWriteHandler().write(indexUpdate, ctx, false);
             }
 
             private void indexCells(Clustering<?> clustering, Iterable<Cell<?>> cells)
@@ -460,11 +498,10 @@ public abstract class CassandraIndex implements Index
                 if (cell == null || !cell.isLive(nowInSec))
                     return;
 
-                insert(key.getKey(),
-                       clustering,
-                       cell,
-                       LivenessInfo.withExpirationTime(cell.timestamp(), cell.ttl(), cell.localDeletionTime()),
-                       ctx);
+                apply(insert(key.getKey(),
+                             clustering,
+                             cell,
+                             LivenessInfo.withExpirationTime(cell.timestamp(), cell.ttl(), cell.localDeletionTime())));
 
                 RequestSensors sensors = requestTracker.get();
                 if (sensors != null)
@@ -481,12 +518,33 @@ public abstract class CassandraIndex implements Index
                     removeCell(clustering, cell);
             }
 
+            private void removeReplacedCells(Row oldRow, Row newRow)
+            {
+                ComplexColumnData oldCells = oldRow.getComplexColumnData(indexedColumn);
+                if (oldCells == null)
+                    return;
+
+                for (Cell<?> oldCell : oldCells)
+                {
+                    // The entry in an index on keys doesn't depend on the value, and its deletion at an equal timestamp
+                    // would also delete the entry of the new cell
+                    Cell<?> newCell = newRow.getCell(indexedColumn, oldCell.path());
+                    if (newCell == null || !newCell.isLive(nowInSec) || !hasSameIndexedValue(oldCell, newCell))
+                        removeCell(oldRow.clustering(), oldCell);
+                }
+            }
+
+            private boolean hasSameIndexedValue(Cell<?> oldCell, Cell<?> newCell)
+            {
+                return getIndexedValue(null, null, oldCell).equals(getIndexedValue(null, null, newCell));
+            }
+
             private void removeCell(Clustering<?> clustering, Cell<?> cell)
             {
                 if (cell == null || !cell.isLive(nowInSec))
                     return;
 
-                delete(key.getKey(), clustering, cell, ctx, nowInSec);
+                apply(delete(key.getKey(), clustering, cell, nowInSec));
             }
 
             private void indexPrimaryKey(final Clustering<?> clustering,
@@ -494,30 +552,37 @@ public abstract class CassandraIndex implements Index
                                          final Row.Deletion deletion)
             {
                 if (liveness.timestamp() != LivenessInfo.NO_TIMESTAMP)
-                    insert(key.getKey(), clustering, null, liveness, ctx);
+                    apply(insert(key.getKey(), clustering, null, liveness));
 
                 if (!deletion.isLive())
-                    delete(key.getKey(), clustering, deletion.time(), ctx);
+                    apply(delete(key.getKey(), clustering, deletion.time()));
             }
 
             private LivenessInfo getPrimaryKeyIndexLiveness(Row row)
             {
                 LivenessInfo liveness = row.primaryKeyLivenessInfo();
                 long timestamp = liveness.timestamp();
+                int ttl = liveness.ttl();
+                long localExpirationTime = liveness.localExpirationTime();
                 for (Cell<?> cell : row.cells())
                 {
-                    long cellTimestamp = cell.timestamp();
                     if (cell.isLive(nowInSec))
                     {
-                        if (cellTimestamp > timestamp)
-                            timestamp = cellTimestamp;
+                        timestamp = Math.max(timestamp, cell.timestamp());
+
+                        // The entry must not expire before the cells of the row
+                        if (!cell.isExpiring())
+                        {
+                            ttl = LivenessInfo.NO_TTL;
+                        }
+                        else if (ttl != LivenessInfo.NO_TTL && cell.localDeletionTime() > localExpirationTime)
+                        {
+                            ttl = cell.ttl();
+                            localExpirationTime = cell.localDeletionTime();
+                        }
                     }
                 }
-                LivenessInfo indexLiveness = LivenessInfo.create(timestamp, liveness.ttl(), nowInSec);
-                // the row's expiration can be later than the limit of this node, if a node with a later limit set it
-                return indexLiveness.isExpiring() && liveness.localExpirationTime() > indexLiveness.localExpirationTime()
-                       ? LivenessInfo.withExpirationTime(timestamp, liveness.ttl(), liveness.localExpirationTime())
-                       : indexLiveness;
+                return LivenessInfo.withExpirationTime(timestamp, ttl, localExpirationTime);
             }
         };
     }
@@ -535,72 +600,64 @@ public abstract class CassandraIndex implements Index
                                  DeletionTime deletion,
                                  WriteContext ctx)
     {
-        doDelete(indexKey, indexClustering, deletion, ctx);
+        indexCfs.getWriteHandler().write(entryDeletion(indexKey, indexClustering, deletion), ctx, false);
         logger.trace("Removed index entry for stale value {}", indexKey);
     }
 
     /**
      * Called when adding a new entry to the index
      */
-    private void insert(ByteBuffer rowKey,
-                        Clustering<?> clustering,
-                        Cell<?> cell,
-                        LivenessInfo info,
-                        WriteContext ctx)
+    private PartitionUpdate insert(ByteBuffer rowKey,
+                                   Clustering<?> clustering,
+                                   Cell<?> cell,
+                                   LivenessInfo info)
     {
         DecoratedKey valueKey = getIndexKeyFor(getIndexedValue(rowKey,
                                                                clustering,
                                                                cell));
         Row row = BTreeRow.noCellLiveRow(buildIndexClustering(rowKey, clustering, cell), info);
-        PartitionUpdate upd = partitionUpdate(valueKey, row);
-        indexCfs.getWriteHandler().write(upd, ctx, false);
-        logger.trace("Inserted entry into index for value {}", valueKey);
+        logger.trace("Inserting entry into index for value {}", valueKey);
+        return partitionUpdate(valueKey, row);
     }
 
     /**
      * Called when deleting entries on non-primary key columns
      */
-    private void delete(ByteBuffer rowKey,
-                        Clustering<?> clustering,
-                        Cell<?> cell,
-                        WriteContext ctx,
-                        long nowInSec)
+    private PartitionUpdate delete(ByteBuffer rowKey,
+                                   Clustering<?> clustering,
+                                   Cell<?> cell,
+                                   long nowInSec)
     {
         DecoratedKey valueKey = getIndexKeyFor(getIndexedValue(rowKey,
                                                                clustering,
                                                                cell));
-        doDelete(valueKey,
-                 buildIndexClustering(rowKey, clustering, cell),
-                 DeletionTime.build(cell.timestamp(), nowInSec),
-                 ctx);
+        return entryDeletion(valueKey,
+                             buildIndexClustering(rowKey, clustering, cell),
+                             DeletionTime.build(cell.timestamp(), nowInSec));
     }
 
     /**
      * Called when deleting entries from indexes on primary key columns
      */
-    private void delete(ByteBuffer rowKey,
-                        Clustering<?> clustering,
-                        DeletionTime deletion,
-                        WriteContext ctx)
+    private PartitionUpdate delete(ByteBuffer rowKey,
+                                   Clustering<?> clustering,
+                                   DeletionTime deletion)
     {
         DecoratedKey valueKey = getIndexKeyFor(getIndexedValue(rowKey,
                                                                clustering,
                                                                null));
-        doDelete(valueKey,
-                 buildIndexClustering(rowKey, clustering, null),
-                 deletion,
-                 ctx);
+        return entryDeletion(valueKey,
+                             buildIndexClustering(rowKey, clustering, null),
+                             deletion);
     }
 
-    private void doDelete(DecoratedKey indexKey,
-                          Clustering<?> indexClustering,
-                          DeletionTime deletion,
-                          WriteContext ctx)
+    private PartitionUpdate entryDeletion(DecoratedKey indexKey,
+                                          Clustering<?> indexClustering,
+                                          DeletionTime deletion)
     {
         Row row = BTreeRow.emptyDeletedRow(indexClustering, Row.Deletion.regular(deletion));
-        PartitionUpdate upd = partitionUpdate(indexKey, row);
-        indexCfs.getWriteHandler().write(upd, ctx, false);
-        logger.trace("Removed index entry for value {}", indexKey);
+        logger.trace("Removing index entry for value {}", indexKey);
+        return partitionUpdate(indexKey, row);
     }
 
     private void validatePartitionKey(DecoratedKey partitionKey) throws InvalidRequestException
@@ -766,13 +823,14 @@ public abstract class CassandraIndex implements Index
                         metadata.name,
                         getSSTableNames(sstables));
 
+            Set<Memtable> switchedBefore = baseCfs.indexManager.getSwitchedMemtables(Collections.singleton(this));
             SecondaryIndexBuilder builder = new CollatedViewIndexBuilder(baseCfs,
                                                                          Collections.singleton(this),
                                                                          new ReducingKeyIterator(sstables),
                                                                          ImmutableSet.copyOf(sstables));
             Future<?> future = CompactionManager.instance.submitIndexBuild(builder);
             FBUtilities.waitOnFuture(future);
-            indexCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.INDEX_BUILD_COMPLETED);
+            baseCfs.indexManager.flushBuiltIndexesBlocking(Collections.singleton(this), switchedBefore);
         }
         logger.info("Index build of {} complete", metadata.name);
     }

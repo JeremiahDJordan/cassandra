@@ -32,6 +32,7 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.context.CounterContext;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.CounterColumnType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.MapType;
@@ -41,10 +42,12 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.memory.HeapCloner;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class TrieBackedRowTest
@@ -120,6 +123,33 @@ public class TrieBackedRowTest
         builder.addRowDeletion(new Row.Deletion(DeletionTime.build(deletionTimestamp, FBUtilities.nowInSeconds()), false));
         Row row = builder.build();
         assertEquals(deletionTimestamp, row.minTimestamp());
+    }
+
+    /// A row that has cells but no primary key liveness has an empty liveness in its trie to mark the row. The
+    /// timestamp of that must not be taken for one of the row's.
+    @Test
+    public void testRowMinTimestampWithoutPrimaryKeyLiveness()
+    {
+        int v1CellTimestamp = 1000;
+        int v2CellTimestamp = 500;
+        Row row = row(4, cell(v1Metadata, 1, v1CellTimestamp), cell(v2Metadata, 1, v2CellTimestamp)).build();
+        assertTrue(row.primaryKeyLivenessInfo().isEmpty());
+        assertEquals(v2CellTimestamp, row.minTimestamp());
+        assertEquals(v1CellTimestamp, row.maxTimestamp());
+        assertEquals(BTreeRow.asBTreeRow(row).minTimestamp(), row.minTimestamp());
+
+        long nowInSec = FBUtilities.nowInSeconds();
+        DeletionTime rowDeletion = DeletionTime.build(100, nowInSec);
+        DeletionTime columnDeletion = DeletionTime.build(200, nowInSec);
+        for (boolean withLiveness : new boolean[] { false, true })
+            for (DeletionTime deletion : new DeletionTime[] { null, rowDeletion })
+                for (DeletionTime complexDeletion : new DeletionTime[] { null, columnDeletion })
+                {
+                    Row trieRow = buildRow(new TrieBackedRow.Builder(complexMetadata.regularColumns()), withLiveness, deletion, complexDeletion, complexDeletion);
+                    Row btreeRow = buildRow(BTreeRow.unsortedBuilder(), withLiveness, deletion, complexDeletion, complexDeletion);
+                    assertEquals(trieRow.toString(), btreeRow.minTimestamp(), trieRow.minTimestamp());
+                    assertEquals(trieRow.toString(), btreeRow.maxTimestamp(), trieRow.maxTimestamp());
+                }
     }
 
     @Test
@@ -241,6 +271,50 @@ public class TrieBackedRowTest
         }
     }
 
+    /// The row's deletion is not the complex deletion of its columns: looking up a complex column must give the same
+    /// as finding it among the row's columns, and nothing if the row has nothing for the column.
+    @Test
+    public void testGetComplexColumnDataUnderRowDeletion()
+    {
+        long nowInSec = FBUtilities.nowInSeconds();
+        DeletionTime rowDeletion = DeletionTime.build(100, nowInSec);
+        DeletionTime columnDeletion = DeletionTime.build(200, nowInSec);
+
+        for (DeletionTime deletion : new DeletionTime[] { null, rowDeletion })
+            for (DeletionTime complexDeletion : new DeletionTime[] { null, columnDeletion })
+            {
+                Row row = buildRow(new TrieBackedRow.Builder(complexMetadata.regularColumns()), false, deletion, complexDeletion, complexDeletion);
+                Row expected = buildRow(BTreeRow.unsortedBuilder(), false, deletion, complexDeletion, complexDeletion);
+                // also as read from a trie that is not the row's own
+                Row tail = TrieBackedRow.create(complexMetadata, row.clustering(), ((TrieBackedRow) row).trie().tailTrie(ByteComparable.EMPTY));
+                for (Row actual : List.of(row, tail))
+                {
+                    String message = actual.toString();
+                    for (ColumnMetadata column : List.of(sMetadata, mMetadata))
+                    {
+                        ComplexColumnData expectedColumn = expected.getComplexColumnData(column);
+                        ComplexColumnData actualColumn = actual.getComplexColumnData(column);
+                        ComplexColumnData iterated = null;
+                        for (ColumnData cd : actual)
+                            if (cd.column().equals(column))
+                                iterated = (ComplexColumnData) cd;
+
+                        if (expectedColumn == null)
+                        {
+                            // The set column without a deletion of its own has nothing.
+                            assertNull(message, actualColumn);
+                            assertNull(message, iterated);
+                            continue;
+                        }
+                        assertEquals(message, expectedColumn.complexDeletion(), actualColumn.complexDeletion());
+                        assertEquals(message, expectedColumn.complexDeletion(), iterated.complexDeletion());
+                        assertEquals(message, cells(expectedColumn), cells(actualColumn));
+                        assertEquals(message, cells(expectedColumn), cells(iterated));
+                    }
+                }
+            }
+    }
+
     private final TableMetadata complexMetadata = TableMetadata.builder("", "")
                                                                .addPartitionKeyColumn("pk", Int32Type.instance)
                                                                .addClusteringColumn("ck", Int32Type.instance)
@@ -251,6 +325,22 @@ public class TrieBackedRowTest
     private final ColumnMetadata vMetadata = complexMetadata.getColumn(ByteBufferUtil.bytes("v"));
     private final ColumnMetadata sMetadata = complexMetadata.getColumn(ByteBufferUtil.bytes("s"));
     private final ColumnMetadata mMetadata = complexMetadata.getColumn(ByteBufferUtil.bytes("m"));
+
+    /// Filtering for a dropped column removes the column's cells older than the drop and keeps the newer ones.
+    @Test
+    public void testFilterDroppedColumn()
+    {
+        Cell<?> older = BufferCell.live(mMetadata, 10, ByteBufferUtil.bytes("a"), CellPath.create(ByteBufferUtil.bytes(1)));
+        Cell<?> newer = BufferCell.live(mMetadata, 30, ByteBufferUtil.bytes("b"), CellPath.create(ByteBufferUtil.bytes(2)));
+        TrieBackedRow.Builder builder = new TrieBackedRow.Builder(complexMetadata.regularColumns());
+        builder.newRow(Util.clustering(complexMetadata.comparator, 1));
+        builder.addCell(older);
+        builder.addCell(newer);
+        TableMetadata dropped = complexMetadata.unbuild().recordColumnDrop(mMetadata, 20).build();
+
+        Row filtered = builder.build().filter(ColumnFilter.all(complexMetadata), dropped);
+        assertEquals(List.of(newer), cells(filtered.getComplexColumnData(mMetadata)));
+    }
 
     /// Updating the timestamps makes deletions with the same local deletion time equal, which removes the boundaries
     /// between them (e.g. between the row deletion and a complex column deletion). This must not leave invalid complex
@@ -298,7 +388,9 @@ public class TrieBackedRowTest
                 continue;
             ComplexColumnData ccdUpdated = ccd.updateAllTimestamp(newTimestamp);
             String columnMessage = "Updating column " + ccd + " gave " + ccdUpdated;
-            assertEquals(columnMessage, effectiveDeletion(expected, column), effectiveDeletion(row, ccdUpdated));
+            // The column does not include the row's deletion, thus what applies to the updated column is given by
+            // the deletion of the updated row.
+            assertEquals(columnMessage, effectiveDeletion(expected, column), effectiveDeletion(updated, ccdUpdated));
             assertEquals(columnMessage, cells(expected.getComplexColumnData(column)), cells(ccdUpdated));
         }
 
@@ -376,6 +468,36 @@ public class TrieBackedRowTest
     {
         DeletionTime rowDeletion = row.deletion().time();
         return ccd != null && ccd.complexDeletion().supersedes(rowDeletion) ? ccd.complexDeletion() : rowDeletion;
+    }
+
+    @Test
+    public void testPurgeOfEveryCellOfComplexColumnLeavesNoEmptyColumn()
+    {
+        long nowInSec = FBUtilities.nowInSeconds();
+        Row.Builder builder = new TrieBackedRow.Builder(complexMetadata.regularColumns());
+        builder.newRow(Util.clustering(complexMetadata.comparator, 1));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(10, nowInSec));
+        builder.addCell(BufferCell.live(vMetadata, 10, ByteBufferUtil.bytes(1)));
+        builder.addCell(BufferCell.tombstone(mMetadata, 10, nowInSec - 7200, CellPath.create(ByteBufferUtil.bytes(1))));
+        Row purged = builder.build().purge((timestamp, localDeletionTime) -> localDeletionTime < nowInSec - 3600, nowInSec, RowPurger.PURGE_EMPTY_ROWS);
+        assertEquals(1, purged.columnCount());
+        assertEquals(List.of(vMetadata), Lists.newArrayList(purged.columns()));
+    }
+
+    @Test
+    public void testPurgeOfEveryCellOfComplexColumnKeepsItsDeletion()
+    {
+        long nowInSec = FBUtilities.nowInSeconds();
+        Row.Builder builder = new TrieBackedRow.Builder(complexMetadata.regularColumns());
+        builder.newRow(Util.clustering(complexMetadata.comparator, 1));
+        builder.addPrimaryKeyLivenessInfo(LivenessInfo.create(10, nowInSec));
+        builder.addCell(BufferCell.live(vMetadata, 10, ByteBufferUtil.bytes(1)));
+        builder.addComplexDeletion(mMetadata, DeletionTime.build(5, nowInSec));
+        builder.addCell(BufferCell.tombstone(mMetadata, 10, nowInSec - 7200, CellPath.create(ByteBufferUtil.bytes(1))));
+        Row purged = builder.build().purge((timestamp, localDeletionTime) -> localDeletionTime < nowInSec - 3600, nowInSec, RowPurger.PURGE_EMPTY_ROWS);
+        assertEquals(2, purged.columnCount());
+        assertEquals(List.of(vMetadata, mMetadata), Lists.newArrayList(purged.columns()));
+        assertEquals(DeletionTime.build(5, nowInSec), purged.getComplexColumnData(mMetadata).complexDeletion());
     }
 
     private static List<Cell<?>> cells(ComplexColumnData ccd)

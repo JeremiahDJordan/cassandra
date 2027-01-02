@@ -18,6 +18,7 @@
 package org.apache.cassandra.cql3.validation.entities;
 
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
@@ -431,6 +432,11 @@ public class CollectionsTest extends CQLTester
         assertRows(execute("SELECT l FROM %s WHERE k = 10"),
                    row(l)
         );
+        // append
+        execute("UPDATE %s SET l = l + ? WHERE k = 10", unset());
+        assertRows(execute("SELECT l FROM %s WHERE k = 10"),
+                   row(l)
+        );
 
         // select with in clause
         assertInvalidMessage("Invalid unset value for column k", "SELECT * FROM %s WHERE k IN ?", unset());
@@ -465,6 +471,9 @@ public class CollectionsTest extends CQLTester
         assertRows(execute("SELECT s FROM %s WHERE k = 10"),
                    row(s)
         );
+
+        // remove an element
+        assertInvalidMessage("Invalid unset set element", "DELETE s[?] FROM %s WHERE k = 10", unset());
     }
 
     /**
@@ -1002,6 +1011,9 @@ public class CollectionsTest extends CQLTester
     public void testInvalidInputForList() throws Throwable
     {
         createTable("CREATE TABLE %s(pk int PRIMARY KEY, l list<text>)");
+
+        assertInvalidMessage("Invalid empty value for list index", "UPDATE %s SET l[?] = 'foo' WHERE pk = 1", ByteBuffer.allocate(0));
+        assertInvalidMessage("Invalid empty value for list index", "DELETE l[?] FROM %s WHERE pk = 1", ByteBuffer.allocate(0));
         assertInvalidMessage("Not enough bytes to read a list",
                              "INSERT INTO %s (pk, l) VALUES (?, ?)", 1, "test");
         assertInvalidMessage("Not enough bytes to read a list",
@@ -2231,5 +2243,33 @@ public class CollectionsTest extends CQLTester
         assertRows(execute("SELECT c[..'t2'] FROM %s"), row(set("t1", "t2")));
         assertRows(execute("SELECT c['t3'..] FROM %s"), row(set("t3", "t4")));
         assertRows(execute("SELECT c[..'t5'] FROM %s"), row(set("t1", "t2", "t3", "t4")));
+    }
+
+    @Test
+    public void testNamesStartingWithNonAsciiCharacter() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, \"\u00e9s\" set<int> static, v int, m map<int, int>, \"\u00e9m\" map<int, int>, PRIMARY KEY (k, c))");
+
+        execute("INSERT INTO %s (k, c, \"\u00e9s\", v, m, \"\u00e9m\") VALUES (0, 0, {1, 2}, 0, {1 : 1}, {1 : 1, 2 : 2})");
+        flush();
+        execute("INSERT INTO %s (k, c, \"\u00e9s\", v, \"\u00e9m\") VALUES (0, 0, {3}, 1, {3 : 3})");
+
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT \"\u00e9s\", v, m, \"\u00e9m\" FROM %s WHERE k = 0"),
+                                             row(set(3), 1, map(1, 1), map(3, 3))));
+
+        compact();
+        assertRows(execute("SELECT \"\u00e9s\", v, m, \"\u00e9m\" FROM %s WHERE k = 0"),
+                   row(set(3), 1, map(1, 1), map(3, 3)));
+    }
+
+    /**
+     * Clients keep the metadata of a prepared SELECT *, so the order of its columns must not change between versions.
+     */
+    @Test
+    public void testWildcardOrderWithNamesStartingWithNonAsciiCharacter()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, z int, m map<int, int>, \"\u00e9i\" int, \"\u00e9m\" map<int, int>)");
+
+        assertColumnNames(execute("SELECT * FROM %s"), "k", "\u00e9i", "a", "m", "z", "\u00e9m");
     }
 }

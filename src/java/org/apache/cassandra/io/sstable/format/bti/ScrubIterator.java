@@ -38,7 +38,15 @@ public class ScrubIterator extends PartitionIndex.IndexPosIterator implements Sc
         super(partitionIndex);
         this.rowIndexFile = rowIndexFile.sharedCopy();
         this.version = version;
-        advance();
+        try
+        {
+            advance();
+        }
+        catch (Throwable t)
+        {
+            close();
+            throw t;
+        }
     }
 
     @Override

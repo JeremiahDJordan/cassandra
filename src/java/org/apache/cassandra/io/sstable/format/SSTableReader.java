@@ -1082,6 +1082,17 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
                                                               boolean updateStats,
                                                               SSTableReadsListener listener);
 
+    /**
+     * Retrieves the index entry for a key, with stats and cache updates on and no read listener.
+     *
+     * @return The index entry corresponding to the key, or null if the key is not present
+     */
+    @VisibleForTesting
+    public AbstractRowIndexEntry getRowIndexEntry(PartitionPosition key, Operator op)
+    {
+        return getRowIndexEntry(key, op, true, SSTableReadsListener.NOOP_LISTENER);
+    }
+
     public UnfilteredRowIterator simpleIterator(FileDataInput file, DecoratedKey key, long dataPosition, boolean tombstoneOnly)
     {
         return SSTableIdentityIterator.create(this, file, dataPosition, key, tombstoneOnly);
@@ -1093,11 +1104,30 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     public abstract KeyReader keyReader() throws IOException;
 
     /**
+     * Returns a {@link KeyReader} over all keys in the sstable that reads through scan readers, for a pass over the
+     * whole sstable that shouldn't populate the chunk cache. A scan reader of a compressed file holds a read-ahead
+     * buffer, so passes that keep the keys of many sstables open at once should use {@link #keyReader()}.
+     */
+    public KeyReader keyReaderForScan() throws IOException
+    {
+        return keyReader();
+    }
+
+    /**
      * Returns a {@link KeyIterator} over all keys in the sstable.
      */
     public KeyIterator keyIterator() throws IOException
     {
         return new KeyIterator(keyReader(), getPartitioner(), uncompressedLength(), new ReentrantReadWriteLock());
+    }
+
+    /**
+     * Returns a {@link KeyIterator} over all keys in the sstable that reads through scan readers, see
+     * {@link #keyReaderForScan()}.
+     */
+    public KeyIterator keyIteratorForScan() throws IOException
+    {
+        return new KeyIterator(keyReaderForScan(), getPartitioner(), uncompressedLength(), new ReentrantReadWriteLock());
     }
 
     /**
@@ -2163,6 +2193,14 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
      */
     public static SSTableReader moveAndOpenSSTable(ColumnFamilyStore cfs, Descriptor oldDescriptor, Descriptor newDescriptor, Set<Component> components, boolean copyData)
     {
+        return moveAndOpenSSTable(cfs, oldDescriptor, newDescriptor, components, copyData, () -> {});
+    }
+
+    /**
+     * @param beforeCopyOfData runs if the sstable is copied, before its data file and the files that opening can make
+     */
+    public static SSTableReader moveAndOpenSSTable(ColumnFamilyStore cfs, Descriptor oldDescriptor, Descriptor newDescriptor, Set<Component> components, boolean copyData, Runnable beforeCopyOfData)
+    {
         if (!oldDescriptor.isCompatible())
             throw new RuntimeException(String.format("Can't open incompatible SSTable! Current version %s, found file: %s",
                                                      oldDescriptor.getFormat().getLatestVersion(),
@@ -2188,12 +2226,12 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
             try
             {
                 logger.info("Hardlinking new SSTable {} to {}", oldDescriptor, newDescriptor);
-                hardlink(oldDescriptor, newDescriptor, components);
+                hardlink(oldDescriptor, newDescriptor, components, beforeCopyOfData);
             }
             catch (FSWriteError ex)
             {
                 logger.warn("Unable to hardlink new SSTable {} to {}, falling back to copying", oldDescriptor, newDescriptor, ex);
-                copy(oldDescriptor, newDescriptor, components);
+                copy(oldDescriptor, newDescriptor, components, beforeCopyOfData);
             }
         }
         else

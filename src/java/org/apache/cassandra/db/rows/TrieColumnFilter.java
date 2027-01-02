@@ -21,6 +21,7 @@ package org.apache.cassandra.db.rows;
 import java.nio.ByteBuffer;
 import java.util.Comparator;
 import java.util.Map;
+import java.util.Objects;
 import java.util.SortedSet;
 import java.util.function.Predicate;
 
@@ -118,7 +119,7 @@ public class TrieColumnFilter
 
         for (ColumnMetadata column : queriedColumns)
         {
-            int id = columnIds.get(column.name);
+            int id = TrieBackedRow.columnId(columnIds, column);
             if (id == TrieBackedRow.COLUMN_NOT_PRESENT)
                 continue;
             ByteComparable columnKey = TrieBackedRow.encodeUnsignedInt(id);
@@ -451,6 +452,23 @@ public class TrieColumnFilter
                 return "INCLUDED";
             return "UNEFFECTIVE";
         }
+
+        @Override
+        public boolean equals(Object o)
+        {
+            if (!(o instanceof Covering)) return false;
+            Covering covering = (Covering) o;
+            return included == covering.included &&
+                   dropsValue == covering.dropsValue &&
+                   skipsCellsOlderThan == covering.skipsCellsOlderThan &&
+                   Objects.equals(applicableDeletion, covering.applicableDeletion);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return Objects.hash(included, dropsValue, applicableDeletion, skipsCellsOlderThan);
+        }
     }
 
     static class Marker implements FilterState
@@ -635,7 +653,12 @@ public class TrieColumnFilter
                 return marker;
             if (l == left && r == right)
                 return this;
-            return new Boundary(marker, l, r, left == appliesToPoint ? l : r);
+            // Exactly one of the sides remains, and it is the one that applies to the point: this is used to make
+            // the content of the root of a tail, where the descent path content keeps what follows it, i.e. the root
+            // and its branch, and the ascent path content keeps what precedes it.
+            // We cannot go by the side that appliesToPoint was taken from, because the two sides can be the same
+            // state (which they are when a deletion covers a marked position), and we would pick the one we dropped.
+            return new Boundary(marker, l, r, l != null ? l : r);
         }
 
         @Override
@@ -650,6 +673,23 @@ public class TrieColumnFilter
             return "Boundary{" +
                    (marker != null ? "Marker + " : "") +
                    left + "->" + right + '}';
+        }
+
+        @Override
+        public boolean equals(Object o)
+        {
+            if (!(o instanceof Boundary)) return false;
+            Boundary boundary = (Boundary) o;
+            return marker == boundary.marker &&
+                   Objects.equals(left, boundary.left) &&
+                   Objects.equals(right, boundary.right) &&
+                   Objects.equals(appliesToPoint, boundary.appliesToPoint);
+        }
+
+        @Override
+        public int hashCode()
+        {
+            return Objects.hash(marker, left, right, appliesToPoint);
         }
     }
 }

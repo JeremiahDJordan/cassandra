@@ -23,6 +23,7 @@ import java.util.function.Consumer;
 
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.compaction.CompactionManager;
@@ -33,6 +34,7 @@ import org.apache.cassandra.db.compaction.unified.Controller;
 import org.apache.cassandra.db.compaction.unified.StaticController;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.TableMetadata;
 
 
@@ -196,6 +198,29 @@ public class CompactionControllerConfigTest extends TestBaseImpl
 
                                          });
 
+        }
+    }
+
+    @Test
+    public void testStoreControllerConfigWithAnUnreadableFileName() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1).start()))
+        {
+            cluster.schemaChange(withKeyspace("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE ks.tbl (pk int PRIMARY KEY) WITH compaction = " +
+                                              "{'class': 'UnifiedCompactionStrategy', 'adaptive': 'false', 'scaling_parameters': '0'};"));
+            cluster.get(1).runOnInstance(() ->
+                                         {
+                                             // a file whose table id can't be read makes the cleanup fail; the controller
+                                             // configuration of the tables is still stored
+                                             new File(DatabaseDescriptor.getMetadataDirectory(), "ks.tbl.notanid-controller-config.JSON").createFileIfNotExists();
+                                             File config = Controller.getControllerConfigPath(ColumnFamilyStore.getIfExists("ks", "tbl").metadata());
+                                             config.deleteIfExists();
+
+                                             CompactionManager.storeControllerConfig();
+
+                                             assertThat(config.toJavaIOFile()).exists();
+                                         });
         }
     }
 

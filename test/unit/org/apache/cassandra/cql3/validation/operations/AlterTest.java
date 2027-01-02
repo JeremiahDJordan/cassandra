@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.cql3.validation.operations;
 
+import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -38,6 +39,9 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.SkipListMemtable;
 import org.apache.cassandra.db.memtable.TestMemtable;
+import org.apache.cassandra.db.memtable.TrieMemtable;
+import org.apache.cassandra.db.rows.ComplexColumnData;
+import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -48,6 +52,7 @@ import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.schema.MemtableParams;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static java.lang.String.format;
@@ -257,6 +262,29 @@ public class AlterTest extends CQLTester
                    row(1, 3, 3, 3, 3),
                    row(1, 4, 4, 4, 4),
                    row(1, 100, 100, 100, 100));
+    }
+
+    @Test
+    public void testComplexDeletionAtDropOfReAddedColumnIsNotReturnedFromTrieMemtable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, m map<text, text>) WITH memtable = 'trie';");
+        assertTrue(getCurrentColumnFamilyStore().getTracker().getView().getCurrentMemtable() instanceof TrieMemtable);
+        alterTable("ALTER TABLE %s DROP m USING TIMESTAMP 20000;");
+        alterTable("ALTER TABLE %s ADD m map<text, text>;");
+        // Writing the whole collection deletes what was there one microsecond before the write, i.e. at the drop.
+        execute("INSERT INTO %s (id, m) VALUES (?, ?) USING TIMESTAMP ?", 1, map("a", "1"), 20001L);
+
+        Row row = Util.getOnlyRowUnfiltered(Util.cmd(getCurrentColumnFamilyStore(), 1).build());
+        ComplexColumnData data = row.getComplexColumnData(currentTableMetadata().getColumn(ByteBufferUtil.bytes("m")));
+        assertTrue(data.complexDeletion().isLive());
+        assertEquals(1, data.cellsCount());
+
+        // The sstable reader must agree with the trie memtable.
+        flush();
+        Row flushedRow = Util.getOnlyRowUnfiltered(Util.cmd(getCurrentColumnFamilyStore(), 1).build());
+        ComplexColumnData flushedData = flushedRow.getComplexColumnData(currentTableMetadata().getColumn(ByteBufferUtil.bytes("m")));
+        assertTrue(flushedData.complexDeletion().isLive());
+        assertEquals(data.complexDeletion(), flushedData.complexDeletion());
     }
 
 
@@ -701,6 +729,32 @@ public class AlterTest extends CQLTester
     }
 
     @Test
+    public void testLoadSSTablesWithDroppedCollectionsNamedLikePrimaryKeyColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, c list<int>, s set<int> static, v int, PRIMARY KEY (pk, ck))");
+        execute("INSERT INTO %s (pk, ck, c, s, v) VALUES (1, 1, [1, 2], {1, 2}, 1)");
+        flush();
+        execute("ALTER TABLE %s DROP c");
+        execute("ALTER TABLE %s DROP s");
+
+        // primary key columns renamed to the names of the dropped non-frozen collections (ALTER TABLE rejects this
+        // rename): the sstable's columns are not read as primary key columns, which can't be non-frozen collections
+        SchemaTestUtil.announceTableUpdate(currentTableMetadata().unbuild()
+                                                                 .renamePrimaryKeyColumn(ColumnIdentifier.getInterned("ck", false),
+                                                                                         ColumnIdentifier.getInterned("c", false))
+                                                                 .renamePrimaryKeyColumn(ColumnIdentifier.getInterned("pk", false),
+                                                                                         ColumnIdentifier.getInterned("s", false))
+                                                                 .build());
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.clearUnsafe();
+        assertTrue(cfs.getLiveSSTables().isEmpty());
+        cfs.loadNewSSTables();
+        assertEquals(1, cfs.getLiveSSTables().size());
+        assertRows(execute("SELECT * FROM %s"), row(1, 1, 1));
+    }
+
+    @Test
     // tests CASSANDRA-9565
     public void testDoubleWith() throws Throwable
     {
@@ -977,6 +1031,98 @@ public class AlterTest extends CQLTester
     }
 
     @Test
+    public void testAlterTypeUsedInIndexKeys() throws Throwable
+    {
+        String type1 = createType("CREATE TYPE %s (v1 int)");
+        String type2 = createType("CREATE TYPE %s (v1 frozen<" + type1 + ">)");
+        String sai = "CREATE CUSTOM INDEX ON %s (val) USING 'StorageAttachedIndex'";
+
+        // storage-attached indexes on tables with the UDT in a clustering column, directly, in a frozen UDT, in a
+        // frozen tuple, in a frozen collection and in descending order
+        createTable("CREATE TABLE %s (pk int, ck frozen<" + type1 + ">, val int, PRIMARY KEY (pk, ck));");
+        String index1 = createIndex(sai);
+        createTable("CREATE TABLE %s (pk int, ck frozen<" + type2 + ">, val int, PRIMARY KEY (pk, ck));");
+        String index2 = createIndex(sai);
+        createTable("CREATE TABLE %s (pk int, ck frozen<tuple<int, frozen<" + type1 + ">>>, val int, PRIMARY KEY (pk, ck));");
+        String index3 = createIndex(sai);
+        createTable("CREATE TABLE %s (pk int, ck frozen<list<frozen<" + type1 + ">>>, val int, PRIMARY KEY (pk, ck));");
+        String index4 = createIndex("CREATE INDEX ON %s (val) USING 'sai'");
+        createTable("CREATE TABLE %s (pk int, ck frozen<" + type1 + ">, val int, PRIMARY KEY (pk, ck)) WITH CLUSTERING ORDER BY (ck DESC);");
+        String index5 = createIndex(sai);
+
+        // legacy indexes keyed by the UDT: on a frozen UDT column, on a frozen UDT clustering column, on the keys of a
+        // map with frozen UDT keys, on the values of a map with frozen UDT values and on the entries of a map
+        createTable("CREATE TABLE %s (pk int, ck int, val frozen<" + type1 + ">, PRIMARY KEY (pk, ck));");
+        String index6 = createIndex("CREATE INDEX ON %s (val) USING 'legacy_local_table'");
+        createTable("CREATE TABLE %s (pk int, ck frozen<" + type1 + ">, val int, PRIMARY KEY (pk, ck));");
+        String index7 = createIndex("CREATE INDEX ON %s (ck) USING 'legacy_local_table'");
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val map<frozen<" + type1 + ">, int>);");
+        String index8 = createIndex("CREATE INDEX ON %s (keys(val)) USING 'legacy_local_table'");
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val map<int, frozen<" + type1 + ">>);");
+        String index9 = createIndex("CREATE INDEX ON %s (values(val)) USING 'legacy_local_table'");
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val map<int, frozen<" + type1 + ">>);");
+        String index10 = createIndex("CREATE INDEX ON %s (entries(val)) USING 'legacy_local_table'");
+
+        for (String index : Arrays.asList(index1, index2, index3, index4, index5, index6, index7, index8, index9, index10))
+            assertInvalidMessage(index + " on ", format("ALTER TYPE %s.%s ADD v2 int;", keyspace(), type1));
+    }
+
+    @Test
+    public void testAlterTypeUsedOutsideIndexKeys() throws Throwable
+    {
+        String type1 = createType("CREATE TYPE %s (v1 int)");
+
+        // a UDT clustering column without indexes, and with a legacy index on another column
+        createTable("CREATE TABLE %s (pk int, ck frozen<" + type1 + ">, val int, PRIMARY KEY (pk, ck));");
+        String table1 = createTable("CREATE TABLE %s (pk int, ck frozen<" + type1 + ">, val int, PRIMARY KEY (pk, ck));");
+        createIndex("CREATE INDEX ON %s (val) USING 'legacy_local_table'");
+
+        // legacy indexes on the other side of a map: on the keys of a map with frozen UDT values, and on the values of
+        // a map with frozen UDT keys
+        String table2 = createTable("CREATE TABLE %s (pk int PRIMARY KEY, val map<int, frozen<" + type1 + ">>);");
+        createIndex("CREATE INDEX ON %s (keys(val)) USING 'legacy_local_table'");
+        String table3 = createTable("CREATE TABLE %s (pk int PRIMARY KEY, val map<frozen<" + type1 + ">, int>);");
+        createIndex("CREATE INDEX ON %s (values(val)) USING 'legacy_local_table'");
+
+        // storage-attached indexes on a table with a frozen and a non-frozen UDT column: on another column, and on the
+        // frozen UDT column
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, f frozen<" + type1 + ">, n " + type1 + ", val int);");
+        createIndex("CREATE CUSTOM INDEX ON %s (val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s (f) USING 'StorageAttachedIndex'");
+
+        execute(format("ALTER TYPE %s.%s ADD v2 int;", keyspace(), type1));
+        execute("INSERT INTO %s (pk, f, n, val) VALUES (0, {v1: 1, v2: 2}, {v1: 1, v2: 2}, 3)");
+        assertRows(execute("SELECT f.v2, n.v2 FROM %s WHERE val = 3"), row(2, 2));
+        execute(format("INSERT INTO %s.%s (pk, ck, val) VALUES (0, {v1: 1, v2: 2}, 3)", keyspace(), table1));
+        assertRows(execute(format("SELECT ck.v2 FROM %s.%s WHERE val = 3", keyspace(), table1)), row(2));
+        execute(format("INSERT INTO %s.%s (pk, val) VALUES (0, {3: {v1: 1, v2: 2}})", keyspace(), table2));
+        assertRows(execute(format("SELECT val FROM %s.%s WHERE val CONTAINS KEY 3", keyspace(), table2)),
+                   row(map(3, userType("v1", 1, "v2", 2))));
+        execute(format("INSERT INTO %s.%s (pk, val) VALUES (0, {{v1: 1, v2: 2}: 3})", keyspace(), table3));
+        assertRows(execute(format("SELECT val FROM %s.%s WHERE val CONTAINS 3", keyspace(), table3)),
+                   row(map(userType("v1", 1, "v2", 2), 3)));
+    }
+
+    @Test
+    public void testAlterTypeUsedInIndexKeysAfterDroppingTheIndexes() throws Throwable
+    {
+        String type1 = createType("CREATE TYPE %s (v1 int)");
+        createTable("CREATE TABLE %s (pk int, ck frozen<" + type1 + ">, val int, PRIMARY KEY (pk, ck));");
+        String index = createIndex("CREATE CUSTOM INDEX ON %s (val) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, ck, val) VALUES (0, {v1: 1}, 1)");
+        flush();
+        String alter = format("ALTER TYPE %s.%s ADD v2 int;", keyspace(), type1);
+        assertInvalidMessage("Drop the indexes, alter the type and create the indexes again", alter);
+
+        dropIndex("DROP INDEX %s." + index);
+        execute(alter);
+        createIndex("CREATE CUSTOM INDEX ON %s (val) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, ck, val) VALUES (0, {v1: 1, v2: 2}, 1)");
+
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT val FROM %s WHERE val = 1 ORDER BY val LIMIT 10"), row(1), row(1)));
+    }
+
+    @Test
     public void testAlterDropCompactStorageDisabled() throws Throwable
     {
         DatabaseDescriptor.setEnableDropCompactStorage(false);
@@ -1102,5 +1248,39 @@ public class AlterTest extends CQLTester
                                         row(ks1, true, map("class", "org.apache.cassandra.locator.SimpleStrategy", "replication_factor", "1")));
 
         assertInvalidThrow(InvalidRequestException.class, "ALTER KEYSPACE ks1 WITH replication= { 'class' : 'SimpleStrategy', 'replication_factor' : 1 }");
+    }
+
+    @Test
+    public void testAlterNumberOfFullReplicasWithTransientReplicas() throws Throwable
+    {
+        TokenMetadata metadata = StorageService.instance.getTokenMetadata();
+        metadata.clearUnsafe();
+        InetAddressAndPort local = FBUtilities.getBroadcastAddressAndPort();
+        InetAddressAndPort remote = InetAddressAndPort.getByName("127.0.0.4");
+        metadata.updateHostId(UUID.randomUUID(), local);
+        metadata.updateHostId(UUID.randomUUID(), remote);
+        boolean enabled = DatabaseDescriptor.isTransientReplicationEnabled();
+        DatabaseDescriptor.setTransientReplicationEnabledUnsafe(true);
+        try
+        {
+            String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '4/1'}");
+
+            assertInvalidThrowMessage("Can't add or remove full replicas if there are any transient replicas", ConfigurationException.class,
+                                      "ALTER KEYSPACE " + keyspace + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '5/1'}");
+            assertInvalidThrowMessage("Can't add or remove full replicas if there are any transient replicas", ConfigurationException.class,
+                                      "ALTER KEYSPACE " + keyspace + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '2'}");
+
+            schemaChange("ALTER KEYSPACE " + keyspace + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '4/2'}");
+
+            keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': 'NetworkTopologyStrategy', '" + DATA_CENTER + "': '3/1'}");
+            schemaChange("ALTER KEYSPACE " + keyspace + " WITH replication = {'class': 'NetworkTopologyStrategy', '" + DATA_CENTER + "': '3/1', '" + DATA_CENTER_REMOTE + "': '3'}");
+            assertInvalidThrowMessage("Can't add or remove full replicas if there are any transient replicas", ConfigurationException.class,
+                                      "ALTER KEYSPACE " + keyspace + " WITH replication = {'class': 'NetworkTopologyStrategy', '" + DATA_CENTER + "': '4/1', '" + DATA_CENTER_REMOTE + "': '2'}");
+        }
+        finally
+        {
+            DatabaseDescriptor.setTransientReplicationEnabledUnsafe(enabled);
+            metadata.clearUnsafe();
+        }
     }
 }

@@ -123,6 +123,7 @@ public abstract class SegmentBuilder
     private long maxSSTableRowId = -1;
     private long segmentRowIdOffset = 0;
     int rowCount = 0;
+    private long lastCountedRowId = -1;
     long totalTermCount = 0;
     int maxSegmentRowId = -1;
     // in token order
@@ -513,7 +514,7 @@ public abstract class SegmentBuilder
         assert !flushed;
         flushed = true;
 
-        // the terms of a row can be split between segments, and the row counted in the last one only
+        // a row whose analysis gives no token is counted too
         if (totalTermCount == 0)
         {
             logger.warn(components.logMessage("No rows to index during flush of SSTable {}."), components.descriptor());
@@ -541,7 +542,11 @@ public abstract class SegmentBuilder
         long totalSize = 0;
         if (TypeUtil.isLiteral(type))
         {
-            var terms = ByteLimitedMaterializer.materializeTokens(analyzer, rawTerm, components.context(), key);
+            // Like the memtable index (see TrieMemoryIndex#applyTransformer), index the analyzed terms within the max
+            // term size, so that a value is indexed the same way in memtables and sstables.
+            IndexContext context = components.context();
+            List<ByteBuffer> terms = new ArrayList<>(ByteLimitedMaterializer.materializeTokens(analyzer, rawTerm, context, key));
+            terms.removeIf(term -> !context.validateMaxTermSize(key.partitionKey(), term, components.version()));
             totalSize += add(terms, key, sstableRowId);
             totalTermCount += terms.size();
             if (indexMetrics != null)
@@ -681,8 +686,15 @@ public abstract class SegmentBuilder
         return rowCount;
     }
 
-    void incRowCount()
+    /**
+     * Counts a row that has a term in this segment. The other terms of the same row must follow without those of another.
+     */
+    void countRow(long sstableRowId)
     {
+        if (sstableRowId == lastCountedRowId)
+            return;
+
+        lastCountedRowId = sstableRowId;
         rowCount++;
     }
 

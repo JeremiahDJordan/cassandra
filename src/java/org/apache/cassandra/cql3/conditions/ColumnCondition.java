@@ -378,12 +378,16 @@ public abstract class ColumnCondition
 
             if (collectionElement == null)
                 throw invalidRequest("Invalid null value for %s element access", isMap ? "map" : "list");
+            if (collectionElement == ByteBufferUtil.UNSET_BYTE_BUFFER)
+                throw invalidRequest("Invalid unset value for %s element access", isMap ? "map" : "list");
+            if (!isMap && !collectionElement.hasRemaining())
+                throw invalidRequest("Invalid empty value for list element access");
 
             if (isMap)
             {
                 MapType<?, ?> mapType = (MapType<?, ?>) column.type;
                 ByteBuffer rowValue = rowMapValue(mapType, row);
-                return isSatisfiedBy(mapType.getKeysType(), rowValue);
+                return isSatisfiedBy(mapType.getValuesType(), rowValue);
             }
 
             ListType<?> listType = (ListType<?>) column.type;
@@ -674,9 +678,13 @@ public abstract class ColumnCondition
 
         private <V> ByteBuffer getCellBuffer(Cell<V> cell, UserType userType)
         {
-            return cell == null
-                   ? null
-                   : userType.split(ByteBufferAccessor.instance, cell.buffer())[userType.fieldPosition(field)];
+            if (cell == null)
+                return null;
+
+            // a value written before the field was added to the type doesn't have it
+            ByteBuffer[] fields = userType.split(ByteBufferAccessor.instance, cell.buffer());
+            int position = userType.fieldPosition(field);
+            return position < fields.length ? fields[position] : null;
         }
 
         private boolean isSatisfiedBy(ByteBuffer rowValue)
@@ -868,6 +876,9 @@ public abstract class ColumnCondition
 
             if (udtField != null)
             {
+                if (!receiver.type.isUDT())
+                    throw invalidRequest("Invalid field access syntax for non-UDT column %s", receiver.name);
+
                 UserType userType = (UserType) receiver.type;
                 int fieldPosition = userType.fieldPosition(udtField);
                 if (fieldPosition == -1)

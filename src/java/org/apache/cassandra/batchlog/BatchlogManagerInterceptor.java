@@ -33,16 +33,17 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_BAT
  * hinted — so implementations can process a batch's mutations together.
  * <br/>
  * The interceptor runs as part of the recovery of a batch: it is invoked <b>after</b> the batch's
- * mutations have completed (applied locally and acknowledged by the remote replicas, or hinted)
- * and <b>before</b> the batch is removed from the batchlog. If the interceptor throws, the batch
- * is not removed and the callback — again with the batch's complete mutation list — is retried on
- * the next replay cycle; the batch's mutations, having already completed, are not re-sent and no
- * additional hints are written for them. Should the node restart before the callback succeeds,
- * the whole batch is replayed from scratch, mutations included. Semantics are therefore
- * at-least-once: the same batch (and thus every mutation in it) may be observed (and, across
- * restarts, re-applied) multiple times, and implementations must be idempotent. An implementation
- * should only throw for failures that a later retry can resolve, as a batch whose interceptor
- * keeps failing is retried indefinitely (and reported by a periodic warning in the log).
+ * mutations have completed (applied locally and acknowledged by the remote replicas, or hinted) and
+ * <b>before</b> the batch is removed from the batchlog. If the interceptor throws, the batch is not
+ * removed and the callback — again with the batch's complete mutation list — is retried on the next
+ * replay cycle; the batch's mutations, having already completed, are not re-sent and no additional
+ * hints are written for them. Should the cycle fail before its hints are on disk, or the node
+ * restart before the callback succeeds, the whole batch is replayed from scratch, mutations
+ * included. Semantics are therefore at-least-once: the same batch (and thus every mutation in it)
+ * may be observed (and, after such a failure or restart, re-applied) multiple times, and
+ * implementations must be idempotent. An implementation should only throw for failures that a later
+ * retry can resolve, as a batch whose interceptor keeps failing is retried indefinitely (and
+ * reported by a periodic warning in the log).
  * <br/>
  * At-least-once has the same carve-outs as batchlog replay itself: no callback is delivered for a
  * batch dropped because all its tables were truncated or dropped, or because the batch outlived

@@ -282,13 +282,10 @@ public abstract class Constants
         {
             if (!testAssignment(keyspace, receiver).isAssignable())
             {
-                String msg = String.format("Invalid %s constant (%%s) for \"%s\" of type %s",
-                                           type,
-                                           receiver.name,
-                                           receiver.type.asCQL3Type());
-
-                throw new InvalidRequestException(String.format(msg, text),
-                                                  String.format(msg, RedactionUtil.redact(text.length())));
+                String msg = "Invalid %s constant (%s) for \"%s\" of type %s";
+                CQL3Type cqlType = receiver.type.asCQL3Type();
+                throw new InvalidRequestException(String.format(msg, type, text, receiver.name, cqlType),
+                                                  String.format(msg, type, RedactionUtil.redact(text.length()), receiver.name, cqlType));
             }
 
             return new Value(parsedValue(receiver.type));
@@ -549,8 +546,11 @@ public abstract class Constants
             {
                 @SuppressWarnings("unchecked") NumberType<Number> type = (NumberType<Number>) column.type;
                 ByteBuffer increment = t.bindAndGet(params.options);
+                // an unset value is empty too
+                if (increment == null || !increment.hasRemaining())
+                    return;
                 ByteBuffer current = getCurrentCellBuffer(partitionKey, params);
-                if (current == null)
+                if (current == null || !current.hasRemaining())
                     return;
                 ByteBuffer newValue = type.add(type.compose(current), type.compose(increment));
                 params.addCell(column, newValue);
@@ -558,6 +558,8 @@ public abstract class Constants
             else if (column.type instanceof StringType)
             {
                 ByteBuffer append = t.bindAndGet(params.options);
+                if (append == null || append == ByteBufferUtil.UNSET_BYTE_BUFFER)
+                    return;
                 ByteBuffer current = getCurrentCellBuffer(partitionKey, params);
                 if (current == null)
                     return;

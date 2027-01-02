@@ -105,6 +105,7 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.hints.Hint;
 import org.apache.cassandra.hints.HintsService;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.locator.DynamicEndpointSnitch;
 import org.apache.cassandra.locator.EndpointsForToken;
@@ -2934,7 +2935,8 @@ public class StorageProxy implements StorageProxyMBean
                 }
                 catch (RejectException e)
                 {
-                    if (!command.isTrackingWarnings())
+                    // too many tombstones are always a failure, as they aren't among the params of the response
+                    if (!command.isTrackingWarnings() || e instanceof TombstoneOverwhelmingException)
                         throw e;
 
                     response = command.createEmptyResponse();
@@ -2977,8 +2979,10 @@ public class StorageProxy implements StorageProxyMBean
                 }
                 else
                 {
-                    handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailureReason.UNKNOWN);
-                    throw t;
+                    handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailureReason.forException(t));
+                    // the site throwing AbortedOperationException is responsible for logging it
+                    if (!(t instanceof AbortedOperationException))
+                        throw t;
                 }
             }
         }

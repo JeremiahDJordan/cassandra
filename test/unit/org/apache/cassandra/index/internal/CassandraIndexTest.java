@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.internal;
 
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -33,11 +34,13 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Attributes;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.*;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
@@ -50,8 +53,11 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
+import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -117,6 +123,46 @@ public class CassandraIndexTest extends CQLTester
                                 row(1, 1, 2, 9, 2),
                                 row(3, 1, null, 9, null),
                                 row(4, 1, 1, 9, 1));
+    }
+
+    @Test
+    public void testWriteOfAFieldAddedToTheTypeOfAClusteringColumn() throws Throwable
+    {
+        String udt = createType("CREATE TYPE %s (a int, b int)");
+        createTable("CREATE TABLE %s (k int, c frozen<" + udt + ">, v int, PRIMARY KEY (k, c)) WITH memtable = 'trie'");
+        createIndex("CREATE INDEX ON %s (v) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (k, c, v) VALUES (0, {a: 1, b: 2}, 0)");
+        // the index's keys from before the change are then in an sstable, and not in the memtables the reads look in
+        flush();
+        execute("ALTER TYPE " + KEYSPACE + '.' + udt + " ADD d int");
+
+        execute("INSERT INTO %s (k, c, v) VALUES (0, {a: 1, b: 2, d: 3}, 1)");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT c FROM %s WHERE v = 1"), row(userType("a", 1, "b", 2, "d", 3)));
+            assertRows(execute("SELECT c FROM %s WHERE v = 0"), row(userType("a", 1, "b", 2)));
+        });
+    }
+
+    /** As a node that is behind on the schema can get the DROP INDEX and the CREATE INDEX. */
+    @Test
+    public void testIndexCreatedAgainOnTheKeysOfAMapInOneSchemaChange() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, m map<int, int>, PRIMARY KEY (k, c))");
+        String index = createIndex("CREATE INDEX ON %s (values(m)) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (k, c, m) VALUES (0, 0, {1: 2})");
+
+        TableMetadata table = currentTableMetadata();
+        IndexMetadata old = table.indexes.get(index).get();
+        IndexMetadata recreated = IndexMetadata.fromSchemaMetadata(index, old.kind, ImmutableMap.of(IndexTarget.TARGET_OPTION_NAME, "keys(m)"));
+        SchemaTestUtil.announceTableUpdate(table.unbuild().indexes(table.indexes.replace(recreated)).build());
+        waitForIndexQueryable(index);
+
+        execute("INSERT INTO %s (k, c, m) VALUES (0, 1, {3: 4})");
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT c FROM %s WHERE m CONTAINS KEY 1"), row(0));
+            assertRows(execute("SELECT c FROM %s WHERE m CONTAINS KEY 3"), row(1));
+        });
     }
 
     @Test
@@ -498,6 +544,51 @@ public class CassandraIndexTest extends CQLTester
     }
 
     @Test
+    public void testClusteringIndexFindsRowsThatOutliveTheirInsert() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, a int, b int, PRIMARY KEY (k, c))");
+        createIndex("CREATE INDEX ON %s (c) USING 'legacy_local_table'");
+
+        execute("INSERT INTO %s (k, c, a) VALUES (0, 1, 1) USING TTL 1");
+        execute("UPDATE %s SET b = 1 WHERE k = 0 AND c = 1");
+        execute("INSERT INTO %s (k, c, a) VALUES (1, 1, 1) USING TTL 1");
+        execute("UPDATE %s USING TTL 1000 SET b = 1 WHERE k = 1 AND c = 1");
+        execute("INSERT INTO %s (k, c, a, b) VALUES (2, 1, 1, 1) USING TTL 1");
+
+        TimeUnit.SECONDS.sleep(3);
+
+        assertRowsIgnoringOrder(execute("SELECT * FROM %s WHERE c = 1"),
+                                row(0, 1, null, 1),
+                                row(1, 1, null, 1));
+    }
+
+    @Test
+    public void testIndexOnPartitionKeyWithStaticRowWrittenAgain() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk1 int, pk2 int, c int, s int static, v int, PRIMARY KEY ((pk1, pk2), c))");
+        createIndex("CREATE INDEX ON %s (pk2) USING 'legacy_local_table'");
+
+        execute("DELETE s FROM %s WHERE pk1 = 0 AND pk2 = 1");
+        execute("INSERT INTO %s (pk1, pk2, s) VALUES (0, 1, 9)");
+
+        assertRows(execute("SELECT * FROM %s WHERE pk2 = 1"), row(0, 1, null, 9, null));
+    }
+
+    @Test
+    public void testIndexOnMapKeysWithEqualTimestamps() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, m map<text, text>)");
+        createIndex("CREATE INDEX ON %s (keys(m)) USING 'legacy_local_table'");
+
+        execute("UPDATE %s USING TIMESTAMP 100 SET m['x'] = 'v0', m['y'] = 'v0' WHERE k = 0");
+        execute("UPDATE %s USING TIMESTAMP 100 SET m['x'] = 'v2' WHERE k = 0");
+        execute("DELETE m['y'] FROM %s USING TIMESTAMP 100 WHERE k = 0");
+
+        assertRows(execute("SELECT k FROM %s WHERE m CONTAINS KEY 'x'"), row(0));
+        assertEmpty(execute("SELECT k FROM %s WHERE m CONTAINS KEY 'y'"));
+    }
+
+    @Test
     public void updateTTLOnIndexedClusteringValue() throws Throwable
     {
         Util.assumeLegacySecondaryIndex();
@@ -623,6 +714,44 @@ public class CassandraIndexTest extends CQLTester
 
         assertTrue(CommitLog.instance.getSegmentManager().getActiveSegments().stream()
                      .anyMatch(segment -> segment.getDirtyTableIds().contains(baseCfs.metadata.id)));
+    }
+
+    @Test
+    public void testIndexTableIsNotFlushedAlone() throws Throwable
+    {
+        testIndexTableIsNotFlushedAlone("WITH memtable_flush_period_in_ms = 500");
+    }
+
+    @Test
+    public void testIndexTableIsNotFlushedAloneWithGlobalPeriod() throws Throwable
+    {
+        CassandraRelevantProperties.FLUSH_PERIOD_IN_MILLIS.setInt(500);
+        try
+        {
+            testIndexTableIsNotFlushedAlone("");
+        }
+        finally
+        {
+            CassandraRelevantProperties.FLUSH_PERIOD_IN_MILLIS.reset();
+        }
+    }
+
+    private void testIndexTableIsNotFlushedAlone(String options) throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int) " + options);
+        createIndex("CREATE INDEX ON %s(v) USING 'legacy_local_table'");
+        execute("INSERT INTO %s (k, v) VALUES (0, 0)");
+        flush();
+        execute("INSERT INTO %s (k, v) VALUES (0, 1)");
+        flush();
+        ColumnFamilyStore indexCfs = getCurrentColumnFamilyStore().indexManager.getAllIndexColumnFamilyStores().iterator().next();
+        Set<SSTableReader> sstables = indexCfs.getLiveSSTables();
+
+        // the read deletes the stale entry, which only writes to the table of the index
+        assertEmpty(execute("SELECT * FROM %s WHERE v = 0"));
+        assertFalse(indexCfs.getTracker().getView().getCurrentMemtable().isClean());
+        Thread.sleep(2000);
+        assertEquals(sstables, indexCfs.getLiveSSTables());
     }
 
     @Test

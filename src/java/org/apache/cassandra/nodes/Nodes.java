@@ -23,6 +23,7 @@ import java.util.Collections;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -35,13 +36,13 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
-import org.cliffc.high_scale_lib.NonBlockingHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.ExecutorFactory;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.ExecutorUtils;
@@ -287,6 +288,12 @@ public class Nodes
         ExecutorUtils.shutdownNowAndWait(timeout, unit, updateExecutor);
     }
 
+    private static void await(@Nullable Future<?> persisted)
+    {
+        if (persisted != null)
+            FBUtilities.waitOnFuture(persisted);
+    }
+
     private Runnable wrapPersistenceTask(String name, Runnable task)
     {
         return () -> {
@@ -304,19 +311,22 @@ public class Nodes
 
     public class Peers
     {
-        private final NonBlockingHashMap<InetAddressAndPort, PeerInfo> internalMap = new NonBlockingHashMap<>();
+        // compute runs its function once, holding the peer, so a function's persistence task can't be from an
+        // update that lost to another one
+        private final ConcurrentHashMap<InetAddressAndPort, PeerInfo> internalMap = new ConcurrentHashMap<>();
 
         public void forcePersist()
         {
             for (PeerInfo info : internalMap.values())
             {
+                AtomicReference<Future<?>> persisted = new AtomicReference<>();
                 internalMap.computeIfPresent(info.getPeerAddressAndPort(), (key, existingPeerInfo) -> {
-                    if (existingPeerInfo.isExisting())
-                        save(existingPeerInfo, existingPeerInfo, true, true);
-                    else
-                        delete(info.getPeerAddressAndPort(), true);
+                    persisted.set(existingPeerInfo.isExisting()
+                                  ? save(existingPeerInfo, existingPeerInfo, true, true)
+                                  : delete(info.getPeerAddressAndPort(), true));
                     return existingPeerInfo;
                 });
+                await(persisted.get());
             }
         }
 
@@ -343,7 +353,8 @@ public class Nodes
          */
         public IPeerInfo update(InetAddressAndPort peer, UnaryOperator<PeerInfo> update, boolean blocking, boolean force)
         {
-            return internalMap.compute(peer, (key, existingPeerInfo) -> {
+            AtomicReference<Future<?>> saved = new AtomicReference<>();
+            PeerInfo updatedInfo = internalMap.compute(peer, (key, existingPeerInfo) -> {
                 PeerInfo updated = existingPeerInfo == null
                                    ? update.apply(new PeerInfo().setPeerAddressAndPort(peer))
                                    : update.apply(existingPeerInfo.duplicate()); // since we operate on mutable objects, we don't want to let the update function to operate on the live object
@@ -354,9 +365,12 @@ public class Nodes
                     Preconditions.checkArgument(Objects.equals(updated.getPeerAddressAndPort(), peer));
 
                 updated.setRemoved(false);
-                save(existingPeerInfo, updated, blocking, force);
+                saved.set(save(existingPeerInfo, updated, blocking, force));
                 return updated;
             });
+            if (blocking)
+                await(saved.get());
+            return updatedInfo;
         }
 
         /**
@@ -367,13 +381,16 @@ public class Nodes
          */
         public IPeerInfo remove(InetAddressAndPort peer, boolean blocking, boolean hard)
         {
+            AtomicReference<Future<?>> deleted = new AtomicReference<>();
             AtomicReference<PeerInfo> removed = new AtomicReference<>();
             internalMap.computeIfPresent(peer, (key, existingPeerInfo) -> {
-                delete(peer, blocking);
+                deleted.set(delete(peer, blocking));
                 existingPeerInfo.setRemoved(true);
                 removed.set(existingPeerInfo);
                 return hard ? null : existingPeerInfo;
             });
+            if (blocking)
+                await(deleted.get());
             return removed.get();
         }
 
@@ -411,23 +428,22 @@ public class Nodes
             return Collections.unmodifiableCollection(internalMap.values());
         }
 
-        private void save(PeerInfo previousInfo, PeerInfo newInfo, boolean blocking, boolean force)
+        @Nullable
+        private Future<?> save(PeerInfo previousInfo, PeerInfo newInfo, boolean blocking, boolean force)
         {
             if (!force && Objects.equals(previousInfo, newInfo))
             {
                 logger.trace("Saving peer skipped: {}", previousInfo);
-                return;
+                return null;
             }
 
             logger.trace("Saving peer: {}, blocking = {}, force = {}", newInfo, blocking, force);
-            Future<?> f = updateExecutor.submit(wrapPersistenceTask("saving peer information: " + newInfo, () -> {
+            return updateExecutor.submit(wrapPersistenceTask("saving peer information: " + newInfo, () -> {
                 nodesPersistence.savePeer(newInfo);
                 logger.trace("Saved peer: {}", newInfo);
                 if (blocking)
                     nodesPersistence.syncPeers();
             }));
-            if (blocking)
-                FBUtilities.waitOnFuture(f);
         }
 
         private void awaitInflightUpdateCompletion()
@@ -444,33 +460,33 @@ public class Nodes
             return this;
         }
 
-        private void delete(InetAddressAndPort peer, boolean blocking)
+        private Future<?> delete(InetAddressAndPort peer, boolean blocking)
         {
             if (logger.isTraceEnabled())
                 logger.trace("Deleting peer " + peer + ", blocking = " + blocking, new Throwable());
-            Future<?> f = updateExecutor.submit(wrapPersistenceTask("deleting peer information: " + peer, () -> {
+            return updateExecutor.submit(wrapPersistenceTask("deleting peer information: " + peer, () -> {
                 nodesPersistence.deletePeer(peer);
                 logger.trace("Deleted peer {}", peer);
                 if (blocking)
                     nodesPersistence.syncPeers();
             }));
-
-            if (blocking)
-                FBUtilities.waitOnFuture(f);
         }
     }
 
     public class Local
     {
-        private final NonBlockingHashMap<InetAddressAndPort, LocalInfo> internalMap = new NonBlockingHashMap<>();
+        // as for the peers, compute runs its function once
+        private final ConcurrentHashMap<InetAddressAndPort, LocalInfo> internalMap = new ConcurrentHashMap<>();
         private final InetAddressAndPort localInfoKey = InetAddressAndPort.getLoopbackAddress();
 
         public void forcePersist()
         {
+            AtomicReference<Future<?>> saved = new AtomicReference<>();
             internalMap.computeIfPresent(localInfoKey, (key, existingLocalInfo) -> {
-                save(existingLocalInfo, existingLocalInfo, true, true);
+                saved.set(save(existingLocalInfo, existingLocalInfo, true, true));
                 return existingLocalInfo;
             });
+            await(saved.get());
         }
 
         /**
@@ -501,13 +517,30 @@ public class Nodes
          */
         public ILocalInfo update(UnaryOperator<LocalInfo> update, boolean blocking, boolean force)
         {
-            return internalMap.compute(localInfoKey, (key, existingLocalInfo) -> {
+            AtomicReference<Future<?>> saved = new AtomicReference<>();
+            LocalInfo updatedInfo = internalMap.compute(localInfoKey, (key, existingLocalInfo) -> {
                 LocalInfo updated = existingLocalInfo == null
                                     ? update.apply(new LocalInfo())
                                     : update.apply(existingLocalInfo.duplicate()); // since we operate on mutable objects, we don't want to let the update function to operate on the live object
-                save(existingLocalInfo, updated, blocking, force);
+                saved.set(save(existingLocalInfo, updated, blocking, force));
                 return updated;
             });
+            if (blocking)
+                await(saved.get());
+            return updatedInfo;
+        }
+
+        /**
+         * Updates local node information like {@link #update(UnaryOperator)}, then waits until the update has been
+         * written by the {@link INodesPersistence}, so that reads of the persisted information (for example CQL queries
+         * on {@code system.local}) see it. Unlike a {@code blocking} update, this does not sync (flush) the persisted
+         * information, so the update is not necessarily durable when this method returns.
+         */
+        public ILocalInfo updateAndAwaitPersistence(UnaryOperator<LocalInfo> update)
+        {
+            ILocalInfo updated = update(update, false, false);
+            awaitInflightUpdateCompletion();
+            return updated;
         }
 
         /**
@@ -519,23 +552,29 @@ public class Nodes
             return internalMap.get(localInfoKey);
         }
 
-        private void save(LocalInfo previousInfo, LocalInfo newInfo, boolean blocking, boolean force)
+        /**
+         * @see INodesPersistence#checkLocalLoaded()
+         */
+        public void checkLoaded() throws ConfigurationException
+        {
+            nodesPersistence.checkLocalLoaded();
+        }
+
+        @Nullable
+        private Future<?> save(LocalInfo previousInfo, LocalInfo newInfo, boolean blocking, boolean force)
         {
             if (!force && Objects.equals(previousInfo, newInfo))
             {
                 logger.trace("Saving local skipped: {}", previousInfo);
-                return;
+                return null;
             }
 
-            Future<?> f = updateExecutor.submit(wrapPersistenceTask("saving local node information: " + newInfo, () -> {
+            return updateExecutor.submit(wrapPersistenceTask("saving local node information: " + newInfo, () -> {
                 nodesPersistence.saveLocal(newInfo);
                 logger.trace("Saving local: {}, blocking = {}, force = {}", newInfo, blocking, force);
                 if (blocking)
                     nodesPersistence.syncLocal();
             }));
-
-            if (blocking)
-                FBUtilities.waitOnFuture(f);
         }
 
         private void awaitInflightUpdateCompletion()

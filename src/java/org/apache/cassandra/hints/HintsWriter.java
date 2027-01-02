@@ -34,6 +34,7 @@ import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputBufferFixed;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.metrics.HintsServiceMetrics;
 import org.apache.cassandra.utils.INativeLibrary;
 import org.apache.cassandra.utils.SyncUtil;
@@ -86,7 +87,7 @@ class HintsWriter implements AutoCloseable
             descriptor.serialize(dob);
             ByteBuffer descriptorBytes = dob.unsafeGetBufferAndFlip();
             updateChecksum(crc, descriptorBytes);
-            channel.write(descriptorBytes);
+            FileUtils.writeFully(channel, descriptorBytes);
             descriptor.hintsFileSize(channel.position());
 
             if (descriptor.isEncrypted())
@@ -97,7 +98,15 @@ class HintsWriter implements AutoCloseable
         }
         catch (Throwable e)
         {
-            channel.close();
+            try
+            {
+                channel.close();
+            }
+            catch (IOException t)
+            {
+                e.addSuppressed(t);
+            }
+            file.tryDelete();
             throw e;
         }
     }
@@ -167,7 +176,7 @@ class HintsWriter implements AutoCloseable
     protected void writeBuffer(ByteBuffer bb) throws IOException
     {
         updateChecksum(globalCRC, bb);
-        channel.write(bb);
+        FileUtils.writeFully(channel, bb);
     }
 
     /**
@@ -180,6 +189,7 @@ class HintsWriter implements AutoCloseable
 
         private final long initialSize;
         private long bytesWritten;
+        private boolean failed;
         private long hintsWritten;
 
         Session(ByteBuffer buffer, long initialSize)
@@ -217,7 +227,7 @@ class HintsWriter implements AutoCloseable
             if (hint.remaining() > buffer.remaining())
             {
                 buffer.flip();
-                writeBuffer(buffer);
+                write(buffer);
                 buffer.clear();
             }
 
@@ -229,7 +239,7 @@ class HintsWriter implements AutoCloseable
             }
             else
             {
-                writeBuffer(hint);
+                write(hint);
             }
         }
 
@@ -285,15 +295,26 @@ class HintsWriter implements AutoCloseable
         @Override
         public void close() throws IOException
         {
+            // no hint can follow a partly written one
+            if (failed)
+                return;
+
             flushBuffer();
             maybeFsync();
             maybeSkipCache();
             descriptor.hintsFileSize(position());
             long hintsCnt = totalHintsWritten.addAndGet(hintsWritten);
-            descriptor.setDataSize(channel.position());
             descriptor.setStatistics(new HintsDescriptor.Statistics(hintsCnt));
-            descriptor.writeStatsComponent(file.toPath().getParent());
             HintsServiceMetrics.hintsOnDisk.inc(hintsWritten);
+            descriptor.setDataSize(channel.position());
+            descriptor.writeStatsComponent(file.toPath().getParent());
+        }
+
+        private void write(ByteBuffer bb) throws IOException
+        {
+            failed = true;
+            writeBuffer(bb);
+            failed = false;
         }
 
         private void flushBuffer() throws IOException
@@ -302,7 +323,7 @@ class HintsWriter implements AutoCloseable
 
             if (buffer.remaining() > 0)
             {
-                writeBuffer(buffer);
+                write(buffer);
             }
 
             buffer.clear();

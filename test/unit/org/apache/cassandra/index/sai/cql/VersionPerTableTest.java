@@ -26,6 +26,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
@@ -156,6 +157,40 @@ public class VersionPerTableTest extends VectorTester
         flush();
         verifySAIVersionInUse(Version.FB);
         assertRowsIgnoringOrder(execute("SELECT k FROM %s ORDER BY v ANN OF [2.5, 3.5] LIMIT 3"), row(0), row(1), row(2));
+    }
+
+    @Test
+    public void testClientCreatingVectorIndexUnderOlderVersion() throws Throwable
+    {
+        requireNetwork();
+        for (Version version : new Version[]{ Version.AA, Version.BA })
+        {
+            setVersion(version);
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v vector<float, 2>, w vector<float, 2>)");
+            assertClientVectorIndexRefused("v", version);
+            execute("INSERT INTO %s (k, v, w) VALUES (0, [1.0, 2.0], [1.0, 2.0])");
+            assertClientVectorIndexRefused("v", version);
+            flush();
+            assertClientVectorIndexRefused("v", version);
+
+            // an existing vector index keeps working and allows other schema changes, but not another vector index
+            setVersion(Version.LATEST);
+            executeNet("CREATE INDEX ON %s(v) USING 'sai'");
+            waitForTableIndexesQueryable();
+            setVersion(version);
+            executeNet("CREATE INDEX IF NOT EXISTS ON %s(v) USING 'sai'");
+            executeNet("ALTER TABLE %s ADD n int");
+            executeNet("CREATE INDEX ON %s(n) USING 'sai'");
+            waitForTableIndexesQueryable();
+            assertRows(execute("SELECT k FROM %s ORDER BY v ANN OF [1.0, 2.0] LIMIT 1"), row(0));
+            assertClientVectorIndexRefused("w", version);
+        }
+    }
+
+    private void assertClientVectorIndexRefused(String column, Version version)
+    {
+        assertThatThrownBy(() -> executeNet("CREATE INDEX ON %s(" + column + ") USING 'sai'"))
+        .hasMessageContaining("The configured on-disk format version " + version + " does not support vector indexes");
     }
 
     @Test
@@ -358,6 +393,26 @@ public class VersionPerTableTest extends VectorTester
     }
 
     @Test
+    public void testOrderByWithStaticRestrictionAfterRuntimeChangeToPartitionAwareVersion()
+    {
+        SAIUtil.setCurrentVersion(Version.LATEST);
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, n int, m int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s(s) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(n) USING 'sai'");
+        execute("INSERT INTO %s (pk, ck, s, n) VALUES (0, 0, 1, 2)");
+        execute("INSERT INTO %s (pk, ck, s, n) VALUES (0, 1, 1, 1)");
+        flush();
+
+        setVersion(Version.AA);
+        createIndex("CREATE INDEX ON %s(m) USING 'sai'");
+        String query = "SELECT ck FROM %s WHERE s = 1 ORDER BY n ASC LIMIT 2 WITH optimizer_options = {'hybrid_sort_order': ";
+        assertRows(execute(query + "'sort_then_filter'}"), row(1), row(0));
+        // the static row found by the index on s has to be replaced by the rows of its partition
+        assertThatThrownBy(() -> execute(query + "'filter_then_sort'}"))
+        .hasMessageContaining("FEATURE_NEEDS_INDEX_REBUILD");
+    }
+
+    @Test
     public void testWriteAfterPlanningQueryOfEmptyTable() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.AA);
@@ -387,6 +442,34 @@ public class VersionPerTableTest extends VectorTester
             search.disable();
         }
         assertRowsIgnoringOrder(read.get(1, TimeUnit.MINUTES), row(0), row(1));
+    }
+
+    @Test
+    public void testRebuildOfLargeMapEntryAfterRuntimeVersionChange()
+    {
+        String warn = Guardrails.instance.getSaiStringTermSizeWarnThreshold();
+        String fail = Guardrails.instance.getSaiStringTermSizeFailThreshold();
+        Guardrails.instance.setSaiStringTermSizeThreshold(null, "32KiB");
+        try
+        {
+            SAIUtil.setCurrentVersion(Version.CA);
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, m map<text, text>, n int)");
+            String index = createIndex("CREATE INDEX ON %s(entries(m)) USING 'sai'");
+            // fits the term size limit as ca stores it, but not once byte-comparable encoded in the latest version
+            String value = "a\0".repeat(12000);
+            execute("INSERT INTO %s (k, m) VALUES (0, ?)", map("x", value));
+            flush();
+
+            setVersion(Version.LATEST);
+            createIndex("CREATE INDEX ON %s(n) USING 'sai'");
+            rebuildIndexes(index);
+            waitForTableIndexesQueryable();
+            assertRows(execute("SELECT k FROM %s WHERE m['x'] = ?", value), row(0));
+        }
+        finally
+        {
+            Guardrails.instance.setSaiStringTermSizeThreshold(warn, fail);
+        }
     }
 
     @Test

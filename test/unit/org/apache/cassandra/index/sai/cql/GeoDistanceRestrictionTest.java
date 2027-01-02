@@ -18,7 +18,13 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import org.junit.Test;
+
+import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 
 public class GeoDistanceRestrictionTest extends VectorTester
 {
@@ -140,6 +146,86 @@ public class GeoDistanceRestrictionTest extends VectorTester
         beforeAndAfterFlush(() -> {
             assertRows(execute("SELECT pk FROM %s WHERE GEO_DISTANCE(point, [0,0]) < 400000 ORDER BY v ANN OF [0, 1, 2] LIMIT 1"), row(0));
         });
+    }
+
+    // The second segment's points, all within the distance, are compressed. Of the rows within the distance, the best
+    // by v has the second best compressed score: with the first segment's codebook, [0.79, -0.613107] and
+    // [1.2, 0.526783] become [0.8, -0.45] and [0.8, 0.55].
+    @Test
+    public void testGeoDistanceTopKQueryWithCompressedPoints()
+    {
+        setMaxBruteForceRows(0);
+        createTable("CREATE TABLE %s (pk int, c int, point vector<float, 2>, v vector<float, 2>, PRIMARY KEY(pk, c))");
+        disableCompaction();
+        int c = 0;
+        for (float[] center : new float[][]{ { 0.8f, 0.6f }, { -0.893029f, -0.45f }, { -0.835165f, 0.55f } })
+        {
+            double centerAngle = Math.atan2(center[1], center[0]);
+            for (int i = 0; i < CassandraOnHeapGraph.MIN_PQ_ROWS / 3 + 1; i++)
+            {
+                double angle = centerAngle + Math.toRadians(0.0001 * i);
+                float degrees = (c % 2 == 0 ? 0 : 10) + 0.0001f * c;
+                execute("INSERT INTO %s (pk, c, point, v) VALUES (0, ?, ?, ?)",
+                        c++, vector(degrees, degrees), vector((float) Math.cos(angle), (float) Math.sin(angle)));
+            }
+        }
+        execute("INSERT INTO %s (pk, c, point, v) VALUES (0, ?, [0.05, 0.05], [0.5, 0.0])", c++);
+        SegmentBuilder.updateLastValidSegmentRowId(c - 1);
+        execute("INSERT INTO %s (pk, c, point, v) VALUES (0, ?, [0.05, 0.05], [0.79, -0.613107])", c);
+        execute("INSERT INTO %s (pk, c, point, v) VALUES (0, ?, [0.05, 0.05], [1.2, 0.526783])", c + 1);
+        flush();
+        createIndex("CREATE CUSTOM INDEX ON %s(point) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'dot_product'}");
+
+        assertRows(execute("SELECT c FROM %s WHERE GEO_DISTANCE(point, [0, 0]) < 100000 ORDER BY v ANN OF [0.5, -0.05] LIMIT 1"),
+                   row(c + 1));
+    }
+
+    // Two compressed segments have points within the distance: all of the first segment's, and some of the
+    // second's, farther than those of the first. The codebook comes from points that aren't within the distance.
+    @Test
+    public void testGeoDistanceAcrossCompressedSegments()
+    {
+        createTable("CREATE TABLE %s (pk int, c int, point vector<float, 2>, PRIMARY KEY(pk, c))");
+        // a denser graph keeps every point of the first segment's line reachable
+        createIndex("CREATE CUSTOM INDEX ON %s(point) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean', 'maximum_node_connections' : '64'}");
+        disableCompaction();
+        int segmentRows = 100;
+        // more than 2000 km away, with latitudes from 0 to 0.6 and longitudes from 0 to 0.1
+        for (int i = 0; i < CassandraOnHeapGraph.MIN_PQ_ROWS; i++)
+        {
+            var point = i % 2 == 0 ? vector(0.0006f * i, 20 + 0.001f * i) : vector(20 + 0.001f * i, 0.0001f * i);
+            execute("INSERT INTO %s (pk, c, point) VALUES (0, ?, ?)", 2 * segmentRows + i, point);
+        }
+        flush();
+
+        List<Object[]> expected = new ArrayList<>();
+        // 0 to 2 km away
+        for (int c = 0; c < segmentRows; c++)
+        {
+            execute("INSERT INTO %s (pk, c, point) VALUES (0, ?, ?)", c, vector(0.0001f * c, 0.0001f * c));
+            expected.add(row(c));
+        }
+        // 55 to 56 km away, then more than 2000 km away
+        for (int i = 0; i < segmentRows; i++)
+        {
+            int c = segmentRows + i;
+            if (i < 10)
+            {
+                execute("INSERT INTO %s (pk, c, point) VALUES (0, ?, ?)", c, vector(0.5f + 0.0001f * i, 0.0001f * i));
+                expected.add(row(c));
+            }
+            else
+            {
+                execute("INSERT INTO %s (pk, c, point) VALUES (0, ?, ?)", c, vector(20 + 0.001f * i, 20 + 0.001f * i));
+            }
+        }
+        flush();
+        SegmentBuilder.updateLastValidSegmentRowId(segmentRows - 1);
+        compact();
+
+        assertRowsIgnoringOrder(execute("SELECT c FROM %s WHERE GEO_DISTANCE(point, [0, 0]) < 100000"),
+                                expected.toArray(new Object[0][]));
     }
 
     @Test
@@ -374,5 +460,49 @@ public class GeoDistanceRestrictionTest extends VectorTester
                                     row(0), row(1), row(2), row(3));
         });
 
+    }
+
+    @Test
+    public void testLargeDistancesAwayFromTheEquator() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, coords vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(coords) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        execute("INSERT INTO %s (pk, coords) VALUES (0, [60, 0])");
+        execute("INSERT INTO %s (pk, coords) VALUES (1, [65.5, 38])"); // distance is 1994 km from [60, 0]
+        execute("INSERT INTO %s (pk, coords) VALUES (2, [65.5, -38])"); // distance is 1994 km from [60, 0]
+        execute("INSERT INTO %s (pk, coords) VALUES (3, [65.5, 39])"); // distance is 2040 km from [60, 0]
+        execute("INSERT INTO %s (pk, coords) VALUES (4, [-86.9, 60])"); // distance is 486 km from [-85, 0]
+        execute("INSERT INTO %s (pk, coords) VALUES (5, [85, -175])"); // distance is 2222 km from [75, 10]
+        execute("INSERT INTO %s (pk, coords) VALUES (7, [85, -170])"); // distance is 2224 km from [75, 10]
+        execute("INSERT INTO %s (pk, coords) VALUES (6, [65.5, -179.5])"); // distance is 1994 km from [60, 142.5]
+
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE GEO_DISTANCE(coords, [60, 0]) < 2000000"),
+                                    row(0), row(1), row(2));
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE GEO_DISTANCE(coords, [-85, 0]) < 500000"),
+                                    row(4));
+            // The search area contains the pole
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE GEO_DISTANCE(coords, [75, 10]) < 2230000"),
+                                    row(0), row(1), row(2), row(3), row(5), row(7));
+            // The search area only crosses the antimeridian nearer to the pole
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE GEO_DISTANCE(coords, [60, 142.5]) < 2000000"),
+                                    row(6));
+        });
+    }
+
+    @Test
+    public void testPointsCloseToTheSearchRadius() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, coords vector<float, 2>)");
+        createIndex("CREATE CUSTOM INDEX ON %s(coords) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}");
+
+        execute("INSERT INTO %s (pk, coords) VALUES (0, [0, 0.00025])"); // distance is 27.8 m from [0, 0]
+        execute("INSERT INTO %s (pk, coords) VALUES (1, [89.916, -150])"); // distance is 9451 m from [89.999, 30]
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT pk FROM %s WHERE GEO_DISTANCE(coords, [0, 0]) < 28"), row(0));
+            assertRows(execute("SELECT pk FROM %s WHERE GEO_DISTANCE(coords, [89.999, 30]) < 9500"), row(1));
+        });
     }
 }

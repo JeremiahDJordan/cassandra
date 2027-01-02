@@ -133,11 +133,17 @@ public abstract class CommitLogTest
 
     private static JVMKiller oldKiller;
     private static KillerForTests testKiller;
+    private static Config.DiskAccessMode configuredCommitLogDiskAccessMode;
+
+    private final boolean standardSegments;
 
     public CommitLogTest(ParameterizedClass commitLogCompression, EncryptionContext encryptionContext, Config.DiskAccessMode diskAccessMode)
     {
         DatabaseDescriptor.setCommitLogCompression(commitLogCompression);
         DatabaseDescriptor.setEncryptionContext(encryptionContext);
+        // standard also selects buffered segments for an uncompressed, unencrypted log
+        standardSegments = diskAccessMode == Config.DiskAccessMode.standard && commitLogCompression == null && !encryptionContext.isEnabled();
+        DatabaseDescriptor.setCommitLogWriteDiskAccessMode(standardSegments ? Config.DiskAccessMode.standard : configuredCommitLogDiskAccessMode);
         DatabaseDescriptor.initializeCommitLogDiskAccessMode();
         if (diskAccessMode != null)
             DatabaseDescriptor.setDiskAccessMode(diskAccessMode);
@@ -176,6 +182,7 @@ public abstract class CommitLogTest
         // see CASSANDRA-12854
         KeyspaceParams.DEFAULT_LOCAL_DURABLE_WRITES = false;
 
+        configuredCommitLogDiskAccessMode = DatabaseDescriptor.getRawConfig().commitlog_disk_access_mode;
         SchemaLoader.prepareServer();
         StorageService.instance.getTokenMetadata().updateHostId(UUID.randomUUID(), FBUtilities.getBroadcastAddressAndPort());
 
@@ -300,6 +307,12 @@ public abstract class CommitLogTest
         }
     }
 
+
+    @Test
+    public void testUncompressedSegmentInStandardMode()
+    {
+        assertEquals(standardSegments, CommitLog.instance.getSegmentManager().allocatingFrom() instanceof UncompressedSegment);
+    }
 
     @Test
     public void testRecoveryWithEmptyLog() throws Exception
@@ -551,6 +564,43 @@ public abstract class CommitLogTest
         assertEquals(format("Expected 1 segment but got %d (%s)", segments.size(), getDirtyCFIds(segments)),
                      1,
                      segments.size());
+    }
+
+    @Test
+    public void testDontDeleteIfMutationFollowsFlushedPosition()
+    {
+        Keyspace ks = Keyspace.open(KEYSPACE1);
+        ColumnFamilyStore cfs1 = ks.getColumnFamilyStore(STANDARD1);
+        ColumnFamilyStore cfs2 = ks.getColumnFamilyStore(STANDARD2);
+
+        Mutation rm = new RowUpdateBuilder(cfs1.metadata(), 0, "k")
+                      .clustering("bytes")
+                      .add("val", ByteBuffer.allocate(4))
+                      .build();
+
+        // The second mutation starts at the position that a flush of the first one has as its upper bound
+        CommitLog.instance.add(rm);
+        CommitLogPosition flushed = CommitLog.instance.getCurrentPosition();
+        CommitLog.instance.add(rm);
+        CommitLogPosition unflushed = CommitLog.instance.getCurrentPosition();
+        CommitLogSegment segment = CommitLog.instance.getSegmentManager().getActiveSegments().iterator().next();
+
+        // Adding mutations on another CF, large enough that new segments are created
+        Mutation rm2 = new RowUpdateBuilder(cfs2.metadata(), 0, "k")
+                       .clustering("bytes")
+                       .add("val", ByteBuffer.allocate(DatabaseDescriptor.getMaxMutationSize() - 200))
+                       .build();
+        for (int i = 0; i < 3; i++)
+            CommitLog.instance.add(rm2);
+
+        // "Flush" the first mutation and the second cf
+        CommitLog.instance.discardCompletedSegments(cfs1.metadata.id, CommitLogPosition.NONE, flushed);
+        CommitLog.instance.discardCompletedSegments(cfs2.metadata.id, CommitLogPosition.NONE, CommitLog.instance.getCurrentPosition());
+        assertTrue(CommitLog.instance.getSegmentManager().getActiveSegments().contains(segment));
+
+        // "Flush" the second mutation
+        CommitLog.instance.discardCompletedSegments(cfs1.metadata.id, flushed, unflushed);
+        assertFalse(CommitLog.instance.getSegmentManager().getActiveSegments().contains(segment));
     }
 
     private String getDirtyCFIds(Collection<CommitLogSegment> segments)

@@ -253,11 +253,6 @@ public class SchemaCompatibilityTest extends CQLTester
         assertRefused("!= in WHERE clause", String.format(view, "%s", "c != 1"));
         assertRefused("OR in WHERE clause", String.format(view, "%s", "(c = 1 OR c = 2)"));
         assertRefused("parenthesized conditions in WHERE clause", String.format(view, "%s", "(c > 1 AND c < 4)"));
-
-        createTable("CREATE TABLE %s (k int, v vector<float, 2>, PRIMARY KEY (k, v))");
-        assertRefused("GEO_DISTANCE in WHERE clause",
-                      "CREATE MATERIALIZED VIEW %s AS SELECT * FROM " + KEYSPACE + '.' + currentTable() +
-                      " WHERE k IS NOT NULL AND v IS NOT NULL AND GEO_DISTANCE(v, [1.0, 2.0]) < 100 PRIMARY KEY (v, k)");
     }
 
     /**

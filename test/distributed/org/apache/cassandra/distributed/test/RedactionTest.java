@@ -38,6 +38,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.service.StorageService;
 import org.assertj.core.api.Assertions;
 import org.slf4j.Logger;
@@ -77,16 +78,7 @@ public class RedactionTest extends TestBaseImpl
         driverSession = driverCluster.connect(KEYSPACE);
 
         // set max log level everywhere, so we can verify that no sensitive data is logged at any level
-        node.runOnInstance(() -> {
-            try
-            {
-                StorageService.instance.setLoggingLevel(Logger.ROOT_LOGGER_NAME, "ALL");
-            }
-            catch (Exception e)
-            {
-                throw new RuntimeException(e);
-            }
-        });
+        setLoggingLevel(Logger.ROOT_LOGGER_NAME, "ALL");
     }
 
     @AfterClass
@@ -343,6 +335,27 @@ public class RedactionTest extends TestBaseImpl
         assertNoSecretsInLogs(mark, quote("Received: BATCH of [INSERT INTO ... with 0 values, UPDATE ... with 0 values]"));
     }
 
+    /// Verify that received requests and their responses are logged at the trace level of the `Message` logger,
+    /// whatever the level of the `Dispatcher` logger.
+    @Test
+    public void testReceivedMessagesWithDispatcherLoggerAtInfo()
+    {
+        table = "received_messages_dispatcher_info";
+
+        String dispatcher = "org.apache.cassandra.transport.Dispatcher";
+        setLoggingLevel(dispatcher, "INFO");
+        try
+        {
+            long mark = node.logs().mark();
+            driverSession.execute(format("CREATE TABLE %s.%s (k text PRIMARY KEY, v text)"));
+            assertNoSecretsInLogs(mark, quote("Received: QUERY CREATE TABLE ..."), "Responding: ");
+        }
+        finally
+        {
+            setLoggingLevel(dispatcher, "ALL");
+        }
+    }
+
     /// Verify that client `Tracing` don't use redaction, since it's meant to be consumed by the client.
     /// Also verify that it doesn't emit logs with sensitive information.
     @Test
@@ -397,7 +410,11 @@ public class RedactionTest extends TestBaseImpl
         assertReadSizeWarning("SELECT * FROM %s.%s WHERE k IN ('secret_k', 'secret_k2') AND c < 3",
                               "SELECT * FROM %s.%s WHERE k IN (?, ?) AND c < ?");
         assertReadSizeWarning("SELECT * FROM %s.%s WHERE v = '" + value + "' AND c < 3 ALLOW FILTERING",
-                              "SELECT * FROM %s.%s WHERE v = ?[>100B] AND "); // Due to CNDB-20431 the clustering filter is not printed
+                              "SELECT * FROM %s.%s WHERE c < ? AND v = ?[>100B]");
+        assertReadSizeWarning("SELECT * FROM %s.%s WHERE c < 3 ALLOW FILTERING",
+                              "SELECT * FROM %s.%s WHERE c < ?");
+        assertReadSizeWarning("SELECT * FROM %s.%s WHERE k = 'secret_k' AND c < 4 AND c != 2",
+                              "SELECT * FROM %s.%s WHERE k = ? AND c < ? AND c != ?");
 
         // the reads below return 10 rows (~5KiB), which is over the fail threshold
         assertReadSizeFailure("SELECT * FROM %s.%s WHERE k = 'secret_k'",
@@ -406,6 +423,43 @@ public class RedactionTest extends TestBaseImpl
                               "SELECT * FROM %s.%s WHERE k IN (?, ?)");
         assertReadSizeFailure("SELECT * FROM %s.%s WHERE v = '" + value + "' ALLOW FILTERING",
                               "SELECT * FROM %s.%s WHERE v = ?[>100B]");
+    }
+
+    /// Verify that the read size warning of a query that uses an index has the tokens and keys of the partitions it reads.
+    @Test
+    public void testReadSizeWarningWithIndex()
+    {
+        node.runOnInstance(() -> {
+            DatabaseDescriptor.setReadThresholdsEnabled(true);
+            DatabaseDescriptor.setCoordinatorReadSizeWarnThreshold(new DataStorageSpec.LongBytesBound(1, KIBIBYTES));
+            DatabaseDescriptor.setCoordinatorReadSizeFailThreshold(new DataStorageSpec.LongBytesBound(4, KIBIBYTES));
+        });
+
+        table = "thresholds_with_index";
+        cluster.schemaChange(format("CREATE TABLE %s.%s (k text, c int, i text, v text, PRIMARY KEY (k, c))"));
+        cluster.schemaChange(format("CREATE CUSTOM INDEX ON %s.%s(i) USING 'StorageAttachedIndex'"));
+        SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KEYSPACE);
+        String value = "secret_" + "v".repeat(512);
+        for (int c = 0; c < 3; c++)
+            coordinator.execute(format("INSERT INTO %s.%s (k, c, i, v) VALUES ('secret_k2', ?, 'i1', ?)"), ConsistencyLevel.ONE, c, value);
+
+        assertReadSizeWarning("SELECT * FROM %s.%s WHERE k IN ('secret_k', 'secret_k2') AND (i = 'i1' OR i = 'i2')",
+                              "SELECT * FROM %s.%s WHERE k IN (?, ?) AND (i = ? OR i = ?)",
+                              "with tokens: \\[[^,]+, [^,]+\\]");
+        assertReadSizeWarning("SELECT * FROM %s.%s WHERE k = 'secret_k2' AND i = 'i1'",
+                              "SELECT * FROM %s.%s WHERE k = ? AND i = ?",
+                              "with token: [^,]+");
+        assertReadSizeWarning("SELECT * FROM %s.%s WHERE i = 'i1'",
+                              "SELECT * FROM %s.%s WHERE i = ?",
+                              "with token range: .*");
+    }
+
+    private void assertReadSizeWarning(String cql, String redactedCql, String tokens)
+    {
+        long mark = node.logs().mark();
+        List<String> warnings = driverSession.execute(format(cql)).getExecutionInfo().getWarnings();
+        assertNoSecretsInLogs(mark, "has exceeded the size warning threshold .* with query " + quote(format(redactedCql)) + '$');
+        Assertions.assertThat(warnings).anyMatch(warning -> warning.matches(".*exceeded the size warning threshold.* " + tokens));
     }
 
     private void assertReadSizeWarning(String cql, String redactedCql)
@@ -428,6 +482,20 @@ public class RedactionTest extends TestBaseImpl
 
         for (String s : expected)
             Assertions.assertThat(node.logs().grep(mark, s).getResult()).isNotEmpty();
+    }
+
+    private static void setLoggingLevel(String logger, String level)
+    {
+        node.runOnInstance(() -> {
+            try
+            {
+                StorageService.instance.setLoggingLevel(logger, level);
+            }
+            catch (Exception e)
+            {
+                throw new RuntimeException(e);
+            }
+        });
     }
 
     private static String format(String query)

@@ -29,6 +29,7 @@ package org.apache.cassandra.index.sai.analyzer;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -39,10 +40,13 @@ import org.junit.Test;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.ClassLoadingTestNonAssignable;
+import org.apache.cassandra.utils.ClassLoadingTestSupport;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.core.WhitespaceAnalyzer;
 import org.apache.lucene.analysis.en.EnglishAnalyzer;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -125,6 +129,36 @@ public class LuceneAnalyzerTest
         String[] expected = new String[]{ "appl", "orchard"};
         List<String> list = tokenize(testString, json);
         assertArrayEquals(expected, list.toArray(new String[0]));
+    }
+
+    @Test
+    public void testAnalyzersWithBoundedTerms()
+    {
+        assertBoundedTerms(true, "standard");
+        assertBoundedTerms(true, "english");
+        assertBoundedTerms(true, "simple");
+        assertBoundedTerms(true, "stop");
+        assertBoundedTerms(true, "whitespace");
+        assertBoundedTerms(true, "{\"charFilters\": [{\"name\": \"htmlStrip\"}], " +
+                                 "\"tokenizer\": {\"name\": \"standard\"}, " +
+                                 "\"filters\": [{\"name\": \"lowercase\"}, {\"name\": \"englishPossessive\"}, {\"name\": \"porterStem\"}]}");
+        assertBoundedTerms(true, "{\"tokenizer\": {\"name\": \"whitespace\", \"args\": {\"maxTokenLen\": \"5000\"}}}");
+
+        // the terms can add up to more than the value
+        String replaceArgs = "\"args\": {\"pattern\": \"a\", \"replacement\": \"aa\"}";
+        assertBoundedTerms(false, "{\"charFilters\": [{\"name\": \"patternReplace\", " + replaceArgs + "}], " +
+                                  "\"tokenizer\": {\"name\": \"standard\"}}");
+        assertBoundedTerms(false, "{\"tokenizer\": {\"name\": \"whitespace\"}, " +
+                                  "\"filters\": [{\"name\": \"patternReplace\", " + replaceArgs + "}]}");
+        assertBoundedTerms(false, "{\"tokenizer\": {\"name\": \"ngram\", \"args\": {\"minGramSize\": \"2\", \"maxGramSize\": \"3\"}}}");
+    }
+
+    private static void assertBoundedTerms(boolean bounded, String options)
+    {
+        AbstractAnalyzer.AnalyzerFactory factory =
+            AbstractAnalyzer.fromOptions("v", UTF8Type.instance, Collections.singletonMap(LuceneAnalyzer.INDEX_ANALYZER, options));
+        assertEquals(options, bounded, factory.maxTermSize(100) >= 0);
+        assertEquals(options, bounded, factory.maxTermsSize(100) >= 0);
     }
 
     @Test
@@ -221,6 +255,17 @@ public class LuceneAnalyzerTest
                       "\"filters\":[{\"name\":\"synonym\", \"args\": " +
                       "{\"synonyms\": \"as => like\", \"analyzer\":\"not-a-class\"}}]}";
         tokenize("irrelevant text", json);
+    }
+
+    @Test
+    public void testAnalyzerClassNotInitializedBeforeTypeCheck()
+    {
+        ClassLoadingTestSupport.assertNotInitialized(ClassLoadingTestNonAssignable.class);
+        String json = "{\"tokenizer\":{\"name\" : \"keyword\"}," +
+                      "\"filters\":[{\"name\":\"synonym\", \"args\": " +
+                      "{\"synonyms\": \"as => like\", \"analyzer\":\"" + ClassLoadingTestNonAssignable.class.getName() + "\"}}]}";
+        assertThatThrownBy(() -> tokenize("irrelevant text", json)).isInstanceOf(RuntimeException.class);
+        assertFalse(ClassLoadingTestSupport.wasInitialized(ClassLoadingTestNonAssignable.class));
     }
 
     public static List<String> tokenize(String testString, String json) throws Exception

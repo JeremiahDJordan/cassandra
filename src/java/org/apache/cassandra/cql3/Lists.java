@@ -20,6 +20,7 @@ package org.apache.cassandra.cql3;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -131,35 +132,56 @@ public abstract class Lists
                                                           java.util.function.Function<T, AbstractType<?>> mapper)
     {
         AbstractType<?> type = getElementType(items, mapper);
-        return type != null ? ListType.getInstance(type, false) : null;
+        return type != null ? ListType.getInstance(type.freeze(), false) : null;
     }
 
-    protected static <T> AbstractType<?> getElementType(List<T> items,
-                                                        java.util.function.Function<T, AbstractType<?>> mapper)
+    /**
+     * Returns the element type of a list or set literal from its items, if it can be known. It isn't frozen: it may be a
+     * non-frozen UDT or collection.
+     *
+     * @param items the items mapped to the elements
+     * @param mapper the mapper used to retrieve the element types from the items
+     * @return the element type from the items if it can be known or <code>null</code>
+     */
+    public static <T> AbstractType<?> getElementType(List<T> items,
+                                                     java.util.function.Function<T, AbstractType<?>> mapper)
     {
         AbstractType<?> type = null;
         for (T item : items)
-        {
-            AbstractType<?> itemType = mapper.apply(item);
-            if (itemType == null)
-                continue;
-
-            if (type != null && !itemType.isCompatibleWith(type))
-            {
-                if (type.isCompatibleWith(itemType))
-                    continue;
-
-                throw new InvalidRequestException("Invalid collection literal: all selectors must have the same CQL type inside collection literals");
-            }
-            type = itemType;
-        }
+            type = selectElementType(type, mapper.apply(item));
         return type;
+    }
+
+    /**
+     * Picks the type of the elements of a collection literal, given the type picked from its previous elements and the
+     * type of another element (either of which may be {@code null} if unknown): the picked type is kept if it can read
+     * the other element's values, like a varint for an int, else the other type is used if it reads and orders the
+     * picked type's values in the same way, like a tuple with more components. Any other element is rejected. The types
+     * are compared frozen, as the elements are serialized in their frozen form.
+     */
+    static AbstractType<?> selectElementType(AbstractType<?> type, AbstractType<?> otherType)
+    {
+        if (otherType == null)
+            return type;
+
+        if (type == null)
+            return otherType;
+
+        AbstractType<?> frozenType = type.freeze();
+        AbstractType<?> frozenOtherType = otherType.freeze();
+        if (frozenType.isValueCompatibleWith(frozenOtherType))
+            return type;
+
+        if (frozenOtherType.isCompatibleWith(frozenType))
+            return otherType;
+
+        throw new InvalidRequestException("Invalid collection literal: all selectors must have the same CQL type inside collection literals");
     }
 
     public static <T> ListType<?> getPreferredCompatibleType(List<T> items,
                                                              java.util.function.Function<T, AbstractType<?>> mapper)
     {
-        Set<AbstractType<?>> types = items.stream().map(mapper).filter(Objects::nonNull).collect(Collectors.toSet());
+        Set<AbstractType<?>> types = items.stream().map(mapper).filter(Objects::nonNull).collect(Collectors.toCollection(LinkedHashSet::new));
         AbstractType<?> type = AssignmentTestable.getCompatibleTypeIfKnown(types);
         return type == null ? null : ListType.getInstance(type.freeze(), false);
     }
@@ -520,6 +542,8 @@ public abstract class Lists
                 throw new InvalidRequestException("Invalid null value for list index");
             if (index == ByteBufferUtil.UNSET_BYTE_BUFFER)
                 throw new InvalidRequestException("Invalid unset value for list index");
+            if (!index.hasRemaining())
+                throw new InvalidRequestException("Invalid empty value for list index");
 
             Row existingRow = params.getPrefetchedRow(partitionKey, params.currentClustering());
             int existingSize = existingSize(existingRow, column);
@@ -549,7 +573,8 @@ public abstract class Lists
         {
             assert column.type.isMultiCell() : "Attempted to append to a frozen list";
             Term.Terminal value = t.bind(params.options);
-            doAppend(value, column, params);
+            if (value != UNSET_VALUE)
+                doAppend(value, column, params);
         }
 
         static void doAppend(Term.Terminal value, ColumnMetadata column, UpdateParameters params) throws InvalidRequestException
@@ -708,10 +733,13 @@ public abstract class Lists
                 throw new InvalidRequestException("Invalid null value for list index");
             if (index == Constants.UNSET_VALUE)
                 return;
+            ByteBuffer indexBytes = index.get(params.options.getProtocolVersion());
+            if (!indexBytes.hasRemaining())
+                throw new InvalidRequestException("Invalid empty value for list index");
 
             Row existingRow = params.getPrefetchedRow(partitionKey, params.currentClustering());
             int existingSize = existingSize(existingRow, column);
-            int idx = ByteBufferUtil.toInt(index.get(params.options.getProtocolVersion()));
+            int idx = ByteBufferUtil.toInt(indexBytes);
             if (existingSize == 0)
                 throw new InvalidRequestException("Attempted to delete an element from a list which is null");
             if (idx < 0 || idx >= existingSize)

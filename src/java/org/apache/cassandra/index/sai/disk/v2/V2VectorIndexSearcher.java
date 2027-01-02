@@ -68,7 +68,6 @@ import org.apache.cassandra.index.sai.utils.RangeUtil;
 import org.apache.cassandra.index.sai.utils.RowIdWithMeta;
 import org.apache.cassandra.index.sai.utils.RowIdWithScore;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.metrics.LinearFit;
 import org.apache.cassandra.metrics.PairedSlidingWindowReservoir;
 import org.apache.cassandra.metrics.QuickSlidingWindowReservoir;
 import org.apache.cassandra.tracing.Tracing;
@@ -199,7 +198,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
             // not restricted
             if (RangeUtil.coversFullRing(keyRange))
             {
-                var estimate = estimateCost(rerankK, graph.size());
+                var estimate = estimateCost(limit, rerankK, graph.size());
                 return graph.search(queryVector, limit, rerankK, threshold, usePruning, Bits.ALL, context, estimate::updateStatistics);
             }
 
@@ -224,7 +223,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
 
             // Upper-bound cost based on maximum possible rows included
             int nRows = Math.toIntExact(maxSSTableRowId - minSSTableRowId + 1);
-            var initialCostEstimate = estimateCost(rerankK, nRows);
+            var initialCostEstimate = estimateCost(limit, rerankK, nRows);
             Tracing.logAndTrace(logger, "Search range covers {} rows in index of {} nodes; estimate for LIMIT {} is {}",
                                 nRows, graph.size(), rerankK, initialCostEstimate);
             // if the range spans a small number of rows, then generate scores from the sstable rows instead of searching the index
@@ -264,7 +263,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
             // Technically, we could also have another `shouldUseBruteForce` branch here, but we don't have
             // the code to generate rowids from ordinals, and it's a rare enough case that it doesn't seem worth
             // the trouble to add it.
-            var betterCostEstimate = estimateCost(rerankK, cardinality);
+            var betterCostEstimate = estimateCost(limit, rerankK, cardinality);
 
             return graph.search(queryVector, limit, rerankK, threshold, usePruning, bits, context, betterCostEstimate::updateStatistics);
         }
@@ -455,21 +454,22 @@ public class V2VectorIndexSearcher extends IndexSearcher
         }
     }
 
-    public double estimateAnnSearchCost(int rerankK, int candidates)
+    public double estimateAnnSearchCost(int limit, int rerankK, int candidates)
     {
-        var estimate = estimateCost(rerankK, candidates);
+        var estimate = estimateCost(limit, rerankK, candidates);
         return estimate.cost();
     }
 
-    private CostEstimate estimateCost(int rerankK, int candidates)
+    private CostEstimate estimateCost(int limit, int rerankK, int candidates)
     {
+        rerankK = VectorMemtableIndex.searchedRerankK(limit, rerankK);
         int rawExpectedNodes = getRawExpectedNodes(rerankK, candidates);
         // update the raw expected value with a linear interpolation based on observed data
-        var observedValues = expectedActualNodesVisited.getSnapshot().values;
+        var observed = expectedActualNodesVisited.getSnapshot();
         int expectedNodes;
-        if (observedValues.length >= 10)
+        if (observed.size() >= 10)
         {
-            var interceptSlope = LinearFit.interceptSlopeFor(observedValues);
+            var interceptSlope = observed.interceptSlope();
             expectedNodes = (int) (interceptSlope.left + interceptSlope.right * rawExpectedNodes);
         }
         else
@@ -502,7 +502,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
         // Convert PKs to segment row ids and map to ordinals, skipping any that don't exist in this segment
         var segmentOrdinalPairs = flatmapPrimaryKeysToBitsAndRows(keys, context);
         var numRows = segmentOrdinalPairs.size();
-        final CostEstimate cost = estimateCost(rerankK, numRows);
+        final CostEstimate cost = estimateCost(limit, rerankK, numRows);
         Tracing.logAndTrace(logger, "{} relevant rows out of {} in range in index of {} nodes; estimate for LIMIT {} is {}",
                             numRows, keys.size(), graph.size(), limit, cost);
         if (numRows == 0)
@@ -568,13 +568,13 @@ public class V2VectorIndexSearcher extends IndexSearcher
                     // we find one at least as large as the ceiling key
                     if (preferSeqScanToBsearch)
                     {
-                        int keysToSkip = 1; // We already know that the PK at index i is not equal to the ceiling PK.
+                        int keysToSkip = 1; // The PK at index i isn't in this sstable, so it isn't the ceiling row.
                         int cmp = 1; // Need to initialize. The value is irrelevant.
                         for ( ; i + keysToSkip < keysInRange.size(); keysToSkip++)
                         {
                             context.checkpointPeriodically(keysToSkip);
                             var nextPrimaryKey = keysInRange.get(i + keysToSkip);
-                            cmp = nextPrimaryKey.compareTo(ceilingPrimaryKey);
+                            cmp = PrimaryKey.STATIC_BEFORE_ROWS.compare(nextPrimaryKey, ceilingPrimaryKey);
                             if (cmp >= 0)
                                 break;
                         }
@@ -586,7 +586,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
                     {
                         // Use a sublist to only search the remaining primary keys in range.
                         List<PrimaryKey> keysRemaining = keysInRange.subList(i, keysInRange.size());
-                        int nextIndexForCeiling = Collections.binarySearch(keysRemaining, ceilingPrimaryKey);
+                        int nextIndexForCeiling = Collections.binarySearch(keysRemaining, ceilingPrimaryKey, PrimaryKey.STATIC_BEFORE_ROWS);
                         if (nextIndexForCeiling < 0)
                             // We got the inversion of the insertion point. Invert it to get the insertion point.
                             nextIndexForCeiling = ~nextIndexForCeiling;
@@ -603,7 +603,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
                     if (ceilingPrimaryKeyMatchesKeyInRange)
                         sstableRowId = ceilingRowId;
                     else
-                        continue; // without incrementing i further. ceilingPrimaryKey is less than the PK at index i.
+                        continue; // without incrementing i further. ceilingPrimaryKey isn't the row of the PK at index i
                 }
                 // Increment here to simplify the sstableRowId < 0 logic.
                 i++;

@@ -42,6 +42,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
@@ -55,6 +56,7 @@ public class SortedStringTableCursor implements SSTableCursor
     private final SSTableReader sstable;
     private final DeserializationHelper helper;
     private final SerializationHeader header;
+    private final boolean skipStaticRows;
 
     private DecoratedKey partitionKey;
     private ClusteringPrefix<?> clusteringKey;
@@ -62,6 +64,7 @@ public class SortedStringTableCursor implements SSTableCursor
     private int rowFlags;
     private int currentColumnIndex;
     private int columnsToRead;
+    private long rowEndPosition;
     private ColumnMetadata[] columns;
     private final ColumnMetadata[] columnsReusableArray;
     private final ColumnMetadata[] regularColumns;
@@ -102,7 +105,13 @@ public class SortedStringTableCursor implements SSTableCursor
         {
             this.dataFile = dataFile;
             this.header = sstable.header;
-            this.helper = new DeserializationHelper(sstable.metadata(), sstable.descriptor.version.correspondingMessagingVersion(), DeserializationHelper.Flag.LOCAL);
+            TableMetadata metadata = sstable.metadata();
+            this.helper = new DeserializationHelper(metadata,
+                                                    sstable.descriptor.version.correspondingMessagingVersion(),
+                                                    DeserializationHelper.Flag.LOCAL);
+            // A table without static columns drops the static rows, even cells newer than the drop, as iterator
+            // compaction does (UnfilteredRowIterators.mergeStaticRows).
+            this.skipStaticRows = header.hasStatic() && header.isForSSTable() && metadata.staticColumns().isEmpty();
             this.sstable = sstable;
             this.activeRangeDeletion = DeletionTime.LIVE;
             this.regularColumns = toArray(header.columns(false));
@@ -249,6 +258,12 @@ public class SortedStringTableCursor implements SSTableCursor
                 throw new IOException(String.format("Static row encountered in partition %s on table without static columns",
                                                     partitionKey.toString()));
 
+            if (skipStaticRows)
+            {
+                UnfilteredSerializer.serializer.skipRowBody(dataFile);
+                return false;
+            }
+
             clusteringKey = Clustering.STATIC_CLUSTERING;
         }
         else
@@ -256,7 +271,7 @@ public class SortedStringTableCursor implements SSTableCursor
 
         if (header.isForSSTable())
         {
-            dataFile.readUnsignedVInt(); // Skip row size
+            rowEndPosition = dataFile.readUnsignedVInt() + dataFile.getFilePointer();
             dataFile.readUnsignedVInt(); // previous unfiltered size
         }
 
@@ -271,10 +286,12 @@ public class SortedStringTableCursor implements SSTableCursor
         {
             long timestamp = header.readTimestamp(dataFile);
             int ttl = hasTTL ? header.readTTL(dataFile) : LivenessInfo.NO_TTL;
+            if (ttl < 0)
+                throw new IOException("Invalid TTL: " + ttl);
             long localDeletionTime = hasTTL ? header.readLocalDeletionTime(dataFile, helper.version) : LivenessInfo.NO_EXPIRATION_TIME;
             localDeletionTime = Cell.decodeLocalDeletionTime(localDeletionTime, ttl, helper);
             rowLivenessInfo = LivenessInfo.withExpirationTime(timestamp, ttl, localDeletionTime);
-            if (rowLivenessInfo.isExpiring() && (rowLivenessInfo.ttl() < 0 || rowLivenessInfo.localExpirationTime() < 0))
+            if (rowLivenessInfo.isExpiring() && rowLivenessInfo.localExpirationTime() < 0)
                 UnfilteredValidation.handleInvalid(sstable.metadata(), partitionKey, sstable, "rowLivenessInfo="+rowLivenessInfo.toString());
         }
         else
@@ -301,11 +318,23 @@ public class SortedStringTableCursor implements SSTableCursor
         }
 
         if (!hasTimestamp && !hasDeletion && columnsToRead == 0)
+        {
+            checkRowEnd();
             return false;
+        }
 
         this.cellsLeftInColumn = 0;
         this.currentColumnIndex = 0;
         return true;
+    }
+
+    private void checkRowEnd() throws IOException
+    {
+        if (header.isForSSTable() && dataFile.getFilePointer() != rowEndPosition)
+            throw new IOException(String.format("Row in partition %s ends at %s, expected %s",
+                                                partitionKey.toString(),
+                                                dataFile.getFilePointer(),
+                                                rowEndPosition));
     }
 
     public boolean consumeColumn() throws IOException
@@ -315,7 +344,10 @@ public class SortedStringTableCursor implements SSTableCursor
             if (cellsLeftInColumn == 0)
             {
                 if (currentColumnIndex == columnsToRead)
+                {
+                    checkRowEnd();
                     return false;
+                }
 
                 columnMetadata = columns[currentColumnIndex++];
                 assert helper.includes(columnMetadata);  // we are fetching all columns
@@ -333,7 +365,10 @@ public class SortedStringTableCursor implements SSTableCursor
                             complexDeletion = DeletionTime.LIVE;
                     }
 
-                    cellsLeftInColumn = (int) dataFile.readUnsignedVInt();
+                    long cellCount = dataFile.readUnsignedVInt();
+                    if (cellCount < 0 || cellCount > Integer.MAX_VALUE)
+                        throw new IOException("Invalid cell count: " + cellCount);
+                    cellsLeftInColumn = (int) cellCount;
 
                     currentType = Type.COMPLEX_COLUMN;
                     complexColumnDeletion = complexDeletion;
@@ -425,6 +460,14 @@ public class SortedStringTableCursor implements SSTableCursor
     public Type type()
     {
         return currentType;
+    }
+
+    /**
+     * Whether this cursor skips the static rows of the sstable, because the table has no static column any more.
+     */
+    public boolean skipsStaticRows()
+    {
+        return skipStaticRows;
     }
 
     public DecoratedKey partitionKey()

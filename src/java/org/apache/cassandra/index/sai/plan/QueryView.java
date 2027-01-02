@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
@@ -85,11 +86,17 @@ public class QueryView implements AutoCloseable
 
         private final IndexContext indexContext;
         private final AbstractBounds<PartitionPosition> range;
+        private final Predicate<SSTableReader> isInRanges;
 
-        Builder(IndexContext indexContext, AbstractBounds<PartitionPosition> range)
+        /**
+         * @param range from the start of the first range of the query to the end of the last one
+         * @param isInRanges whether the bounds of an SSTable that is in {@code range} are also in a range that the query reads
+         */
+        Builder(IndexContext indexContext, AbstractBounds<PartitionPosition> range, Predicate<SSTableReader> isInRanges)
         {
             this.indexContext = indexContext;
             this.range = range;
+            this.isInRanges = isInRanges;
         }
 
         /**
@@ -103,8 +110,13 @@ public class QueryView implements AutoCloseable
 
             private MissingIndexException(IndexContext context)
             {
+                this(context, context.isDropped());
+            }
+
+            MissingIndexException(IndexContext context, boolean isDropped)
+            {
                 super();
-                this.isDropped = context.isDropped();
+                this.isDropped = isDropped;
                 this.indexName = context.getIndexName();
             }
 
@@ -144,7 +156,7 @@ public class QueryView implements AutoCloseable
                 // These are already referenced because they are referenced by the same view we just referenced.
                 for (var index : saiView.getIndexes())
                 {
-                    if (!indexInRange(index))
+                    if (!indexInRange(index, range) || !isInRanges.test(index.getSSTable()))
                         continue;
                     sstableIndexes.add(index);
                     sstableReaders.add(index.getSSTable());
@@ -184,7 +196,7 @@ public class QueryView implements AutoCloseable
         // statistics on that; it looks like it was only used to check bounds overlap, so computing
         // an actual global bounds should be an improvement.  But computing global bounds as an intersection
         // of individual bounds is messy because you can end up with more than one range.
-        private boolean indexInRange(SSTableIndex index)
+        static boolean indexInRange(SSTableIndex index, AbstractBounds<PartitionPosition> range)
         {
             SSTableReader sstable = index.getSSTable();
             if (range instanceof Bounds && range.left.equals(range.right) && (!range.left.isMinimum()) && range.left instanceof DecoratedKey)

@@ -27,23 +27,26 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.locks.Lock;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Sets;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.index.Index;
-import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.compress.CompressionMetadataReaderType;
 import org.apache.cassandra.io.sstable.ApacheReadability;
 import org.apache.cassandra.io.sstable.Component;
@@ -55,12 +58,11 @@ import org.apache.cassandra.io.sstable.format.CompressionInfoComponent;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.StatsComponent;
+import org.apache.cassandra.io.sstable.format.TOCComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
 import org.apache.cassandra.io.sstable.metadata.ValidationMetadata;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.File;
-import org.apache.cassandra.schema.ColumnMetadata;
-import org.apache.cassandra.schema.IndexMetadata;
-import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.service.DseUpgradeGuards;
 import org.apache.cassandra.service.StorageService;
@@ -68,6 +70,7 @@ import org.apache.cassandra.utils.OutputHandler;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.Refs;
+import org.apache.lucene.index.CorruptIndexException;
 
 public class SSTableImporter
 {
@@ -137,52 +140,22 @@ public class SSTableImporter
 
                         if (options.failOnMissingIndex)
                         {
-                            Index.Group saiIndexGroup = cfs.indexManager.getIndexGroup(StorageAttachedIndexGroup.GROUP_KEY);
-                            if (saiIndexGroup != null)
+                            StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+                            if (group != null)
                             {
-                                String keyspace = cfs.getKeyspaceName();
-                                String table = cfs.getTableName();
-
-                                SSTableReader reader = SSTableReader.open(cfs, descriptor);
-                                StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
-                                if (group == null)
-                                    throw new IllegalStateException(String.format("Missing SAI index group to import for SSTable %s on %s.%s",
-                                                                                  descriptor.toString(),
-                                                                                  keyspace,
-                                                                                  table));
-
-                                IndexDescriptor indexDescriptor = group.descriptorFor(reader);
-                                if (!indexDescriptor.perSSTableComponents().isComplete())
-                                    throw new IllegalStateException(String.format("Missing SAI index to import for SSTable %s on %s.%s",
-                                                                                  descriptor.toString(),
-                                                                                  keyspace,
-                                                                                  table));
-
-                                for (Index index : saiIndexGroup.getIndexes())
+                                try
                                 {
-                                    TableMetadata tableMetadata = cfs.metadata();
-                                    IndexMetadata indexMetadata = index.getIndexMetadata();
-                                    Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(tableMetadata, indexMetadata);
-                                    IndexContext indexContext = new IndexContext(tableMetadata.keyspace,
-                                                                                 tableMetadata.name,
-                                                                                 tableMetadata.id,
-                                                                                 tableMetadata.partitionKeyType,
-                                                                                 tableMetadata.comparator,
-                                                                                 target.left,
-                                                                                 target.right,
-                                                                                 indexMetadata,
-                                                                                 cfs);
-                                    if (!indexDescriptor.perIndexComponents(indexContext).isComplete())
-                                        throw new IllegalStateException(String.format("Missing SAI index to import for index %s on %s.%s",
-                                                                                      index.getIndexMetadata().name,
-                                                                                      keyspace,
-                                                                                      table));
+                                    checkSAIComponentsComplete(descriptor, group);
+                                }
+                                finally
+                                {
+                                    invalidateFileSystemCache(descriptor, entry.getValue());
                                 }
                             }
                         }
 
                         if (options.verifySSTables || options.verifyTokens)
-                            verifySSTableForImport(descriptor, entry.getValue(), options.verifyTokens, options.verifySSTables, options.extendedVerify);
+                            verifySSTableForImport(descriptor, entry.getValue(), options);
                     }
                     catch (Throwable t)
                     {
@@ -222,10 +195,15 @@ public class SSTableImporter
                         continue;
 
                     File targetDir = getTargetDirectory(dir, oldDescriptor, entry.getValue());
-                    Descriptor newDescriptor = cfs.getUniqueDescriptorFor(entry.getKey(), targetDir);
-                    maybeMutateMetadata(entry.getKey(), options);
-                    movedSSTables.add(new MovedSSTable(newDescriptor, entry.getKey(), entry.getValue()));
-                    SSTableReader sstable = SSTableReader.moveAndOpenSSTable(cfs, entry.getKey(), newDescriptor, entry.getValue(), options.copyData);
+                    Descriptor newDescriptor = cfs.getUniqueDescriptorFor(oldDescriptor, targetDir);
+                    // A table without SAI needs none of its files, which can be of a version this node doesn't know.
+                    boolean skipIndexes = options.copyData && StorageAttachedIndexGroup.getIndexGroup(cfs) == null;
+                    Set<Component> components = skipIndexes ? Sets.filter(entry.getValue(), c -> !isIndexComponent(c)) : entry.getValue();
+                    if (!options.copyData)
+                        maybeMutateMetadata(oldDescriptor, options);
+                    movedSSTables.add(new MovedSSTable(newDescriptor, oldDescriptor, components));
+                    SSTableReader sstable = SSTableReader.moveAndOpenSSTable(cfs, oldDescriptor, newDescriptor, components, options.copyData,
+                                                                             () -> prepareCopy(newDescriptor, skipIndexes, options));
                     newSSTablesPerDirectory.add(sstable);
                 }
                 catch (Throwable t)
@@ -272,15 +250,15 @@ public class SSTableImporter
             abortIfDraining();
 
             // Validate existing SSTable-attached indexes, and then build any that are missing:
-            if (!cfs.indexManager.validateSSTableAttachedIndexes(newSSTables, false, options.validateIndexChecksum))
-                cfs.indexManager.buildSSTableAttachedIndexesBlocking(newSSTables);
-
+            Lock addLock = cfs.indexManager.buildSSTableAttachedIndexesBeforeAdding(newSSTables, Collections.emptySet(), options.validateIndexChecksum);
             try
             {
                 cfs.getTracker().addSSTables(newSSTables, OperationType.UNKNOWN);
             }
             finally
             {
+                addLock.unlock();
+
                 // also if the build of an index fails, because the sstables are live then
 
                 // whatever the options say, because the next update of a counter adds to its cached count
@@ -293,6 +271,8 @@ public class SSTableImporter
                         invalidateCachesForSSTable(reader);
                 }
             }
+            // An SSTable-attached index created since they were validated or built doesn't cover them.
+            cfs.indexManager.checkSSTableAttachedIndexesAfterAdding(newSSTables);
         }
         catch (Throwable t)
         {
@@ -354,13 +334,14 @@ public class SSTableImporter
         SSTableReader sstable = null;
         try
         {
-            sstable = SSTableReader.open(cfs, descriptor, components, cfs.metadata);
+            sstable = SSTableReader.openForBatch(cfs, descriptor, components, cfs.metadata);
             targetDirectory = cfs.getDirectories().getLocationForDisk(cfs.diskBoundaryManager.getDiskBoundaries(cfs).getCorrectDiskForSSTable(sstable));
         }
         finally
         {
             if (sstable != null)
                 sstable.selfRef().release();
+            invalidateFileSystemCache(descriptor, components);
         }
         return targetDirectory == null ? cfs.getDirectories().getWriteableLocationToLoadFile(new File(descriptor.baseFileUri())) : targetDirectory;
     }
@@ -502,6 +483,12 @@ public class SSTableImporter
         {
             // no logging here as for moveSSTablesBack case above as logging is done in delete method
             movedSSTable.newDescriptor.getFormat().delete(movedSSTable.newDescriptor);
+            // The format doesn't know the files of storage-attached indexes.
+            for (Component component : movedSSTable.components)
+            {
+                if (isIndexComponent(component))
+                    movedSSTable.newDescriptor.fileFor(component).deleteIfExists();
+            }
         }
     }
 
@@ -511,7 +498,7 @@ public class SSTableImporter
     @VisibleForTesting
     void invalidateCachesForSSTable(SSTableReader reader)
     {
-        try (KeyIterator iter = reader.keyIterator())
+        try (KeyIterator iter = reader.keyIteratorForScan())
         {
             while (iter.hasNext())
             {
@@ -547,23 +534,51 @@ public class SSTableImporter
                                                           StorageCompatibilityMode.CASSANDRA_5, descriptor, String.join("; ", unreadable)));
     }
 
+    private static Set<IndexContext> indexContexts(StorageAttachedIndexGroup group)
+    {
+        Set<IndexContext> contexts = new HashSet<>();
+        for (StorageAttachedIndex index : group.getIndexes())
+            contexts.add(index.getIndexContext());
+        return contexts;
+    }
+
     /**
-     * Verify an sstable for import, throws exception if there is a failure verifying.
-     *
-     * @param verifyTokens to verify that the tokens are owned by the current node
-     * @param verifySSTables to verify the sstables given. If this is false a "quick" verification will be run, just deserializing metadata
-     * @param extendedVerify to validate the values in the sstables
+     * Checks that the SSTable to import has complete SAI components for every SAI index of the table.
+     * <p>
+     * This works from the descriptor alone, without opening the SSTable or caching anything in the index group, as
+     * the SSTable isn't part of the table yet.
      */
-    private void verifySSTableForImport(Descriptor descriptor, Set<Component> components, boolean verifyTokens, boolean verifySSTables, boolean extendedVerify)
+    private void checkSAIComponentsComplete(Descriptor descriptor, StorageAttachedIndexGroup group)
+    {
+        Set<IndexContext> contexts = indexContexts(group);
+        IndexDescriptor indexDescriptor = IndexDescriptor.load(descriptor, cfs.metadata(), contexts);
+        if (!indexDescriptor.perSSTableComponents().isComplete())
+            throw new IllegalStateException(String.format("Missing SAI index to import for SSTable %s on %s.%s",
+                                                          descriptor,
+                                                          cfs.getKeyspaceName(),
+                                                          cfs.getTableName()));
+
+        for (IndexContext context : contexts)
+        {
+            if (!indexDescriptor.perIndexComponents(context).isComplete())
+                throw new IllegalStateException(String.format("Missing SAI index to import for index %s on %s.%s",
+                                                              context.getIndexName(),
+                                                              cfs.getKeyspaceName(),
+                                                              cfs.getTableName()));
+        }
+    }
+
+    private void verifySSTableForImport(Descriptor descriptor, Set<Component> components, Options options)
     {
         SSTableReader reader = null;
         try
         {
-            reader = SSTableReader.open(cfs, descriptor, components, cfs.metadata);
+            reader = SSTableReader.openForBatch(cfs, descriptor, components, cfs.metadata);
             IVerifier.Options verifierOptions = IVerifier.options()
-                                                         .extendedVerification(extendedVerify)
-                                                         .checkOwnsTokens(verifyTokens)
-                                                         .quick(!verifySSTables)
+                                                         .extendedVerification(options.extendedVerify)
+                                                         .checkOwnsTokens(options.verifyTokens)
+                                                         .quick(!options.verifySSTables)
+                                                         .verifyAttachedIndexes(false)
                                                          .invokeDiskFailurePolicy(false)
                                                          .mutateRepairStatus(false).build();
 
@@ -571,6 +586,7 @@ public class SSTableImporter
             {
                 verifier.verify();
             }
+            verifyAttachedIndexes(reader, options.validateIndexChecksum);
         }
         catch (Throwable t)
         {
@@ -580,28 +596,114 @@ public class SSTableImporter
         {
             if (reader != null)
                 reader.selfRef().release();
+            invalidateFileSystemCache(descriptor, components);
         }
     }
 
     /**
+     * Throws an exception if the files of a storage-attached index are damaged, or if missing ones can't be built, and
+     * changes none of them. Missing ones are built when the sstable is in the data directory.
+     */
+    private void verifyAttachedIndexes(SSTableReader reader, boolean validateChecksum) throws CorruptIndexException
+    {
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+        if (group == null)
+            return;
+
+        Set<IndexContext> contexts = indexContexts(group);
+        if (contexts.isEmpty())
+            return;
+
+        IndexDescriptor descriptor = IndexDescriptor.load(reader, contexts, () -> StorageAttachedIndexGroup.versionForNewSSTables(cfs));
+        IndexComponents.ForRead perSSTable = descriptor.perSSTableComponents();
+        if (perSSTable.isComplete())
+        {
+            if (perSSTable.isEmpty())
+                throw new CorruptIndexException("Missing SAI components of all indexes", reader.getFilename());
+            verifyComponents(perSSTable, validateChecksum);
+        }
+
+        for (IndexContext context : contexts)
+        {
+            IndexComponents.ForRead perIndex = descriptor.perIndexComponents(context);
+            if (perSSTable.isComplete() && perIndex.isComplete())
+                verifyComponents(perIndex, validateChecksum);
+            else if (!descriptor.versionForNewComponents().canWrite(context))
+                throw new IllegalStateException(String.format("SSTable %s has SAI components of version %s, in which the index %s can't be built",
+                                                              reader.getFilename(), descriptor.versionForNewComponents(), context.getIndexName()));
+        }
+    }
+
+    private static void verifyComponents(IndexComponents.ForRead components, boolean validateChecksum) throws CorruptIndexException
+    {
+        if (components.isEmpty())
+            return;
+
+        if (!components.isValid(validateChecksum))
+            throw new CorruptIndexException("Damaged SAI components of " + (components.context() == null ? "all indexes" : "index " + components.context().getIndexName()),
+                                            components.descriptor().toString());
+
+        // Opening an index always checks the metadata checksum.
+        if (!validateChecksum)
+            components.onDiskFormat().validateIndexComponent(components.get(components.metadataComponent()), true);
+    }
+
+    /**
+     * Forgets files at the source path. The tidier of a reader leaves out custom components, such as those of SAI, and
+     * files that have been moved already.
+     */
+    private static void invalidateFileSystemCache(Descriptor descriptor, Set<Component> components)
+    {
+        for (Component component : components)
+            StorageProvider.instance.invalidateFileSystemCache(descriptor.fileFor(component));
+    }
+
+    /**
      * Depending on the options passed in, this might reset level on the sstable to 0 and/or remove the repair information
-     * from the sstable
+     * and the commit log intervals from the sstable
      */
     private void maybeMutateMetadata(Descriptor descriptor, Options options) throws IOException
     {
-        if (descriptor.fileFor(Components.STATS).exists())
+        if ((!options.copyData || options.resetLevel || options.clearRepaired) && descriptor.fileFor(Components.STATS).exists())
         {
-            if (options.resetLevel)
-            {
-                descriptor.getMetadataSerializer().mutateLevel(descriptor, 0);
-            }
-            if (options.clearRepaired)
-            {
-                descriptor.getMetadataSerializer().mutateRepairMetadata(descriptor, ActiveRepairService.UNREPAIRED_SSTABLE,
-                                                                        null,
-                                                                        false);
-            }
+            descriptor.getMetadataSerializer().mutate(descriptor, "the state of an imported sstable", stats -> {
+                // SSTable.copy and SSTable.hardlink clear the intervals in the copy.
+                if (!options.copyData)
+                    stats = stats.clearCommitLogIntervals();
+                if (options.resetLevel)
+                    stats = stats.mutateLevel(0);
+                if (options.clearRepaired)
+                    stats = stats.mutateRepairedMetadata(ActiveRepairService.UNREPAIRED_SSTABLE, null, false);
+                return stats;
+            });
         }
+    }
+
+    /**
+     * Changes the files of a copy before its data file is there, so that a crash doesn't leave it with the metadata of
+     * the source.
+     */
+    private void prepareCopy(Descriptor descriptor, boolean skipIndexes, Options options)
+    {
+        try
+        {
+            if (skipIndexes && descriptor.fileFor(Components.TOC).exists())
+            {
+                Set<Component> toc = TOCComponent.loadTOC(descriptor, false);
+                if (toc.removeIf(SSTableImporter::isIndexComponent))
+                    TOCComponent.rewriteTOC(descriptor, toc);
+            }
+            maybeMutateMetadata(descriptor, options);
+        }
+        catch (IOException | FSWriteError e)
+        {
+            throw new RuntimeException("Failed to change the metadata of " + descriptor, e);
+        }
+    }
+
+    private static boolean isIndexComponent(Component component)
+    {
+        return component.name.startsWith(Version.SAI_DESCRIPTOR);
     }
 
     public static class Options

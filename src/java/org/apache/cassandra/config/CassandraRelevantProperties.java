@@ -865,10 +865,9 @@ public enum CassandraRelevantProperties
     SAI_HNSW_VECTOR_CACHE_BYTES("cassandra.sai.vector_search.vector_cache_bytes", String.valueOf(4 * 1024 * 1024)),
 
     /**
-     * If true, a non-initial SAI index build that is stopped always fails by throwing
-     * {@link org.apache.cassandra.db.compaction.CompactionInterruptedException}, instead of possibly returning
-     * normally as if it had completed. Set by processes that rely on a stopped index build failing in order to retry it,
-     * such as CNDB compactors.
+     * Not read: a stopped SAI index build always fails by throwing
+     * {@link org.apache.cassandra.db.compaction.CompactionInterruptedException}. Processes that set it, such as CNDB
+     * compactors, get that behaviour without it.
      */
     SAI_INDEX_BUILD_FAIL_ON_STOP("cassandra.sai.index_build.fail_on_stop", "false"),
 
@@ -1018,6 +1017,15 @@ public enum CassandraRelevantProperties
 
     /** Whether to validate terms that will be SAI indexed at the coordinator */
     SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR("cassandra.sai.validate_max_term_size_at_coordinator"),
+
+    /**
+     * Whether a partial SAI index build (one that doesn't rebuild every index of the table, e.g. the initial build of an
+     * index created on an existing table, or the build of the indexes missing on streamed or imported SSTables)
+     * validates the checksums of the complete per-SSTable components it would otherwise reuse, and if they fail,
+     * rewrites them and rebuilds every index of the SSTable, as Apache Cassandra does (CASSANDRA-18490). On by
+     * default; it reads all the per-SSTable components of every SSTable built.
+     */
+    SAI_VALIDATE_PER_SSTABLE_CHECKSUM_ON_PARTIAL_BUILD("cassandra.sai.validate_per_sstable_checksum_on_partial_build", "true"),
 
     /** Whether to validate terms that will be SAI indexed at the coordinator */
     SAI_VALIDATE_TERMS_AT_COORDINATOR("cassandra.sai.validate_terms_at_coordinator", "true"),
@@ -1242,11 +1250,62 @@ public enum CassandraRelevantProperties
     TEST_CASSANDRA_SKIP_SYNC("cassandra.skip_sync"),
     TEST_CASSANDRA_SUITENAME("suitename", "suitename_IS_UNDEFINED"),
     TEST_CASSANDRA_TESTTAG("cassandra.testtag", "cassandra.testtag_IS_UNDEFINED"),
+    TEST_COMPACTION_BURN_CHECKPOINT("cassandra.test.compaction_burn_checkpoint", "build/test/logs/burn-checkpoint.tsv"),
+    TEST_COMPACTION_BURN_MINUTES("cassandra.test.compaction_burn_minutes", "0"),
+    TEST_COMPACTION_BURN_SCALE("cassandra.test.compaction_burn_scale"),
+    TEST_COMPACTION_BURN_TARGET_ROWS("cassandra.test.compaction_burn_target_rows", "0"),
     TEST_COMPRESSION("cassandra.test.compression"),
     TEST_COMPRESSION_ALGO("cassandra.test.compression.algo", "lz4"),
     /** Directory with the DataStax 4.0 dtest jar that upgrade tests run their 4.0 nodes from. */
     TEST_DATASTAX_40_DTEST_JAR_DIR("cassandra.test.datastax_40_dtest_jar_dir"),
     TEST_DEBUG_REF_COUNT("cassandra.debugrefcount"),
+    /**
+     * Scale knobs for the cursor-vs-iterator differential compaction suite. The bigvolume and
+     * largepartition defaults reproduce their documented test/burn scale (40M rows / 20 sstables;
+     * a ~2.4GiB merged partition) -- override down for a quick local check.
+     */
+    TEST_DIFFERENTIAL_BIGVOLUME_PARTITIONS("cassandra.test.differential.bigvolume.partitions", "20000"),
+    TEST_DIFFERENTIAL_BIGVOLUME_ROUNDS("cassandra.test.differential.bigvolume.rounds", "20"),
+    TEST_DIFFERENTIAL_BIGVOLUME_ROWS_PER_ROUND("cassandra.test.differential.bigvolume.rows_per_round", "100"),
+    TEST_DIFFERENTIAL_BIGVOLUME_VALUE_PADDING("cassandra.test.differential.bigvolume.value_padding", "200"),
+    /**
+     * How many one-byte padding steps each block-boundary sweep in EdgeCaseDifferentialCompactionTest
+     * walks. It must exceed the serialization overhead of a row, plus one range tombstone marker for the
+     * marker sweep. If the steps do not cross the index block boundary, both sweeps fail and name this property.
+     */
+    TEST_DIFFERENTIAL_BLOCK_BOUNDARY_SWEEP("cassandra.test.differential.block_boundary.sweep", "160"),
+    /** Number of generated examples the randomized differential soak runs; must be > 0. */
+    TEST_DIFFERENTIAL_EXAMPLES("cassandra.test.differential.examples"),
+    /**
+     * Preserves a failed differential comparison's captured sstables for post-mortem instead of deleting
+     * them. Off by default: the burn scenarios' captures are multi-GB and would fill a CI disk.
+     */
+    TEST_DIFFERENTIAL_KEEP_SCRATCH_ON_FAILURE("cassandra.test.differential.keep_scratch_on_failure", "false"),
+    TEST_DIFFERENTIAL_LARGEPARTITION_CK_STRIDE("cassandra.test.differential.largepartition.ck_stride"),
+    TEST_DIFFERENTIAL_LARGEPARTITION_ROWS_PER_SSTABLE("cassandra.test.differential.largepartition.rows_per_sstable", "1100000"),
+    TEST_DIFFERENTIAL_LARGEPARTITION_SSTABLES("cassandra.test.differential.largepartition.sstables", "8"),
+    TEST_DIFFERENTIAL_LARGEPARTITION_VALUE_PADDING("cassandra.test.differential.largepartition.value_padding", "240"),
+    /** Seed for the randomized differential soak; defaults to the wall clock, logged per example. */
+    TEST_DIFFERENTIAL_SEED("cassandra.test.differential.seed"),
+    /**
+     * Reads the rows of each captured output back through single-row slices, so the test uses the row
+     * index for lookups and does not only compare bytes. On by default. Scale mode skips it.
+     */
+    TEST_DIFFERENTIAL_SLICE_READBACK("cassandra.test.differential.slice_readback", "true"),
+    /**
+     * The maximum number of rows of one partition that the slice read-back reads, split between the first
+     * and the last rows. The default is above the row count of the widest scenario.
+     */
+    TEST_DIFFERENTIAL_SLICE_READBACK_MAX_ROWS("cassandra.test.differential.slice_readback.max_rows", "5000"),
+    /**
+     * Upper bound of the rows that the randomized soak writes into each wide partition per round. Each
+     * example draws a value between a quarter of this bound (at least 2) and the bound. Zero writes no
+     * wide partition rows, and the soak then fails its row index assertion.
+     */
+    TEST_DIFFERENTIAL_WIDE_PARTITION_ROWS_PER_ROUND("cassandra.test.differential.wide_partition_rows_per_round", "120"),
+    /** Column counts for the pathological wide-table differential test. */
+    TEST_DIFFERENTIAL_WIDE_REGULARS("cassandra.test.differential.wide.regulars", "1800"),
+    TEST_DIFFERENTIAL_WIDE_STATICS("cassandra.test.differential.wide.statics", "200"),
     TEST_DRIVER_CONNECTION_TIMEOUT_MS("cassandra.test.driver.connection_timeout_ms", "5000"),
     TEST_DRIVER_READ_TIMEOUT_MS("cassandra.test.driver.read_timeout_ms", "12000"),
     TEST_ENCRYPTION("cassandra.test.encryption", "false"),

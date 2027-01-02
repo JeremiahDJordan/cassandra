@@ -24,12 +24,17 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
+import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -44,6 +49,7 @@ import org.apache.cassandra.db.CellSourceIdentifier;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.slf4j.Logger;
@@ -61,10 +67,14 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.OptimizerOptions;
@@ -75,10 +85,13 @@ import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.BaseRowIterator;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.db.rows.UnfilteredSource;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -90,6 +103,7 @@ import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeTermIterator;
+import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
@@ -97,14 +111,18 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RowWithSource;
 import org.apache.cassandra.index.sai.utils.RangeUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.InsertionOrderedNavigableSet;
 import org.apache.cassandra.utils.MergeIterator;
+import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.Throwables;
 
@@ -121,13 +139,14 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                                                                      ". Select version " + Version.BM25_EARLIEST + " or " +
                                                                      "later, flush the table and run nodetool " +
                                                                      "upgradesstables -a.";
-    public static final String SCORED_ORDERING_NEEDS_ROW_AWARE_INDEXES = "Ordering by %s needs SAI indexes that map terms " +
-                                                                         "to rows, but the table, or a memtable or sstable " +
-                                                                         "index of an index the query uses, has the " +
-                                                                         "partition-aware version aa. Select SAI version " +
-                                                                         "%s or later, flush the table and run nodetool " +
-                                                                         "upgradesstables -a.";
+    public static final String ORDERING_NEEDS_ROW_AWARE_INDEXES = "Ordering by %s needs SAI indexes that map terms " +
+                                                                  "to rows, but the table, or a memtable or sstable " +
+                                                                  "index of an index the query uses, has the " +
+                                                                  "partition-aware version aa. Select SAI version " +
+                                                                  "%s or later, flush the table and run nodetool " +
+                                                                  "upgradesstables -a.";
     private static final Logger logger = LoggerFactory.getLogger(QueryController.class);
+    private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
 
     /** The heap a filter-then-sort holds per key with short values and a few overlapping indexes. */
     private static final int FILTER_THEN_SORT_BYTES_PER_KEY = 1024;
@@ -187,6 +206,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     private final Map<IndexContext, QueryView> queryViews = new HashMap<>();
 
+    /** The answers of {@link #isInRanges} for a query of several ranges, which asks again for each expression. */
+    private final Map<SSTableReader, Boolean> sstablesInRanges = new IdentityHashMap<>();
+
     static
     {
         logger.info(String.format("Query plan optimization is %s (level = %d)",
@@ -221,7 +243,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (orderer != null && (orderer.isANN() || orderer.isBM25()) && !indexFeatureSet.isRowAware() && cfs.metadata().hasClustering())
         {
             Version required = orderer.isBM25() ? Version.BM25_EARLIEST : Version.JVECTOR_EARLIEST;
-            throw new FeatureNeedsIndexRebuildException(String.format(SCORED_ORDERING_NEEDS_ROW_AWARE_INDEXES, orderer.getIndexName(), required));
+            throw new FeatureNeedsIndexRebuildException(String.format(ORDERING_NEEDS_ROW_AWARE_INDEXES, orderer.getIndexName(), required));
         }
         this.ranges = dataRanges(command);
         this.mergeRange = merge(ranges);
@@ -229,10 +251,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         this.keyFactory = PrimaryKey.factory(cfs.metadata().comparator, indexFeatureSet);
         this.firstPrimaryKey = keyFactory.createTokenOnly(mergeRange.left.getToken());
         this.nextClusterings = new InsertionOrderedNavigableSet<>(cfs.metadata().comparator);
-        var tableMetrics = new Plan.TableMetrics(estimateTotalAvailableRows(ranges),
+        List<SSTableReader> sstables = new ArrayList<>();
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+        {
+            if (isInRanges(sstable))
+                sstables.add(sstable);
+        }
+        var tableMetrics = new Plan.TableMetrics(estimateTotalAvailableRows(sstables),
                                                  avgCellsPerRow(),
                                                  avgRowSizeInBytes(),
-                                                 cfs.getLiveSSTables().size());
+                                                 sstables.size());
         this.planFactory = new Plan.Factory(cfs.metadata.keyspace, tableMetrics, this, command.rowFilter().indexHints);
         this.optimizerOptions = command.rowFilter().optimizerOptions;
     }
@@ -284,6 +312,34 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
+     * @return whether an SSTable can have rows of a token range that this node is asked for, by its first and last token
+     */
+    private boolean isInRanges(SSTableReader sstable)
+    {
+        return ranges.size() == 1 ? intersectsRanges(sstable) : sstablesInRanges.computeIfAbsent(sstable, this::intersectsRanges);
+    }
+
+    private boolean intersectsRanges(SSTableReader sstable)
+    {
+        Token first = sstable.first.getToken();
+        Token last = sstable.last.getToken();
+        ReplicatedRanges replicatedRanges = command instanceof PartitionRangeReadCommand
+                                            ? ((PartitionRangeReadCommand) command).replicatedRanges()
+                                            : null;
+        if (replicatedRanges != null && !replicatedRanges.intersects(first, last))
+            return false;
+
+        Token.KeyBound minKeyBound = first.minKeyBound();
+        Token.KeyBound maxKeyBound = last.maxKeyBound();
+        for (DataRange range : ranges)
+        {
+            if (RangeUtil.intersects(minKeyBound, maxKeyBound, range.keyRange()))
+                return true;
+        }
+        return false;
+    }
+
+    /**
      * @return indexed {@code ColumnContext} if index is found; otherwise return non-indexed {@code ColumnContext}.
      */
     public IndexContext getContext(RowFilter.Expression expression)
@@ -306,12 +362,27 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     /**
      * Determines the {@link IndexTarget.Type} for the expression. In this case we are only interested in map types and
-     * the operator being used in the expression.
+     * the operator being used in the expression, and in the operators on the elements of frozen collections.
      */
     public static IndexTarget.Type determineIndexTargetType(RowFilter.Expression expression)
     {
         AbstractType<?> type  = expression.column().type;
         IndexTarget.Type indexTargetType = IndexTarget.Type.SIMPLE;
+        if (TypeUtil.isFrozenCollection(type))
+        {
+            // evaluated on the keys or values of the frozen value, as on those of a non-frozen collection
+            switch (expression.operator())
+            {
+                case CONTAINS:
+                case NOT_CONTAINS:
+                    return IndexTarget.Type.VALUES;
+                case CONTAINS_KEY:
+                case NOT_CONTAINS_KEY:
+                    return IndexTarget.Type.KEYS;
+                default:
+                    return indexTargetType;
+            }
+        }
         if (type.isCollection() && type.isMultiCell())
         {
             CollectionType<?> collection = ((CollectionType<?>) type);
@@ -568,7 +639,19 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (orderer == null || whereKeysPlan == planFactory.everything)
             return plan;
 
-        switch (optimizerOptions.hybridSortOrder())
+        // A vector in the partition key of a table with clustering columns that has static columns, or had them when an
+        // sstable was written, is indexed under the key of the partition's static row, the keys of its rows, or both (an
+        // index flushed by an earlier release has one or the other), so sorting the keys of the predicate can miss the
+        // partition. The ordered scan finds any of its keys, and each gives the partition, but a selective predicate can
+        // make it read many more partitions.
+        boolean forceSortThenFilter = orderer.context.getDefinition().isPartitionKey()
+                                      && cfs.metadata().hasClustering()
+                                      && (cfs.metadata().hasStaticColumns() || hasDroppedStaticColumns());
+        OptimizerOptions.HybridSortOrder hybridSortOrder = forceSortThenFilter
+                                                           ? OptimizerOptions.HybridSortOrder.SORT_THEN_FILTER
+                                                           : optimizerOptions.hybridSortOrder();
+
+        switch (hybridSortOrder)
         {
             case SORT_THEN_FILTER:
             {
@@ -578,13 +661,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     return plan; // already sort-then-filter; nothing to do
                 Plan.KeysSort keysSort = keySorts.get(0);
                 Plan.RowsIteration overridden = (Plan.RowsIteration) plan.removeRestriction(keysSort.id);
-                Tracing.logAndTrace(logger, "sai_hybrid_sort_order=sort_then_filter: forcing sort-then-filter, replacing filter-then-sort plan");
+                Tracing.logAndTrace(logger, forceSortThenFilter
+                                            ? "ordering by a vector in the partition key of a table with current or dropped static columns: forcing sort-then-filter, replacing filter-then-sort plan"
+                                            : "sai_hybrid_sort_order=sort_then_filter: forcing sort-then-filter, replacing filter-then-sort plan");
                 return overridden;
             }
             case FILTER_THEN_SORT:
             {
                 // Replace the ordered scan (a ScoredIndexScan for ANN/BM25, or an ordered IndexScan for generic
-                // ORDER BY) with a KeysSort wrapping the WHERE-clause plan.
+                // ORDER BY) with a KeysSort wrapping the WHERE-clause plan, with as many clauses as the optimized
+                // plan may intersect.
                 Plan.Leaf orderedScan = null;
                 for (Plan.Leaf leaf : plan.nodesOfType(Plan.Leaf.class))
                 {
@@ -596,7 +682,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 }
                 if (orderedScan == null)
                     return plan; // already filter-then-sort; nothing to do
-                Plan.KeysSort keysSort = planFactory.sortForced(whereKeysPlan, orderer);
+                Plan.KeysIteration whereKeys = whereKeysPlan.limitIntersectedClauses(optimizerOptions.intersectionClauseLimit());
+                Plan.KeysSort keysSort = planFactory.sortForced(whereKeys, orderer);
                 Plan.RowsIteration overridden = (Plan.RowsIteration) plan.replaceNode(orderedScan.id, keysSort);
                 Tracing.logAndTrace(logger, "sai_hybrid_sort_order=filter_then_sort: forcing filter-then-sort, replacing sort-then-filter plan");
                 return overridden;
@@ -604,6 +691,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             default:
                 return plan;
         }
+    }
+
+    private boolean hasDroppedStaticColumns()
+    {
+        for (DroppedColumn dropped : cfs.metadata().droppedColumns.values())
+        {
+            if (dropped.column.isStatic())
+                return true;
+        }
+        return false;
     }
 
     private static boolean isOrderedScan(Plan.Leaf leaf)
@@ -636,7 +733,25 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private KeyRangeIterator buildIterator(Expression predicate)
     {
         QueryView view = getQueryView(predicate.context);
-        return KeyRangeTermIterator.build(predicate, view, mergeRange, queryContext, false);
+        KeyRangeIterator iterator = KeyRangeTermIterator.build(predicate, view, mergeRange, queryContext, false);
+
+        // The indexes written before map entries, frozen values and varints were indexed in canonical form hold them as
+        // they were written, so they are also searched for the predicate's values as written (see
+        // Expression#withUncanonicalizedBounds).
+        Expression uncanonicalized = predicate.withUncanonicalizedBounds();
+        if (uncanonicalized == null)
+            return iterator;
+
+        try
+        {
+            KeyRangeIterator uncanonicalizedIterator = KeyRangeTermIterator.build(uncanonicalized, view, mergeRange, queryContext, false);
+            return KeyRangeUnionIterator.build(List.of(iterator, uncanonicalizedIterator));
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(iterator);
+            throw t;
+        }
     }
 
     /**
@@ -646,8 +761,52 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     QueryView getQueryView(IndexContext context) throws QueryView.Builder.MissingIndexException
     {
-        return queryViews.computeIfAbsent(context,
-                                          c -> new QueryView.Builder(c, mergeRange).build());
+        QueryView view = queryViews.get(context);
+        while (view == null)
+        {
+            QueryView taken = new QueryView.Builder(context, mergeRange, this::isInRanges).build();
+            try
+            {
+                if (isUsable(taken, context))
+                    view = taken;
+            }
+            finally
+            {
+                if (view == null)
+                    taken.close();
+            }
+
+            if (view == null)
+                queryContext.checkpoint();
+        }
+        queryViews.put(context, view);
+        return view;
+    }
+
+    /**
+     * A full rebuild makes the index non-queryable, takes sstables out of its view, and publishes other views until it
+     * ends, so a view that lacks them is either refused or not the current one anymore.
+     *
+     * @return false if the query has to take another view, because this isn't the current one anymore
+     */
+    private boolean isUsable(QueryView view, IndexContext context)
+    {
+        for (Index index : command.indexQueryPlan().getIndexes())
+        {
+            if (((StorageAttachedIndex) index).getIndexContext() != context)
+                continue;
+
+            if (!cfs.indexManager.isIndexQueryable(index))
+            {
+                // A dropped index leaves the index manager before it becomes non-queryable
+                if (cfs.indexManager.getIndexByName(context.getIndexName()) != index)
+                    throw new QueryView.Builder.MissingIndexException(context, true);
+                cfs.indexManager.checkQueryability(index);
+            }
+            return view.saiView == context.getView();
+        }
+        // The planner also estimates the selectivity of indexes that the query doesn't use
+        return true;
     }
 
     private float avgCellsPerRow()
@@ -724,7 +883,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * If the column type is truncatable, e.g., BigInteger or BigDecimal,
      * then it returns a full index scan, since the ranges might result
      * in false negatives when a truncated value is equivalent to
-     * the value to exclude.
+     * the value to exclude. So is an inet inequality, whose two ranges overlap in the order of the index
+     * terms (see {@link Expression#searchedRanges()}). A map entry inequality is planned as an index scan of
+     * all the keys, like NOT CONTAINS. An inequality on a frozen value searched
+     * in an index before {@link Version#DB} is planned as a full index scan too
+     * (see {@link #searchesByteOrderedTermsBeforeDB}). So is an analyzed inequality, which an index without
+     * analyzer can't search.
      * @param predicate Inequality expression with indexContext
      * @return A plan on the index, which can also result false positives.
      */
@@ -732,7 +896,20 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         assert predicate.getOp()== Expression.Op.NOT_EQ : "Only inequality predicate is expected";
 
-        if (TypeUtil.supportsRounding(predicate.validator))
+        // A map entry inequality, m[k] != v, is satisfied by the rows whose map doesn't have the entry, including the
+        // rows whose map has no entry at all, which no range of entries can find. So, like NOT CONTAINS, it is
+        // served by all the keys of the index, which post-filtering then checks (see IndexContext#getNonEqIterator
+        // and IndexContext#canSubtractMatches).
+        if (predicate.context.isNonFrozenCollection())
+        {
+            long matchingRowCount = Math.min(estimateMatchingRowCount(predicate), planFactory.tableMetrics.rows);
+            return planFactory.indexScan(predicate, matchingRowCount);
+        }
+
+        if (predicate.unindexed != null
+            || TypeUtil.supportsRounding(predicate.validator)
+            || TypeUtil.isInetAddress(predicate.validator)
+            || searchesByteOrderedTermsBeforeDB(predicate))
             return planFactory.fullIndexScan(predicate.context);
         else
         {
@@ -740,6 +917,27 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             Plan.KeysIteration right = buildHalfRangeFromInequality(predicate, Operator.GT);
             return planFactory.union(new ArrayList<>(Arrays.asList(left, right)), true);
         }
+    }
+
+    /**
+     * Before {@link Version#DB}, the terms of an index on a frozen value (tuple, UDT, frozen collection) are ordered by
+     * their serialized bytes, and a range search keeps the terms that satisfy the range in the type's order. The two
+     * half ranges of an inequality then lose the terms that sort differently by their bytes than by their type (a
+     * negative number, a decimal with another scale), so the whole index is scanned instead and post-filtering does the
+     * rest.
+     */
+    private boolean searchesByteOrderedTermsBeforeDB(Expression predicate)
+    {
+        if (!TypeUtil.isFrozen(predicate.validator))
+            return false;
+        if (!predicate.context.version().onOrAfter(Version.DB))
+            return true;
+        for (SSTableIndex index : getQueryView(predicate.context).sstableIndexes)
+        {
+            if (!index.getVersion().onOrAfter(Version.DB))
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -779,6 +977,20 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     builder.add(buildIndexScanPlan(expression));
             }
         }
+    }
+
+    /**
+     * @return {@code true} if the given expression can be served by an index scan, which requires an index that isn't
+     * excluded by the user-provided hints, {@code false} otherwise
+     */
+    boolean isIndexScanned(Expression expression)
+    {
+        return isIndexScanned(expression.context);
+    }
+
+    boolean isIndexScanned(IndexContext context)
+    {
+        return context.isIndexed() && !command.rowFilter().indexHints.excludes(context.getIndexName());
     }
 
     @Override
@@ -831,6 +1043,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                       ? maxFilterThenSortKeys()
                       : 0;
             primaryKeys = materializeKeys(source, maxKeys);
+            if (primaryKeys != null)
+                primaryKeys = expandPartitionKeys(primaryKeys, maxKeys);
             if (primaryKeys != null && !primaryKeys.isEmpty())
             {
                 var result = getTopKRows(primaryKeys, softLimit);
@@ -932,23 +1146,144 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return getTopKRows(restriction == null ? null : restriction.predicate, scanSoftLimit);
     }
 
+    /**
+     * The ordering indexes need a key per row, but a key without a clustering (of a static row, from an index on a
+     * static or partition key column) stands for its whole partition. This replaces the keys of every partition with
+     * such a key by the keys of its rows that the command selects and that have a value for the ordered column in the
+     * ordering index's memtables and sstables. The keys of a partition are adjacent, since they are sorted by partition
+     * first. The rows count against the cap on the keys of a filter-then-sort: this stops reading them and returns null
+     * as soon as there are more than {@code maxKeys} keys, if it is positive.
+     */
+    @Nullable
+    private List<PrimaryKey> expandPartitionKeys(List<PrimaryKey> keys, int maxKeys)
+    {
+        TableMetadata table = cfs.metadata();
+        ColumnMetadata orderedColumn = orderer.context.getDefinition();
+        // Only row-aware keys of the static rows of a table with clustering columns lack a clustering, and only an
+        // index on a static column or a partition key component gives them. (An index on a static column orders static
+        // rows, so their keys are the ones it needs.)
+        if (table.clusteringColumns().isEmpty()
+            || !table.hasStaticColumns()
+            || orderedColumn.isStatic()
+            || !command.rowFilter().hasPartitionLevelExpression())
+            return keys;
+
+        List<PrimaryKey> expanded = null;
+        ColumnFilter columnFilter = null;
+        int start = 0;
+        while (start < keys.size())
+        {
+            DecoratedKey partitionKey = keys.get(start).partitionKey();
+            boolean wholePartition = false;
+            int end = start;
+            while (end < keys.size() && keys.get(end).partitionKey().equals(partitionKey))
+            {
+                queryContext.checkpointPeriodically(end);
+                wholePartition |= !keys.get(end++).hasClustering();
+            }
+
+            // the row-aware indexes of a table whose version isn't row-aware any more: its keys can't tell the rows apart
+            if (wholePartition && !indexFeatureSet.isRowAware())
+                throw new FeatureNeedsIndexRebuildException(String.format(ORDERING_NEEDS_ROW_AWARE_INDEXES, orderer.getIndexName(), Version.ROW_AWARE_EARLIEST));
+
+            if (wholePartition && expanded == null)
+            {
+                expanded = new ArrayList<>(keys.subList(0, start));
+                // every row has a value for a primary key column, which no cell holds
+                columnFilter = orderedColumn.isPrimaryKeyColumn()
+                               ? ColumnFilter.all(table)
+                               : ColumnFilter.selection(RegularAndStaticColumns.of(orderedColumn));
+            }
+
+            if (wholePartition)
+            {
+                if (!addRowKeys(partitionKey, orderedColumn, columnFilter, expanded, maxKeys))
+                    return null;
+            }
+            else if (expanded != null)
+                expanded.addAll(keys.subList(start, end));
+            if (expanded != null && maxKeys > 0 && expanded.size() > maxKeys)
+                return null;
+            start = end;
+        }
+        return expanded == null ? keys : expanded;
+    }
+
+    /**
+     * Adds the keys of the rows of the partition to {@code keys}, unless that makes more than {@code maxKeys} keys (if
+     * it is positive).
+     *
+     * @return whether the keys were added
+     */
+    private boolean addRowKeys(DecoratedKey partitionKey, ColumnMetadata orderedColumn, ColumnFilter columnFilter, List<PrimaryKey> keys, int maxKeys)
+    {
+        QueryView view = getOrderingQueryView();
+        NavigableSet<Clustering<?>> clusterings = new TreeSet<>(cfs.metadata().comparator);
+        int maxClusterings = maxKeys > 0 ? maxKeys - keys.size() : Integer.MAX_VALUE;
+        Slices slices = command.clusteringIndexFilter(partitionKey).getSlices(cfs.metadata());
+        for (Memtable memtable : view.viewFragment.memtables)
+            if (!addClusterings(memtable, partitionKey, slices, orderedColumn, columnFilter, clusterings, maxClusterings, queryContext))
+                return false;
+        for (SSTableReader sstable : view.viewFragment.sstables)
+            if (!addClusterings(sstable, partitionKey, slices, orderedColumn, columnFilter, clusterings, maxClusterings, queryContext))
+                return false;
+
+        for (Clustering<?> clustering : clusterings)
+            keys.add(primaryKeyFactory().create(partitionKey, clustering));
+        return true;
+    }
+
+    /**
+     * @return false if this made more than {@code maxClusterings} clusterings
+     */
+    private static boolean addClusterings(UnfilteredSource source,
+                                          DecoratedKey partitionKey,
+                                          Slices slices,
+                                          ColumnMetadata orderedColumn,
+                                          ColumnFilter columnFilter,
+                                          NavigableSet<Clustering<?>> clusterings,
+                                          int maxClusterings,
+                                          QueryContext queryContext)
+    {
+        queryContext.checkpoint();
+        try (UnfilteredRowIterator rows = source.rowIterator(partitionKey, slices, columnFilter, false, SSTableReadsListener.NOOP_LISTENER))
+        {
+            // a memtable returns null for a partition it doesn't have
+            while (rows != null && rows.hasNext())
+            {
+                // reading a wide partition can take a while, so stop if the query timed out or was aborted
+                queryContext.checkpoint();
+                Unfiltered unfiltered = rows.next();
+                if (!unfiltered.isRow())
+                    continue;
+                // Rows without a value for the ordered column in this source can't be ordered by it from this source.
+                Row row = (Row) unfiltered;
+                if ((orderedColumn.isPrimaryKeyColumn() || row.getCell(orderedColumn) != null)
+                    && clusterings.add(row.clustering()) && clusterings.size() > maxClusterings)
+                    return false;
+            }
+        }
+        return true;
+    }
+
     private CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(List<PrimaryKey> sourceKeys, int softLimit)
     {
         Tracing.logAndTrace(logger, "SAI predicates produced {} keys", sourceKeys.size());
 
+        List<PrimaryKey> keys = orderer.context.getDefinition().isStatic() ? toStaticRowKeys(sourceKeys) : sourceKeys;
         MemtableSearcher memtableSearcher = index -> List.of(index.orderResultsBy(queryContext,
-                                                                                  sourceKeys,
+                                                                                  keys,
                                                                                   orderer,
                                                                                   softLimit));
         SSTableSearcher ssTableSearcher = (index, totalRows) -> index.orderResultsBy(queryContext,
-                                                                                     sourceKeys,
+                                                                                     keys,
                                                                                      orderer,
                                                                                      softLimit,
                                                                                      totalRows);
         return searchTopKRows(memtableSearcher, ssTableSearcher);
     }
 
-    private QueryView getOrderingQueryView()
+    QueryView getOrderingQueryView()
     {
         try
         {
@@ -956,7 +1291,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
         catch (QueryView.Builder.MissingIndexException e)
         {
-            if (orderer.context.isDropped())
+            if (e.isDropped)
                 throw invalidRequest(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
             else
                 throw new IllegalStateException("Index not found but hasn't been dropped", e);
@@ -981,6 +1316,29 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         return new FeatureNeedsIndexRebuildException(String.format(INDEX_VERSION_DOES_NOT_SUPPORT_BM25,
                                                                    orderer.context.getIndexName()));
+    }
+
+    /**
+     * An index on a static column only has the static rows, so it looks up the keys of the static rows of the
+     * partitions of the given sorted keys, without duplicates. The bounds of its sstable segments are static row keys
+     * too.
+     */
+    private List<PrimaryKey> toStaticRowKeys(List<PrimaryKey> keys)
+    {
+        List<PrimaryKey> staticKeys = new ArrayList<>(keys.size());
+        PrimaryKey last = null;
+        for (int i = 0; i < keys.size(); i++)
+        {
+            queryContext.checkpointPeriodically(i);
+            PrimaryKey key = keys.get(i);
+            // the keys of a partition are consecutive
+            if (last == null || !last.partitionKey().equals(key.partitionKey()))
+            {
+                last = key.forStaticRow();
+                staticKeys.add(last);
+            }
+        }
+        return staticKeys;
     }
 
     private CloseableIterator<PrimaryKeyWithSortKey> searchTopKRows(MemtableSearcher memtableSearcher, SSTableSearcher ssTableSearcher)
@@ -1231,20 +1589,18 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * Returns the total count of rows in the sstables which overlap with any of the given ranges
+     * Returns the total count of rows in the given sstables
      * and the rows in the memtables restricted to the queried token ranges. Token ranges are
      * approximated to full shards, according to the way how TrieMemtableIndex shards the indexes.
      */
-    private long estimateTotalAvailableRows(List<DataRange> ranges)
+    private long estimateTotalAvailableRows(List<SSTableReader> sstables)
     {
         long rows = 0;
         for (Memtable memtable : cfs.getAllMemtables())
             rows += Memtable.estimateRowCount(memtable);
 
-        for (SSTableReader sstable : cfs.getLiveSSTables())
-            for (DataRange range : ranges)
-                if (RangeUtil.intersects(sstable, range.keyRange()))
-                    rows += sstable.getTotalRows();
+        for (SSTableReader sstable : sstables)
+            rows += sstable.getTotalRows();
 
         return rows;
     }
@@ -1293,13 +1649,41 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         var queryView = getQueryView(predicate.context);
 
         long rowCount = 0;
-        for (MemtableIndex index : queryView.memtableIndexes)
-            rowCount += index.estimateMatchingRowsCount(predicate);
+        for (Expression range : predicate.searchedRanges())
+        {
+            for (MemtableIndex index : queryView.memtableIndexes)
+                rowCount += estimateOrAssumeAllRows(range, index, index::estimateMatchingRowsCount, index::getRowCount);
 
-        for (SSTableIndex index : queryView.sstableIndexes)
-            rowCount += index.estimateMatchingRowsCount(predicate);
+            for (SSTableIndex index : queryView.sstableIndexes)
+                rowCount += estimateOrAssumeAllRows(range, index, index::estimateMatchingRowsCount, index::getRowCount);
+        }
 
         return rowCount;
+    }
+
+    /**
+     * Estimates the number of rows of an index matching the predicate with the given estimator, or, if the estimator
+     * fails, conservatively assumes that all the rows of the index match. An estimate is only meant for planning the
+     * query, so it must never fail the query. A failure is a bug in the estimation: it is logged, and counted in the
+     * TotalEstimateFailures table query metric (see {@link QueryContext#addEstimateFailure()}).
+     */
+    private long estimateOrAssumeAllRows(Expression predicate,
+                                         Object index,
+                                         ToLongFunction<Expression> estimator,
+                                         LongSupplier rowCount)
+    {
+        try
+        {
+            return estimator.applyAsLong(predicate);
+        }
+        catch (RuntimeException | AssertionError e)
+        {
+            queryContext.addEstimateFailure();
+            long allRows = rowCount.getAsLong();
+            noSpamLogger.warn("Failed to estimate the number of rows of {} matching {}, assuming all its {} rows match",
+                              index, predicate, allRows, e);
+            return allRows;
+        }
     }
 
     /**
@@ -1324,7 +1708,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         Preconditions.checkArgument(limit > 0, "limit must be > 0");
 
-        QueryView queryView = getQueryView(orderer.context);
+        QueryView queryView = getOrderingQueryView();
 
         int memoryRerankK = orderer.rerankKFor(limit, VectorCompression.NO_COMPRESSION);
         double cost = 0;
@@ -1332,7 +1716,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         {
             // FIXME convert nodes visited to search cost
             int memtableCandidates = (int) Math.min(Integer.MAX_VALUE, candidates);
-            cost += ((VectorMemtableIndex) index).estimateAnnNodesVisited(memoryRerankK, memtableCandidates);
+            cost += ((VectorMemtableIndex) index).estimateAnnNodesVisited(limit, memoryRerankK, memtableCandidates);
         }
 
         long totalRows = 0;
