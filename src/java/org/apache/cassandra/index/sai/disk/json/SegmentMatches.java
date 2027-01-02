@@ -167,10 +167,17 @@ final class SegmentMatches implements Closeable
         this(segment, condition, cursor, segment.documents(), null, condition.work);
     }
 
+    private SegmentMatches(SegmentReader segment, SegmentCondition condition, SegmentCursor cursor, long rowsLeft, @Nullable RowRuns runs, @Nullable SearchLimit work) throws IOException
+    {
+        this(segment, condition, cursor, rowsLeft, runs, false, work);
+    }
+
     /**
      * @param rowsLeft how many rows the other conditions leave at most
+     * @param isNumberEnough whether the rows are only counted
      */
-    private SegmentMatches(SegmentReader segment, SegmentCondition condition, SegmentCursor cursor, long rowsLeft, @Nullable RowRuns runs, @Nullable SearchLimit work) throws IOException
+    private SegmentMatches(SegmentReader segment, SegmentCondition condition, SegmentCursor cursor, long rowsLeft, @Nullable RowRuns runs, boolean isNumberEnough,
+                           @Nullable SearchLimit work) throws IOException
     {
         SegmentCondition wanted = condition.in(segment);
         this.segment = segment;
@@ -181,7 +188,7 @@ final class SegmentMatches implements Closeable
         this.condition = isRange ? wanted.rangeOfStrings() : wanted;
         try
         {
-            findOrTake(cursor, rowsLeft);
+            findOrTake(cursor, rowsLeft, isNumberEnough);
         }
         catch (Throwable t)
         {
@@ -190,7 +197,7 @@ final class SegmentMatches implements Closeable
         }
     }
 
-    private void findOrTake(SegmentCursor cursor, long rowsLeft) throws IOException
+    private void findOrTake(SegmentCursor cursor, long rowsLeft, boolean isNumberEnough) throws IOException
     {
         HashCode id = condition.id();
         KeptRows kept = id == null ? null : (KeptRows) FilterCache.instance.get(segment.id(), id);
@@ -200,6 +207,9 @@ final class SegmentMatches implements Closeable
             find(cursor, rowsLeft);
             // a page often needs few of the rows of a range, which are kept if they are collected
             if (!areRowsWanted || isRange())
+                return;
+            // the lists of many words would be read, other conditions have their rows already or are looked up again by each count
+            if (isNumberEnough && condition.kind == SegmentCondition.Kind.TEXT && exactCount() >= 0)
                 return;
             RowSet all;
             try
@@ -432,11 +442,15 @@ final class SegmentMatches implements Closeable
      */
     static List<SegmentMatches> of(SegmentReader segment, List<SegmentCondition> conditions, SegmentCursor cursor, @Nullable RowRuns runs, boolean isExact, SearchLimit work) throws IOException
     {
-        return of(segment, conditions, cursor, runs, isExact, false, work);
+        return of(segment, conditions, cursor, runs, isExact, false, false, work);
     }
 
+    /**
+     * @param isEstimate whether the rows are only estimated
+     * @param isNumberEnough whether the rows are only counted, and all of them
+     */
     static List<SegmentMatches> of(SegmentReader segment, List<SegmentCondition> conditions, SegmentCursor cursor, @Nullable RowRuns runs,
-                                   boolean isExact, boolean isEstimate, SearchLimit work) throws IOException
+                                   boolean isExact, boolean isEstimate, boolean isNumberEnough, SearchLimit work) throws IOException
     {
         List<SegmentMatches> matches = new ArrayList<>(conditions.size() + 1);
         long rowsLeft = runs == null ? segment.documents() : Math.min(runs.rows, segment.documents());
@@ -461,7 +475,7 @@ final class SegmentMatches implements Closeable
                     continue;
                 }
                 work.spend(SearchSteps.lookedUp(condition.lookupsIn(segment)));
-                SegmentMatches match = new SegmentMatches(segment, condition, cursor, rowsLeft, runs, work).ofOneMember();
+                SegmentMatches match = new SegmentMatches(segment, condition, cursor, rowsLeft, runs, isNumberEnough, work).ofOneMember();
                 matches.add(match);
                 rowsLeft = Math.min(rowsLeft, match.count());
                 if (match.isEmpty())
