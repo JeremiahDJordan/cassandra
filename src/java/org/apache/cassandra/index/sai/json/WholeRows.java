@@ -78,6 +78,8 @@ final class WholeRows implements Closeable
     /** A search that asks for more rows one by one has all that match marked, as that takes less time. */
     private static final int ROWS_MARKED_FOR_ONE = 64;
     private static final int MAX_COUNTED_IN_MEMORY = 10_000;
+    /** To decide a row takes about as long as to go through so many words of a set of rows. */
+    private static final int WORDS_FOR_A_PAIR = 64;
 
     private static final int YES = 1;
     private static final int NO = -1;
@@ -202,8 +204,9 @@ final class WholeRows implements Closeable
     {
         private final int source;
         private final SegmentCondition condition;
-        private final boolean hasAny;
-        private final boolean hasAll;
+        private boolean isKnown;
+        private boolean hasAny;
+        private boolean hasAll;
         /** Of the whole shard, or of the piece of a segment from the first row on. */
         @Nullable
         private long[] marks;
@@ -219,15 +222,27 @@ final class WholeRows implements Closeable
         @Nullable
         private RowMarks reader;
 
-        private Matching(int source, SegmentCondition condition) throws IOException
+        private Matching(int source, SegmentCondition condition)
         {
             this.source = source;
             this.condition = condition;
+        }
+
+        /**
+         * @return false if no row matches. Only found out when it is asked for, as most sources share few rows or none
+         */
+        private boolean hasAny() throws IOException
+        {
+            if (isKnown)
+                return hasAny;
             double rows = estimatedRows(source, condition);
             // the number of rows with some words is only a guess
             hasAny = condition.hasWords() || rows != 0;
             // the lists of a shard have later rows, too
             hasAll = hasAny && isSegment(source) && isAnyOfAll(condition);
+            // the estimate can need more memory than there is, after which the search goes on in another way
+            isKnown = true;
+            return hasAny;
         }
 
         /**
@@ -248,7 +263,7 @@ final class WholeRows implements Closeable
         @Override
         public boolean contains(int row) throws IOException
         {
-            if (!hasAny || hasAll)
+            if (!hasAny() || hasAll)
                 return hasAll;
             if (row < first || row >= end)
             {
@@ -934,7 +949,7 @@ final class WholeRows implements Closeable
                 return true;
             for (int other = 0; other < sources.size(); other++)
             {
-                PairedRows rows = other == source || !matching[other].hasAny && toRead[other].length == 0 ? null : pairsOf(source, other);
+                PairedRows rows = other == source || !matching[other].hasAny() && toRead[other].length == 0 ? null : pairsOf(source, other);
                 if (rows == null)
                     continue;
                 rows.skipTo(row);
@@ -959,7 +974,7 @@ final class WholeRows implements Closeable
             {
                 PairedRows rows = other == source ? null : pairsOf(source, other);
                 Said placed = rows == null ? null : ofPlace.in(other);
-                if (rows == null || !placed.matching.hasAny)
+                if (rows == null || !placed.matching.hasAny())
                     continue;
                 if (!isMade)
                 {
@@ -1209,6 +1224,8 @@ final class WholeRows implements Closeable
     @Nullable
     private SegmentCondition rarest;
     private boolean isRarestKnown;
+    /** For each condition that was estimated how many rows of each source match it, about, or -1. */
+    private final Map<SegmentCondition, double[]> estimates = new IdentityHashMap<>();
     /** For each source the rows that match it. */
     @Nullable
     private Matching[] matchingRarest;
@@ -1419,9 +1436,7 @@ final class WholeRows implements Closeable
         double fewest = 0;
         for (SegmentCondition condition : conditions)
         {
-            double matches = 0;
-            for (int source = 0; source < sources.size(); source++)
-                matches += estimatedRows(source, condition);
+            double matches = estimatedRows(condition);
             if (rarest != null && matches >= fewest)
                 continue;
             fewest = matches;
@@ -1462,6 +1477,7 @@ final class WholeRows implements Closeable
             return candidates;
         areCandidatesKnown = true;
         long allPairs = 0;
+        long words = 0;
         // of each row of a source
         double[] parts = new double[sources.size()];
         for (int source = 0; source < sources.size(); source++)
@@ -1473,16 +1489,23 @@ final class WholeRows implements Closeable
                 allPairs += count;
                 parts[source] += (double) count / Math.max(1, rowCount(source));
             }
+            words += rowCount(source) / Long.SIZE;
+            setWordsOfWindows(source, parts[source] * rowCount(source));
         }
-        for (SegmentCondition condition : needed())
+        // the sets alone would take longer
+        if (allPairs / 2 < words / WORDS_FOR_A_PAIR)
+            return null;
+        List<SegmentCondition> needed = needed();
+        Map<SegmentCondition, Double> matches = new IdentityHashMap<>();
+        for (SegmentCondition condition : needed)
+            matches.put(condition, estimatedRows(condition));
+        needed.sort(Comparator.comparingDouble(matches::get));
+        // how many rows are left to decide
+        double left = (double) allPairs / 2;
+        for (SegmentCondition condition : needed)
         {
-            // each row is looked for in all other sources
-            double most = (double) allPairs / 2 / sources.size();
-            double matches = 0;
-            for (int source = 0; source < sources.size() && matches < most; source++)
-                matches += estimatedRows(source, condition) * Math.min(1, parts[source]);
-            if (matches >= most)
-                continue;
+            if (lookups(condition, parts) + words / WORDS_FOR_A_PAIR >= left)
+                break;
             long before = bytes;
             try
             {
@@ -1495,6 +1518,9 @@ final class WholeRows implements Closeable
                     for (int source = 0; source < found.length; source++)
                         candidates[source].and(found[source]);
                 }
+                left = 0;
+                for (FixedBitSet rows : candidates)
+                    left += rows.cardinality();
             }
             catch (FilterTooLargeException e)
             {
@@ -1507,10 +1533,37 @@ final class WholeRows implements Closeable
         {
             int count = candidates[source].cardinality();
             Tracing.trace("{} rows of {} with parts in several SSTables or memtables can match", count, rowCount(source));
-            long words = (long) WORDS_OF_A_WINDOW * ROWS_FOR_A_CANDIDATE * count / Math.max(1, rowCount(source));
-            wordsOfWindows[source] = (int) Math.max(1, Math.min(WORDS_OF_A_WINDOW, words));
+            setWordsOfWindows(source, count);
         }
         return candidates;
+    }
+
+    /**
+     * @param rows that are decided
+     */
+    private void setWordsOfWindows(int source, double rows)
+    {
+        double words = WORDS_OF_A_WINDOW * ROWS_FOR_A_CANDIDATE * rows / Math.max(1, rowCount(source));
+        wordsOfWindows[source] = (int) Math.max(1, Math.min(WORDS_OF_A_WINDOW, words));
+    }
+
+    /**
+     * @param parts how many parts other sources have of each row of a source, on average
+     * @return how often a row that matches is looked for in another source, about, which takes no longer than to go through all rows that both have
+     */
+    private double lookups(SegmentCondition condition, double[] parts) throws IOException
+    {
+        double lookups = 0;
+        for (int source = 0; source < sources.size(); source++)
+        {
+            double matches = parts[source] == 0 ? 0 : estimatedRows(source, condition) * Math.min(1, parts[source]);
+            for (int other = 0; other < sources.size() && matches > 0; other++)
+            {
+                PairedRows rows = other == source ? null : pairsOf(source, other);
+                lookups += rows == null ? 0 : Math.min(matches, rows.count());
+            }
+        }
+        return lookups;
     }
 
     private void keep(FixedBitSet[] found)
@@ -2075,7 +2128,23 @@ final class WholeRows implements Closeable
 
     private boolean hasAnyOf(Value value, int source) throws IOException
     {
-        if (canHaveDeletions(source) || value.kind != Kind.DELETED && estimatedRows(source, SegmentCondition.hasDeletion(value.columns)) > 0)
+        if (canHaveDeletions(source))
+            return true;
+        if (isSegment(source) && value.kind != Kind.DELETED)
+        {
+            if (segment(source).hasRowsWithDeletion(work))
+                return true;
+            boolean hasValue = false;
+            for (String column : value.columns)
+            {
+                double rows = segment(source).rowsWithValue(column, work);
+                if (rows < 0)
+                    return true;
+                hasValue |= rows > 0;
+            }
+            return hasValue && value.kind != Kind.ROW && (value.paths.equals(value.columns) || estimatedRows(source, DividedRows.hasValue(value.paths)) > 0);
+        }
+        if (value.kind != Kind.DELETED && estimatedRows(source, SegmentCondition.hasDeletion(value.columns)) > 0)
             return true;
         return value.kind != Kind.DELETED && value.kind != Kind.ROW && estimatedRows(source, DividedRows.hasValue(value.paths)) > 0;
     }
@@ -2154,9 +2223,34 @@ final class WholeRows implements Closeable
     }
 
     /**
+     * @return about how many rows of all sources match
+     */
+    double estimatedRows(SegmentCondition condition) throws IOException
+    {
+        double rows = 0;
+        for (int source = 0; source < sources.size(); source++)
+            rows += estimatedRows(source, condition);
+        return rows;
+    }
+
+    /**
      * @return 0 only if no row of the source matches
      */
     private double estimatedRows(int source, SegmentCondition condition) throws IOException
+    {
+        double[] ofSources = estimates.get(condition);
+        if (ofSources == null)
+        {
+            ofSources = new double[sources.size()];
+            Arrays.fill(ofSources, -1);
+            estimates.put(condition, ofSources);
+        }
+        if (ofSources[source] < 0)
+            ofSources[source] = estimate(source, condition);
+        return ofSources[source];
+    }
+
+    private double estimate(int source, SegmentCondition condition) throws IOException
     {
         if (condition.isUnion())
         {

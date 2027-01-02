@@ -279,6 +279,21 @@ public final class SegmentCondition
     }
 
     /**
+     * @return whether one of the documents of a divided row matches by itself if the row does
+     */
+    public boolean isFoundInOnePart()
+    {
+        if (!isUnion())
+            return (kind == Kind.ANY_OF || kind == Kind.RANGE || kind == Kind.EXISTS) && isKnownFromParts();
+        for (SegmentCondition member : members)
+        {
+            if (!member.isFoundInOnePart())
+                return false;
+        }
+        return true;
+    }
+
+    /**
      * @return the condition, for a path at which each document of a divided row can have a part of the value
      */
     public SegmentCondition ofWholeValue()
@@ -1075,7 +1090,7 @@ public final class SegmentCondition
     /**
      * @return whether a search goes through all elements of a range or all words of a path
      */
-    boolean isLongWalk()
+    public boolean isLongWalk()
     {
         for (SegmentCondition member : members)
         {

@@ -229,13 +229,14 @@ final class FilterConditions
             return;
         this.divided = divided;
         isComplete = false;
-        if (!conditions.isEmpty())
+        if (conditions.isEmpty() && !isInOrder)
+            return;
+        // otherwise the part that is found can be another one than the part that matches
+        if (isInOrder || conditions.size() > 1 || !conditions.get(0).isFoundInOnePart())
         {
             SegmentCondition canMatch = divided.canMatch();
             conditions.replaceAll(condition -> place != null && condition.isAt(place) ? condition : SegmentCondition.union(List.of(condition, canMatch)));
         }
-        else if (!isInOrder)
-            return;
         conditions.add(divided.isNotRuledOut());
     }
 

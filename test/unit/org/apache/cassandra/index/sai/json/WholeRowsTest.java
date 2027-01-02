@@ -713,6 +713,28 @@ public class WholeRowsTest extends JsonIndexTester
     }
 
     /**
+     * The newer part has nothing in the columns of the searches but the deletion of the row.
+     */
+    @Test
+    public void testElementAddedAfterDeletionOfTheRow() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, tags set<text>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 3; id++)
+            execute("INSERT INTO %s (id, a, tags) VALUES (?, 3, {'x'}) USING TIMESTAMP 10", id);
+        flush();
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE id = 1");
+        execute("UPDATE %s USING TIMESTAMP 21 SET tags = tags + {'y'} WHERE id = 1");
+        flush();
+        String where = " FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": 3}";
+        assertRows(execute("SELECT count(*)" + where + "}')"), row(2L));
+        assertThat(ids(execute("SELECT id" + where + "}')"))).containsExactlyInAnyOrder(0, 2);
+        assertThat(ids(execute("SELECT id" + where + ", \"sort\": {\"a\": 1}}')"))).containsExactlyInAnyOrder(0, 2);
+        assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": {\"$exists\": false}}}')"), row(1L));
+    }
+
+    /**
      * So that nobody has asked for the lists of the new SSTable yet.
      */
     private void compactTheSmaller()

@@ -37,6 +37,7 @@ import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.disk.json.ConditionEstimate;
+import org.apache.cassandra.index.sai.disk.json.KeyLookups;
 import org.apache.cassandra.index.sai.disk.json.ListedRows;
 import org.apache.cassandra.index.sai.disk.json.MemorySearch;
 import org.apache.cassandra.index.sai.disk.json.RowSet;
@@ -58,6 +59,8 @@ final class DividedRows
     private static final int ROWS_BETWEEN_CHECKS = 1024;
     /** A search that asks for more of the rows that a segment shares with memtables marks all of them. */
     private static final int MAX_WALKED_IN_MEMORY = 1024;
+    /** To find out how many of these match can take longer than to look at them. */
+    private static final int MAX_WITHOUT_ESTIMATE = 2048;
     static final long NOTHING_EXPIRES = -1;
 
     interface RowConsumer
@@ -86,8 +89,6 @@ final class DividedRows
     /** The keys of the segments among them. */
     @Nullable
     private final Set<String> others;
-    @Nullable
-    private Counts counts;
     /** For some segments all divided rows. */
     private final FixedBitSet[] marked;
 
@@ -151,10 +152,34 @@ final class DividedRows
         SegmentCondition part = hasPart(columns);
         for (int source = 0; source < sources.size(); source++)
         {
-            if (hasWholeDeletions(source) || notWhole(source).length > 0 || expectedRows(source, part) != 0)
+            if (saysSomething(source, columns, part))
                 saying.add(sources.get(source));
         }
         return saying;
+    }
+
+    private boolean saysSomething(int source, Set<String> columns, SegmentCondition part) throws IOException
+    {
+        if (hasWholeDeletions(source) || notWhole(source).length > 0)
+            return true;
+        if (source < view.segments().size())
+            return hasPart(view.segments().get(source).segment, columns);
+        return expectedRows(source, part) != 0;
+    }
+
+    /**
+     * @return whether the segment, which has no rows without a document, has a value or a deletion in one of the columns
+     */
+    private boolean hasPart(SSTableSegment segment, Collection<String> columns) throws IOException
+    {
+        if (segment.hasRowsWithDeletion(work))
+            return true;
+        for (String column : columns)
+        {
+            if (segment.rowsWithValue(column, work) != 0)
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -163,14 +188,6 @@ final class DividedRows
     private boolean hasWholeDeletions(int source)
     {
         return source < view.segments().size() ? view.segments().get(source).hasDeletions() : view.shards().get(source - view.segments().size()).documents.needsRows();
-    }
-
-    private long rowCount()
-    {
-        long rows = 0;
-        for (int source = 0; source < sources.size(); source++)
-            rows += rowCount(source);
-        return rows;
     }
 
     private int rowCount(int source)
@@ -366,61 +383,6 @@ final class DividedRows
     }
 
     /**
-     * Counts what matches the conditions. If a row matches, one of its parts matches the rarest condition by itself, whichever parts have the rest. Conditions that all have to match
-     * lead by the one that the fewest rows match, as each can match in another part, and alternatives only all together.
-     */
-    private final class Counts
-    {
-        /** To count more rows in the memtables takes too long. */
-        private static final int MAX_COUNTED_IN_MEMORY = 10_000;
-
-        private final long allRows = rowCount();
-        private final Map<SegmentCondition, Double> counted = new IdentityHashMap<>();
-
-        /**
-         * @return about how many rows of all segments and shards match, more than there are if nobody knows
-         */
-        private double matches(SegmentCondition condition) throws IOException
-        {
-            if (!condition.isKnownFromParts())
-                return allRows + 1;
-            Double known = counted.get(condition);
-            if (known != null)
-                return known;
-            double matches;
-            if (condition.members().isEmpty())
-                matches = count(condition);
-            else
-            {
-                matches = condition.isIntersection() ? allRows + 1 : 0;
-                for (SegmentCondition member : condition.members())
-                    matches = condition.isIntersection() ? Math.min(matches, matches(member)) : Math.min(allRows + 1, matches + matches(member));
-            }
-            counted.put(condition, matches);
-            return matches;
-        }
-
-        private double count(SegmentCondition condition) throws IOException
-        {
-            double matches = 0;
-            double inMemory = 0;
-            for (int source = 0; source < sources.size(); source++)
-            {
-                if (rowCount(source) == 0)
-                    continue;
-                boolean isOnDisk = source < view.segments().size();
-                double ofSource = isOnDisk ? ConditionEstimate.rows(view.segments().get(source).reader, view.segments().get(source), condition, work)
-                                           : ConditionEstimate.rows(view.searchedShard(source - view.segments().size()), condition, (long) Math.max(0, MAX_COUNTED_IN_MEMORY - inMemory), work);
-                if (ofSource == ConditionEstimate.UNKNOWN_ROWS)
-                    ofSource = rowCount(source);
-                matches += ofSource;
-                inMemory += isOnDisk ? 0 : ofSource;
-            }
-            return matches;
-        }
-    }
-
-    /**
      * @return the condition that a row is divided and can match, with others that {@link #isNotRuledOut} leaves out
      */
     SegmentCondition canMatch() throws IOException
@@ -435,10 +397,24 @@ final class DividedRows
      */
     private int countCandidates(int source) throws IOException
     {
-        SegmentCondition rarest = decided().rarest();
-        double matches = rarest == null ? Integer.MAX_VALUE : counts().matches(rarest);
+        long parts = countParts(source);
+        SegmentCondition rarest = parts <= MAX_WITHOUT_ESTIMATE && !isAnyDear() ? null : decided().rarest();
+        double matches = rarest == null ? parts : decided().estimatedRows(rarest);
         // an estimate can be too low, and none at all would mean that there is no such row
-        return (int) Math.max(1, Math.min(matches, countParts(source)));
+        return (int) Math.max(1, Math.min(matches, parts));
+    }
+
+    /**
+     * @return whether a condition takes so long that it's left to the rows if the others leave few of them
+     */
+    private boolean isAnyDear()
+    {
+        for (SegmentCondition condition : conditions)
+        {
+            if (condition.isPattern() || condition.isLongWalk())
+                return true;
+        }
+        return view.lookups(conditions) > KeyLookups.MAX_CHEAP_LOOKUPS;
     }
 
     /**
@@ -524,13 +500,6 @@ final class DividedRows
                 throw new UncheckedIOException(e);
             }
         };
-    }
-
-    private Counts counts()
-    {
-        if (counts == null)
-            counts = new Counts();
-        return counts;
     }
 
     private WholeRows decided() throws IOException
@@ -649,8 +618,6 @@ final class DividedRows
             double ofMember;
             if (!member.members().isEmpty())
                 ofMember = expectedRows(source, member);
-            else if (source < view.segments().size())
-                ofMember = ConditionEstimate.rows(view.segments().get(source).reader, view.segments().get(source), member, work);
             else
                 ofMember = ConditionEstimate.rows(view.searchedShard(source - view.segments().size()), member, 1, work);
             if (ofMember == ConditionEstimate.UNKNOWN_ROWS)
