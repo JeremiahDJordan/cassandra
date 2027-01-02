@@ -350,7 +350,11 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
         {
             TextQuery words = sort.search().ofAnyWord();
             List<String> columns = new ArrayList<>(columnsOfPlace(sort, view));
-            return columns.isEmpty() ? null : new WholeRows.Place(columns, inParts, true, words == null ? null : SegmentCondition.text(words, work));
+            if (columns.isEmpty())
+                return null;
+            SegmentCondition hasAnyWord = words == null ? null : SegmentCondition.text(words, work);
+            boolean isAllNeeded = words != null && sort.search().isAll() && sort.search().isOfWordsAlone();
+            return new WholeRows.Place(columns, inParts, true, hasAnyWord, isAllNeeded ? FilterConditions.words(sort.search(), this, work) : null);
         }
         // a search by the first value finds the others
         boolean isByFirst = inParts != null && pathOfPlace(sort) != null;
@@ -363,7 +367,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             if (isByFirst && !isKey)
                 break;
         }
-        return paths.isEmpty() ? null : new WholeRows.Place(paths, inParts, !isByFirst, null);
+        return paths.isEmpty() ? null : new WholeRows.Place(paths, inParts, !isByFirst, null, null);
     }
 
     /**

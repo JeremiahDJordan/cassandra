@@ -108,13 +108,17 @@ final class WholeRows implements Closeable
         /** What one of the parts of a row with a place matches, {@code null} if each row has one. */
         @Nullable
         private final SegmentCondition hasPlace;
+        /** What the parts of such a row match together, {@code null} if nobody knows more than {@link #hasPlace}. */
+        @Nullable
+        final SegmentCondition needed;
 
-        Place(List<String> paths, @Nullable List<String> columnsInParts, boolean isReadAtStart, @Nullable SegmentCondition hasPlace)
+        Place(List<String> paths, @Nullable List<String> columnsInParts, boolean isReadAtStart, @Nullable SegmentCondition hasPlace, @Nullable SegmentCondition needed)
         {
             this.paths = paths;
             this.columnsInParts = columnsInParts;
             this.isReadAtStart = isReadAtStart;
             this.hasPlace = hasPlace;
+            this.needed = needed;
         }
     }
 
@@ -1771,8 +1775,21 @@ final class WholeRows implements Closeable
      */
     boolean canHaveRowsReadByFirst() throws IOException
     {
+        return inParts != null && !place.isReadAtStart && canHavePlaceInParts();
+    }
+
+    /**
+     * @return false only if {@link #forEachReadAtStart} gives no rows
+     */
+    boolean canHaveRowsReadAtStart() throws IOException
+    {
+        return deletedInPart != null || inParts != null && place.isReadAtStart && canHavePlaceInParts();
+    }
+
+    private boolean canHavePlaceInParts() throws IOException
+    {
         int sourcesWithSomething = 0;
-        for (int source = 0; source < sources.size() && inParts != null && !place.isReadAtStart; source++)
+        for (int source = 0; source < sources.size(); source++)
             sourcesWithSomething += canChange(inParts, source) ? 1 : 0;
         return sourcesWithSomething > 1;
     }

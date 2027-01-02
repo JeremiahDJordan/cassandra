@@ -780,6 +780,60 @@ public class WholeRowsTest extends JsonIndexTester
     }
 
     /**
+     * Only the whole row tells its score, and only rows with all words need one.
+     */
+    @Test
+    public void testRankedByWordsInSeveralParts() throws Throwable
+    {
+        update(0, 700, 20, "title = 'blue w1'");
+        beforeAndAfterFlush(() -> {
+            String search = "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1000";
+            long before = rowsRead();
+            List<Integer> ids = ids(executeLocalSearch(search, "{\"sort\": {\"$search\": {\"query\": \"blue w6\", \"path\": [\"title\", \"body\"], \"matchCriteria\": \"all\"}}}"));
+            assertThat(ids).hasSize(100).allMatch(id -> id < 700 && id % 7 == 6);
+            // for the score and for the page
+            assertThat(rowsRead() - before).isLessThanOrEqualTo(2 * 100 + 10);
+            assertThat(ids(executeLocalSearch(search, "{\"sort\": {\"$search\": {\"query\": \"blue nowhere\", \"path\": [\"title\", \"body\"], \"matchCriteria\": \"all\"}}}"))).isEmpty();
+        });
+    }
+
+    /**
+     * The words that a search needs can be in elements, entries or columns that several parts have.
+     */
+    @Test
+    public void testNeededWordsInSeveralParts() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, title text, tags set<text>, list list<text>, m map<text, text>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, tags, list, m.*'}");
+        for (int id = 1; id < 4; id++)
+            execute("INSERT INTO %s (id, title, tags, list, m) VALUES (?, 'red', {'red'}, ['red'], {'a': 'red'})", id);
+        execute("INSERT INTO %s (id, title) VALUES (4, 'red blue')");
+        flush();
+        execute("UPDATE %s SET tags = tags + {'blue'}, list = list + ['blue'], m['b'] = 'blue' WHERE id = 1");
+        execute("UPDATE %s SET tags = {'blue'}, list = ['blue'], m = {'b': 'blue'} WHERE id = 2");
+        execute("UPDATE %s SET title = 'blue' WHERE id = 3");
+        execute("UPDATE %s SET title = 'red' WHERE id = 4");
+        CheckedFunction check = () -> {
+            assertHaveBothWords("\"tags\"", 1);
+            assertHaveBothWords("\"list\"", 1);
+            assertHaveBothWords("\"m.a\", \"m.b\"", 1);
+            assertHaveBothWords("\"title\"");
+            assertHaveBothWords("\"title\", \"tags\"", 1, 2, 3);
+            assertHaveBothWords("\"title\", \"list\"", 1, 2, 3);
+        };
+        beforeAndAfterFlush(check);
+        compact();
+        check.apply();
+    }
+
+    private void assertHaveBothWords(String paths, Integer... expected)
+    {
+        String search = "{\"sort\": {\"$search\": {\"query\": \"red blue\", \"path\": [" + paths + "], \"matchCriteria\": \"all\"}}}";
+        assertThat(ids(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100", search))).as(paths).containsExactlyInAnyOrder(expected);
+    }
+
+    /**
      * So that nobody has asked for the lists of the new SSTable yet.
      */
     private void compactTheSmaller()
