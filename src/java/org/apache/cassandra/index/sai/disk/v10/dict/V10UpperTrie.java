@@ -1079,6 +1079,9 @@ public final class V10UpperTrie
         private long maxRel;
         private long lastEmitted = -1L;
         private boolean stopped = false;
+        private int visitedNodes;
+        // whether the last leaf below the child that the walk comes back from is among the results, or before them
+        private boolean lastChildMaxEmitted;
 
         AutomatonWalker(Rebufferer source,
                         long root,
@@ -1180,11 +1183,8 @@ public final class V10UpperTrie
         private void walkIterative() throws CorruptIndexException
         {
             int top = pushNode(root, 0, 0, lower != null, upper != null, 0, -1);
-            int steps = 0;
             while (top >= 0 && !stopped)
             {
-                if (context != null)
-                    context.checkpointPeriodically(++steps);
                 int state = out.stackState[top];
                 int depth = out.stackDepth[top];
                 byte bounds = out.stackBounds[top];
@@ -1204,6 +1204,7 @@ public final class V10UpperTrie
                         continue;
                     }
                     int c = out.frameBytes[frameBase + i];
+                    lastChildMaxEmitted = false;
                     if (c > ub)
                     {
                         top--;
@@ -1224,22 +1225,26 @@ public final class V10UpperTrie
                 }
                 else
                 {
-                    int c = out.frameBytes[frameBase + i];
-                    long childPos = out.frameChildren[frameBase + i];
-                    boolean hasNext = i + 1 < k;
-                    int nextC = hasNext ? out.frameBytes[frameBase + i + 1] : 255;
-
-                    // The rightmost leaf of childPos can spill strictly between c and nextC, or into nextC below S_first(nextChild).
-                    int gapLo = Math.max(c + 1, lb);
-                    int strictHi = hasNext ? Math.min(nextC - 1, ub) : Math.min(255, ub);
-                    boolean needSpill = gapLo <= strictHi && table.hasLiveByte(state, gapLo, strictHi);
-                    if (!needSpill && hasNext && nextC >= lb && nextC <= ub)
-                        needSpill = canSpillIntoChild(state, nextC, out.frameChildren[frameBase + i + 1]);
-                    if (needSpill)
+                    if (!lastChildMaxEmitted)
                     {
-                        emitMaxLeaf(childPos);
-                        if (stopped)
-                            return;
+                        int c = out.frameBytes[frameBase + i];
+                        long childPos = out.frameChildren[frameBase + i];
+                        boolean hasNext = i + 1 < k;
+                        int nextC = hasNext ? out.frameBytes[frameBase + i + 1] : 255;
+
+                        // The rightmost leaf of childPos can spill strictly between c and nextC, or into nextC below S_first(nextChild).
+                        int gapLo = Math.max(c + 1, lb);
+                        int strictHi = hasNext ? Math.min(nextC - 1, ub) : Math.min(255, ub);
+                        boolean needSpill = gapLo <= strictHi && table.hasLiveByte(state, gapLo, strictHi);
+                        if (!needSpill && hasNext && nextC >= lb && nextC <= ub)
+                            needSpill = canSpillIntoChild(state, nextC, out.frameChildren[frameBase + i + 1]);
+                        if (needSpill)
+                        {
+                            emitMaxLeaf(childPos);
+                            lastChildMaxEmitted = true;
+                            if (stopped)
+                                return;
+                        }
                     }
 
                     if (i + 1 < k)
@@ -1257,7 +1262,8 @@ public final class V10UpperTrie
 
         private int pushNode(long nodePos, int state, int depth, boolean onLower, boolean onUpper, int frameBase, int top) throws CorruptIndexException
         {
-            go(nodePos);
+            visit(nodePos);
+            lastChildMaxEmitted = false;
 
             boolean hasPay = hasPayload();
             long payRel = hasPay ? readCurrentRelOffset() : -1L;
@@ -1295,7 +1301,10 @@ public final class V10UpperTrie
             }
 
             if (k == 0 || (onUpper && depth >= upper.length))
+            {
+                lastChildMaxEmitted = k == 0 && hasPay;
                 return top;
+            }
 
             int nextTop = top + 1;
             out.ensureStackCapacity(nextTop + 1);
@@ -1318,7 +1327,7 @@ public final class V10UpperTrie
             int ns = table.stepLive(state, childByte);
             if (ns < 0)
                 return false;
-            go(childPos);
+            visit(childPos);
             while (true)
             {
                 if (hasPayload())
@@ -1347,13 +1356,20 @@ public final class V10UpperTrie
                     return false;
                 if (firstChild < 0L || firstChild >= position)
                     throw new CorruptIndexException("Invalid upper trie child pointer " + firstChild + " from " + position, filePath);
-                go(firstChild);
+                visit(firstChild);
             }
+        }
+
+        private void visit(long nodePos)
+        {
+            if (context != null)
+                context.checkpointPeriodically(++visitedNodes);
+            go(nodePos);
         }
 
         private void emitMaxLeaf(long startPos) throws CorruptIndexException
         {
-            go(startPos);
+            visit(startPos);
             while (true)
             {
                 long cur = position;
@@ -1365,7 +1381,7 @@ public final class V10UpperTrie
                 }
                 if (last < 0L || last >= cur)
                     throw new CorruptIndexException("Invalid upper trie child pointer " + last + " from " + cur, filePath);
-                go(last);
+                visit(last);
             }
         }
 
