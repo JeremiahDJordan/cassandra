@@ -421,6 +421,15 @@ public final class V10SectionB
             return estimatedBaseBytes() + estimatedTrailerBytes(approxBasePosStart);
         }
 
+        /**
+         * Returns at least what {@link #estimatedBytes(long)} does after any next entry without positions.
+         */
+        public int maxBytesWithNext(long approxBasePosStart)
+        {
+            return packedTagBytes(count + 1) + (count + 1) * Integer.BYTES + Integer.BYTES + (extCount + 1) * EXT_ENTRY_BYTES
+                   + inlinePool.getLength() + V10PostingsWriter.MAX_INLINE_BYTES + estimatedTrailerBytes(approxBasePosStart);
+        }
+
         public void addSingleton(int rowId, int freq) throws IOException
         {
             if (hasFrequencies && freq > 1)
@@ -559,18 +568,21 @@ public final class V10SectionB
                     {
                         if (packScratch.length < payloadBytes)
                             packScratch = new byte[Math.max(payloadBytes, packScratch.length * 2)];
-                        Arrays.fill(packScratch, 0, payloadBytes, (byte) 0);
+                        long bits = 0;
+                        int bitCount = 0;
+                        int length = 0;
                         for (int i = 0; i < count; i++)
                         {
-                            long delta = Integer.toUnsignedLong(slots[i] - minSingletonRow);
-                            int bitPos = i * bw;
-                            int byteOff = bitPos >>> 3;
-                            int bitOff = bitPos & 7;
-                            long shifted = delta << bitOff;
-                            int needBytes = (bitOff + bw + 7) >>> 3;
-                            for (int k = 0; k < needBytes; k++)
-                                packScratch[byteOff + k] |= (byte) (shifted >>> (k << 3));
+                            bits |= Integer.toUnsignedLong(slots[i] - minSingletonRow) << bitCount;
+                            bitCount += bw;
+                            for (; bitCount >= Byte.SIZE; bitCount -= Byte.SIZE)
+                            {
+                                packScratch[length++] = (byte) bits;
+                                bits >>>= Byte.SIZE;
+                            }
                         }
+                        if (bitCount > 0)
+                            packScratch[length] = (byte) bits;
                         out.write(packScratch, 0, payloadBytes);
                     }
                 }
