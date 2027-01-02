@@ -22,7 +22,6 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -40,6 +39,8 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 
+import org.apache.cassandra.db.rows.ColumnData;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -224,42 +225,68 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                                     IndexTransaction.Type transactionType,
                                     Memtable memtable)
     {
-        final Set<Index.Indexer> indexers =
-                indices.stream().filter(indexSelector)
-                                .map(i -> i.indexerFor(key, columns, nowInSec, ctx, transactionType, memtable))
-                                .filter(Objects::nonNull)
-                                .collect(Collectors.toSet());
+        if (transactionType != IndexTransaction.Type.UPDATE)
+            return null;
 
-        return indexers.isEmpty() ? null : new StorageAttachedIndex.IndexerAdapter()
+        final List<Index.Indexer> indexers = new ArrayList<>(4);
+        // those whose column isn't in the update, which only a deletion can change
+        final List<StorageAttachedIndex> others = new ArrayList<>(indices.size());
+        for (StorageAttachedIndex index : indices)
+        {
+            if (!indexSelector.test(index))
+                continue;
+            if (memtable == null || mayIndex(index, columns))
+                indexers.add(index.indexerFor(key, columns, nowInSec, ctx, transactionType, memtable));
+            else
+                others.add(index);
+        }
+
+        return indexers.isEmpty() && others.isEmpty() ? null : new StorageAttachedIndex.IndexerAdapter()
         {
             @Override
             public void insertRow(Row row)
             {
+                // the row has nothing for the others, but queries only read the memtables of the indexes
+                for (int i = 0; i < others.size(); i++)
+                    others.get(i).getIndexContext().initializeMemtableIndex(memtable);
                 forEach(indexer -> indexer.insertRow(row));
             }
 
             @Override
             public void updateRow(Row oldRow, Row newRow)
             {
+                // the rows only have the cells that the update changed or removed
+                if (!others.isEmpty() && hasOtherColumn(oldRow, columns))
+                    includeOthers();
                 forEach(indexer -> indexer.updateRow(oldRow, newRow));
             }
 
             @Override
             public void removeRow(Row row)
             {
+                includeOthers();
                 forEach(indexer -> indexer.removeRow(row));
             }
 
             @Override
             public void partitionDelete(DeletionTime deletionTime)
             {
+                includeOthers();
                 forEach(indexer -> indexer.partitionDelete(deletionTime));
             }
 
             @Override
             public void rangeTombstone(RangeTombstone tombstone)
             {
+                includeOthers();
                 forEach(indexer -> indexer.rangeTombstone(tombstone));
+            }
+
+            private void includeOthers()
+            {
+                for (int i = 0; i < others.size(); i++)
+                    indexers.add(others.get(i).indexerFor(key, columns, nowInSec, ctx, transactionType, memtable));
+                others.clear();
             }
 
             private void forEach(Consumer<Index.Indexer> action)
@@ -267,6 +294,22 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 indexers.forEach(action::accept);
             }
         };
+    }
+
+    private static boolean mayIndex(StorageAttachedIndex index, RegularAndStaticColumns columns)
+    {
+        ColumnMetadata column = index.getIndexContext().getDefinition();
+        return column.isPrimaryKeyColumn() || columns.contains(column);
+    }
+
+    private static boolean hasOtherColumn(Row row, RegularAndStaticColumns columns)
+    {
+        for (ColumnData data : row)
+        {
+            if (!columns.contains(data.column()))
+                return true;
+        }
+        return false;
     }
 
     @Override
