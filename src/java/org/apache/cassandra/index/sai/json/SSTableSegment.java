@@ -93,6 +93,9 @@ final class SSTableSegment implements SharedRows.Source<SSTableSegment>, Updated
     final RowKeysReader keys;
     /** For the columns that searches have asked about, see {@link #rowsWithValue}. */
     private final Map<String, Double> rowsWithValue = new ConcurrentHashMap<>();
+    /** {@code null} until a search has asked, see {@link #hasRowsWithDeletion}. */
+    @Nullable
+    private volatile Boolean hasRowsWithDeletion;
     /** As {@link SegmentReader#notWhole}. */
     final int[] notWhole;
     /** Of these rows. */
@@ -147,6 +150,20 @@ final class SSTableSegment implements SharedRows.Source<SSTableSegment>, Updated
         double rows = hasDeletion ? -1 : ConditionEstimate.of(segment, SegmentCondition.exists(column)).share * segment.documents();
         rowsWithValue.put(column, rows);
         return rows;
+    }
+
+    /**
+     * @return whether a row has a document and the deletion of all that older parts have
+     */
+    boolean hasRowsWithDeletion(SearchLimit work) throws IOException
+    {
+        Boolean known = hasRowsWithDeletion;
+        if (known == null)
+        {
+            work.spend(SearchSteps.lookedUp(1));
+            hasRowsWithDeletion = known = ConditionEstimate.of(segment, SegmentCondition.hasDeletionOnlyIn("")).share > 0;
+        }
+        return known;
     }
 
     @Nullable
