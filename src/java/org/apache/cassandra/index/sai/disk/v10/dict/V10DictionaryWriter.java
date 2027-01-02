@@ -1127,7 +1127,8 @@ public final class V10DictionaryWriter implements Closeable
 
         int singletonRow = (count == 1 && maxInlineRows >= 1) ? rowIds[0] : -1;
         boolean singletonFreqGt1 = count == 1 && maxInlineRows >= 1 && writeFrequencies && freqs != null && freqs[0] > 1;
-        if (shouldFlushCurrentBlock(termBytes, termOff, termLen, estimateNextPostingBytes(count, singletonRow, singletonFreqGt1)))
+        if (!hasRoomForAnyTerm(termLen)
+            && shouldFlushCurrentBlock(termBytes, termOff, termLen, estimateNextPostingBytes(count, singletonRow, singletonFreqGt1)))
             flushCurrentBlock(false);
 
         recordTermKey(termBytes, termOff, termLen);
@@ -1305,6 +1306,18 @@ public final class V10DictionaryWriter implements Closeable
         int chunksWritten = Math.max(1, entries / V10NumericLeafBlock.CHUNK_SIZE);
         int chunkEst = Math.max(256, (curEst - overhead) / chunksWritten);
         return curEst + chunkEst > budget;
+    }
+
+    /**
+     * Whether {@link #shouldFlushCurrentBlock} is false for all terms of this length, which takes less than the estimate for
+     * one of them.
+     */
+    private boolean hasRoomForAnyTerm(int termLen)
+    {
+        return !isNumeric
+               && stringBlock.entryCount() < maxEntriesPerBlock
+               && leafHeaderOverhead() + stringBlock.maxSectionABytesWithNext(termLen)
+                  + sectionB.maxBytesWithNext(postingsWriter.positionsFilePointer()) <= leafByteBudget();
     }
 
     private boolean shouldFlushCurrentBlock(byte[] nextTerm, int nextTermOff, int nextTermLen, int nextPostingDelta)

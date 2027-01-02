@@ -25,7 +25,7 @@ import java.util.Arrays;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.LikePatterns;
-import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.vint.VIntCoding;
@@ -57,8 +57,8 @@ public final class V10StringLeafBlock
      */
     public static final class Builder
     {
-        private final DataOutputBuffer secA = new DataOutputBuffer(4096);
-        private final DataOutputBuffer entriesBuf = new DataOutputBuffer(4096);
+        private byte[] secA = new byte[4096];
+        private int secALen = 0;
         private byte[] rawKeys = new byte[4096];
         private int rawLen = 0;
         private int[] keyStarts = new int[256];
@@ -72,8 +72,7 @@ public final class V10StringLeafBlock
 
         // Sizing-pass cache committed if the candidate stays in the current block
         private boolean sizedCandidateValid = false;
-        private int sizedNextBlockPrefix = 0;
-        private int sizedSharedWithPrev = 0;
+        private int sizedSharedWithLast = 0;
 
         public Builder()
         {
@@ -81,8 +80,7 @@ public final class V10StringLeafBlock
 
         public void reset()
         {
-            secA.clear();
-            entriesBuf.clear();
+            secALen = 0;
             rawLen = 0;
             entryCount = 0;
             curBlockPrefixLen = 0;
@@ -105,33 +103,39 @@ public final class V10StringLeafBlock
             }
             int nextEntries = entryCount + 1;
             int nextRestarts = (nextEntries + RESTART_INTERVAL - 1) / RESTART_INTERVAL;
-            int nextBlockPrefix = commonPrefix(rawKeys, 0, curBlockPrefixLen, nextTerm, nextTermOff, nextTermLen);
+            int sharedWithLast = commonPrefix(rawKeys, keyStarts[entryCount - 1], keyLens[entryCount - 1], nextTerm, nextTermOff, nextTermLen);
+            int nextBlockPrefix = Math.min(curBlockPrefixLen, sharedWithLast);
             int nextRestartKeyLenSum = restartKeyLenSum;
             int nextNonRestartUpper = nonRestartBytesUpper;
-            int shared = 0;
             if ((entryCount & (RESTART_INTERVAL - 1)) == 0)
             {
                 nextRestartKeyLenSum += nextTermLen;
             }
             else
             {
-                int prevStart = keyStarts[entryCount - 1];
-                int prevLen = keyLens[entryCount - 1];
-                shared = commonPrefix(rawKeys, prevStart, prevLen, nextTerm, nextTermOff, nextTermLen);
-                int suffix = nextTermLen - shared;
+                int suffix = nextTermLen - sharedWithLast;
                 nextNonRestartUpper += 1
-                                       + (shared >= 15 ? VIntCoding.computeUnsignedVIntSize(shared - 15) : 0)
+                                       + (sharedWithLast >= 15 ? VIntCoding.computeUnsignedVIntSize(sharedWithLast - 15) : 0)
                                        + (suffix >= 15 ? VIntCoding.computeUnsignedVIntSize(suffix - 15) : 0)
                                        + suffix;
             }
             sizedCandidateValid = true;
-            sizedNextBlockPrefix = nextBlockPrefix;
-            sizedSharedWithPrev = shared;
+            sizedSharedWithLast = sharedWithLast;
 
             int entriesUpper = (nextRestartKeyLenSum - nextRestarts * nextBlockPrefix) + nextRestarts * 6 + nextNonRestartUpper;
             int restartWidth = entriesUpper > 0xFFFF ? Integer.BYTES : Short.BYTES;
             return VIntCoding.computeUnsignedVIntSize(nextBlockPrefix) + nextBlockPrefix
                    + Short.BYTES + nextRestarts * restartWidth + entriesUpper;
+        }
+
+        /**
+         * Returns at least what {@link #estimatedSectionABytesWithNext} does for any term of this length, without reading it.
+         */
+        public int maxSectionABytesWithNext(int nextTermLen)
+        {
+            int nextRestarts = entryCount / RESTART_INTERVAL + 1;
+            return VIntCoding.MAX_SIZE + Short.BYTES + nextRestarts * (Integer.BYTES + 6) + restartKeyLenSum + nonRestartBytesUpper
+                   + 1 + 2 * VIntCoding.MAX_SIZE + nextTermLen;
         }
 
         public byte[] firstKey()
@@ -186,9 +190,11 @@ public final class V10StringLeafBlock
             }
             else
             {
-                curBlockPrefixLen = sizedCandidateValid
-                                    ? sizedNextBlockPrefix
-                                    : commonPrefix(rawKeys, 0, curBlockPrefixLen, rawKeys, start, termLen);
+                int sharedWithLast = sizedCandidateValid
+                                     ? sizedSharedWithLast
+                                     : commonPrefix(rawKeys, keyStarts[entryCount - 1], keyLens[entryCount - 1], rawKeys, start, termLen);
+                // the last term begins with the prefix of the block
+                curBlockPrefixLen = Math.min(curBlockPrefixLen, sharedWithLast);
                 if ((entryCount & (RESTART_INTERVAL - 1)) == 0)
                 {
                     restartKeyLenSum += termLen;
@@ -196,13 +202,10 @@ public final class V10StringLeafBlock
                 }
                 else
                 {
-                    int shared = sizedCandidateValid
-                                 ? sizedSharedWithPrev
-                                 : commonPrefix(rawKeys, keyStarts[entryCount - 1], keyLens[entryCount - 1], rawKeys, start, termLen);
-                    sharedWithPrev[entryCount] = shared;
-                    int suffix = termLen - shared;
+                    sharedWithPrev[entryCount] = sharedWithLast;
+                    int suffix = termLen - sharedWithLast;
                     nonRestartBytesUpper += 1
-                                            + (shared >= 15 ? VIntCoding.computeUnsignedVIntSize(shared - 15) : 0)
+                                            + (sharedWithLast >= 15 ? VIntCoding.computeUnsignedVIntSize(sharedWithLast - 15) : 0)
                                             + (suffix >= 15 ? VIntCoding.computeUnsignedVIntSize(suffix - 15) : 0)
                                             + suffix;
                 }
@@ -211,79 +214,76 @@ public final class V10StringLeafBlock
             entryCount++;
         }
 
-        public int finishSectionA() throws IOException
+        public int finishSectionA()
         {
-            secA.clear();
-            entriesBuf.clear();
-            if (entryCount == 0)
-            {
-                VIntCoding.writeUnsignedVInt32(0, secA);
-                secA.writeShort(0);
-                return 0;
-            }
+            int blockPrefixLen = entryCount <= 1 ? 0 : curBlockPrefixLen;
+            int restartCount = (entryCount + RESTART_INTERVAL - 1) / RESTART_INTERVAL;
+            int headLen = VIntCoding.computeUnsignedVIntSize(blockPrefixLen) + blockPrefixLen + Short.BYTES;
+            if (restartOffsets.length < restartCount)
+                restartOffsets = new int[Math.max(restartCount, restartOffsets.length * 2)];
+            int maxLen = headLen + restartCount * (Integer.BYTES + 6) + restartKeyLenSum - restartCount * blockPrefixLen + nonRestartBytesUpper;
+            if (secA.length < maxLen)
+                secA = new byte[Math.max(maxLen, secA.length * 2)];
 
-            int blockPrefixLen = entryCount == 1 ? 0 : curBlockPrefixLen;
-            int restartCount = 0;
-
+            // The table before the entries has their offsets, which nearly always fit in a short
+            int entriesStart = headLen + restartCount * Short.BYTES;
+            secALen = entriesStart;
             for (int i = 0; i < entryCount; i++)
             {
-                int curOff = keyStarts[i] + blockPrefixLen;
-                int curRemLen = keyLens[i] - blockPrefixLen;
-                int shared;
                 if ((i & (RESTART_INTERVAL - 1)) == 0)
-                {
-                    if (restartCount == restartOffsets.length)
-                        restartOffsets = Arrays.copyOf(restartOffsets, restartCount * 2);
-                    restartOffsets[restartCount++] = entriesBuf.getLength();
-                    shared = 0;
-                }
-                else
-                {
-                    shared = sharedWithPrev[i] - blockPrefixLen;
-                }
-
-                int suffix = curRemLen - shared;
-                int hi = Math.min(shared, 15);
-                int lo = Math.min(suffix, 15);
-                entriesBuf.writeByte((hi << 4) | lo);
-                if (shared >= 15)
-                    VIntCoding.writeUnsignedVInt32(shared - 15, entriesBuf);
-                if (suffix >= 15)
-                    VIntCoding.writeUnsignedVInt32(suffix - 15, entriesBuf);
-                if (suffix > 0)
-                    entriesBuf.write(rawKeys, curOff + shared, suffix);
+                    restartOffsets[i / RESTART_INTERVAL] = secALen - entriesStart;
+                writeEntry(i, blockPrefixLen);
             }
 
-            int entriesLen = entriesBuf.getLength();
+            int entriesLen = secALen - entriesStart;
             boolean wide = entriesLen > 0xFFFF;
-
-            VIntCoding.writeUnsignedVInt32(blockPrefixLen, secA);
-            if (blockPrefixLen > 0)
-                secA.write(rawKeys, 0, blockPrefixLen);
-            secA.writeShort(restartCount);
             if (wide)
             {
-                for (int i = 0; i < restartCount; i++)
-                    secA.writeInt(restartOffsets[i]);
+                System.arraycopy(secA, entriesStart, secA, headLen + restartCount * Integer.BYTES, entriesLen);
+                entriesStart = headLen + restartCount * Integer.BYTES;
             }
-            else
-            {
-                for (int i = 0; i < restartCount; i++)
-                    secA.writeShort(restartOffsets[i]);
-            }
-            secA.write(entriesBuf.getData(), 0, entriesLen);
 
+            secALen = 0;
+            writeVInt(blockPrefixLen);
+            System.arraycopy(rawKeys, 0, secA, secALen, blockPrefixLen);
+            ByteArrayUtil.putShort(secA, headLen - Short.BYTES, (short) restartCount);
+            for (int i = 0; i < restartCount; i++)
+            {
+                if (wide)
+                    ByteArrayUtil.putInt(secA, headLen + i * Integer.BYTES, restartOffsets[i]);
+                else
+                    ByteArrayUtil.putShort(secA, headLen + i * Short.BYTES, (short) restartOffsets[i]);
+            }
+            secALen = entriesStart + entriesLen;
             return wide ? FLAG_WIDE_SECTION_A : 0;
+        }
+
+        private void writeEntry(int i, int blockPrefixLen)
+        {
+            int shared = (i & (RESTART_INTERVAL - 1)) == 0 ? 0 : sharedWithPrev[i] - blockPrefixLen;
+            int suffix = keyLens[i] - blockPrefixLen - shared;
+            secA[secALen++] = (byte) (Math.min(shared, 15) << 4 | Math.min(suffix, 15));
+            if (shared >= 15)
+                writeVInt(shared - 15);
+            if (suffix >= 15)
+                writeVInt(suffix - 15);
+            System.arraycopy(rawKeys, keyStarts[i] + blockPrefixLen + shared, secA, secALen, suffix);
+            secALen += suffix;
+        }
+
+        private void writeVInt(int value)
+        {
+            secALen += VIntCoding.writeUnsignedVInt32(value, secA, secALen, ByteArrayAccessor.instance);
         }
 
         public byte[] secAData()
         {
-            return secA.getData();
+            return secA;
         }
 
         public int secALength()
         {
-            return secA.getLength();
+            return secALen;
         }
     }
 
