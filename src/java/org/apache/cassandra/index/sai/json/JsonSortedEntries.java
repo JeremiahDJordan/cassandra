@@ -92,6 +92,9 @@ final class JsonSortedEntries extends BatchedEntries
     private JsonSortedEntries byFirst;
     /** Whether this finds only rows that are read for their place, for {@link #byFirst}. */
     private final boolean isByFirst;
+    /** For {@link #byFirst} the entries that it is of. */
+    @Nullable
+    private final JsonSortedEntries ofAll;
     /** For {@link #byFirst} the first value that it has come to, and the one behind which it needn't look now. */
     @Nullable
     private byte[] lastFirstValue;
@@ -119,6 +122,7 @@ final class JsonSortedEntries extends BatchedEntries
         // another search takes longer than to find a few rows more, and every other estimate is too low
         this.batch = (int) Math.min(maxBatch, Math.max(firstBatch, reads + (reads - wanted) / 2));
         this.isByFirst = false;
+        this.ofAll = null;
         try
         {
             view.askForEdges(work);
@@ -151,6 +155,7 @@ final class JsonSortedEntries extends BatchedEntries
         this.isDescending = others.isDescending;
         this.notGone = others.notGone;
         this.isByFirst = true;
+        this.ofAll = others;
         byte[] first = others.after == null ? null : others.firstValue(others.after);
         if (first == null)
             this.start = null;
@@ -208,6 +213,8 @@ final class JsonSortedEntries extends BatchedEntries
             // one with another value is read again when that is reached
             if (placed != null && Arrays.equals(firstValue(placed.place), value))
                 notWhole.add(placed);
+            else
+                addWrittenSince(entry.source, entry.row);
         }
         return true;
     }
@@ -475,7 +482,11 @@ final class JsonSortedEntries extends BatchedEntries
             // a document that has expired since the query began counts, as it does for all entries
             SortedPlace place = row == null ? null : expression.place(hit.key, row, timeOfPlace(), work);
             if (place == null || !Arrays.equals(typedValue(place.sortKey), value))
+            {
                 rejected(hit.found(value), partition.partitionLevelDeletion(), row);
+                if (place != null)
+                    (isByFirst ? ofAll : this).addWrittenSince(hit.source, hit.row);
+            }
             else if (after == null || order.compare(place, after) > 0)
                 ofValue.add(hit.found(place.sortKey));
         }

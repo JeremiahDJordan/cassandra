@@ -79,7 +79,7 @@ public interface SortedEntries extends AutoCloseable
      * Two entries can have the same place, and entries of several places can be for one row.
      *
      * @return the next entry that may match the filter, {@code null} after the last one. One of a replaced document can be
-     * left out, if the newer document isn't missed when it is at the same place
+     * left out, if the newer document isn't missed when it is at the same place. One of a row that was written during the search can come before others that were given
      */
     @Nullable
     Entry next() throws IOException;
