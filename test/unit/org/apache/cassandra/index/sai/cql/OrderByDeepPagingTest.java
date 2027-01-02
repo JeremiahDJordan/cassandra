@@ -52,6 +52,7 @@ import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.pager.PagingState;
@@ -153,6 +154,52 @@ public class OrderByDeepPagingTest extends SAITester
                        + (limit == 0 ? "" : " LIMIT " + limit)
                        + plan;
         assertPages(query, fetchSize, expected);
+    }
+
+    @Test
+    public void testPatterns() throws Throwable
+    {
+        String unindexed = createTable("CREATE TABLE %s (pk int, ck int, label text, category int, PRIMARY KEY (pk, ck))");
+        String indexed = createTable("CREATE TABLE %s (pk int, ck int, label text, category int, PRIMARY KEY (pk, ck))");
+        disableCompaction();
+        Random random = new Random(3);
+        for (int i = 0; i < 4000; i++)
+        {
+            // the strings share long starts, and the same ones are in all segments
+            String label = "shared/start/" + Integer.toString(random.nextInt(2000) + 4000, 5) + (i % 3 == 0 ? "/shared" : "/end");
+            for (String table : new String[]{ unindexed, indexed })
+                execute("INSERT INTO " + KEYSPACE + '.' + table + " (pk, ck, label, category) VALUES (?, ?, ?, ?)", i % 37, i, label, i % 3);
+            if (i == 1999)
+                flush();
+        }
+        flush();
+        SegmentBuilder.updateLastValidSegmentRowId(900);
+        createIndex("CREATE INDEX ON %s(label) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(category) USING 'sai'");
+        SegmentBuilder.updateLastValidSegmentRowId(-1);
+
+        for (String pattern : new String[]{ "label LIKE '%%12%%'", "label LIKE 'shared/%%4/end'", "label LIKE 'shared/start/1_2%%'",
+                                            "label FUZZY 'shared/start/112200/end'~1", "label FUZZY 'shared/start/112200/end'~2", "label REGEX '.*(11|33)2+/.*'" })
+        {
+            checkPatternPages(unindexed, pattern, "");
+            checkPatternPages(unindexed, pattern + " AND category = 1", SORT_THEN_FILTER);
+        }
+    }
+
+    private void checkPatternPages(String unindexed, String where, String plan) throws Throwable
+    {
+        List<UntypedResultSet.Row> rows = new ArrayList<>();
+        execute("SELECT ck, label FROM " + KEYSPACE + '.' + unindexed + " WHERE " + where + " ALLOW FILTERING").forEach(rows::add);
+        assertThat(rows).as(where).isNotEmpty();
+        Comparator<UntypedResultSet.Row> byLabel = Comparator.comparing(row -> row.getString("label"));
+        for (boolean asc : new boolean[]{ true, false })
+        {
+            // a stable sort keeps the order of the keys for the same label
+            List<Integer> expected = rows.stream().sorted(asc ? byLabel : byLabel.reversed()).map(row -> row.getInt("ck")).collect(Collectors.toList());
+            for (int fetchSize : new int[]{ 3, 100 })
+                assertPages("SELECT ck FROM %s WHERE " + where + " ORDER BY label " + (asc ? "ASC" : "DESC") + " LIMIT 300" + plan,
+                            fetchSize, expected.subList(0, Math.min(expected.size(), 300)));
+        }
     }
 
     private TableQueryMetrics.PerTable perTableMetrics()

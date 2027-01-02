@@ -1948,11 +1948,11 @@ public class V10DictionaryTest
                     assertThat(drainOrdered(reader.orderedPostings(null, true, null, true, null, asc, queryContext(), null, 0, empty)))
                         .isEmpty();
 
-                    assertFilteredOrderedMatchesOracle(reader, null, true, null, true, null, asc, null, 0, sparse);
-                    assertFilteredOrderedMatchesOracle(reader, null, true, null, true, null, asc, null, 0, single);
-                    assertFilteredOrderedMatchesOracle(reader, lo, true, hi, false, null, asc, null, 0, sparse);
-                    assertFilteredOrderedMatchesOracle(reader, lo, false, hi, true, null, asc, resume, resumeRow, sparse);
-                    assertFilteredOrderedMatchesOracle(reader, null, true, null, true, null, asc, resume, Integer.MAX_VALUE, sparse);
+                    assertFilteredOrderedMatchesOracle(reader, null, true, null, true, asc, null, 0, sparse);
+                    assertFilteredOrderedMatchesOracle(reader, null, true, null, true, asc, null, 0, single);
+                    assertFilteredOrderedMatchesOracle(reader, lo, true, hi, false, asc, null, 0, sparse);
+                    assertFilteredOrderedMatchesOracle(reader, lo, false, hi, true, asc, resume, resumeRow, sparse);
+                    assertFilteredOrderedMatchesOracle(reader, null, true, null, true, asc, resume, Integer.MAX_VALUE, sparse);
 
                     // Tight walk budget must stop early and report isBudgetExceeded() == true.
                     try (V10DictionaryReader.OrderedPostings bounded = reader.orderedPostings(null, true, null, true, null, asc, queryContext(), null, 0, single, 10L))
@@ -1969,6 +1969,9 @@ public class V10DictionaryTest
                     }
                     // Finite budget without matchingRows must be rejected.
                     assertThatThrownBy(() -> reader.orderedPostings(null, true, null, true, null, asc, queryContext(), null, 0, null, 10L))
+                        .isInstanceOf(IllegalArgumentException.class);
+                    // Nor can matchingRows be combined with an automaton.
+                    assertThatThrownBy(() -> reader.orderedPostings(null, true, null, true, LikePatterns.suffixAutomaton("x"), asc, queryContext(), null, 0, sparse))
                         .isInstanceOf(IllegalArgumentException.class);
                 }
 
@@ -2035,17 +2038,14 @@ public class V10DictionaryTest
             byte[] hi = "term_0320_miss".getBytes(StandardCharsets.UTF_8);
             byte[] resume = "term_0180_miss".getBytes(StandardCharsets.UTF_8);
             int resumeRow = oracle.get("term_0180_miss")[120];
-            CompiledAutomaton suffixAuto = LikePatterns.suffixAutomaton("hit");
 
             try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, false))
             {
                 for (boolean asc : new boolean[]{ true, false })
                 {
-                    assertFilteredOrderedMatchesOracle(reader, null, true, null, true, null, asc, null, 0, sparse);
-                    assertFilteredOrderedMatchesOracle(reader, lo, true, hi, true, null, asc, null, 0, sparse);
-                    assertFilteredOrderedMatchesOracle(reader, lo, true, hi, true, null, asc, resume, resumeRow, sparse);
-                    assertFilteredOrderedMatchesOracle(reader, null, true, null, true, suffixAuto, asc, null, 0, sparse);
-                    assertFilteredOrderedMatchesOracle(reader, lo, true, hi, true, suffixAuto, asc, null, 0, sparse);
+                    assertFilteredOrderedMatchesOracle(reader, null, true, null, true, asc, null, 0, sparse);
+                    assertFilteredOrderedMatchesOracle(reader, lo, true, hi, true, asc, null, 0, sparse);
+                    assertFilteredOrderedMatchesOracle(reader, lo, true, hi, true, asc, resume, resumeRow, sparse);
                 }
             }
         }
@@ -2758,7 +2758,6 @@ public class V10DictionaryTest
                                                            boolean loInc,
                                                            byte[] hi,
                                                            boolean hiInc,
-                                                           CompiledAutomaton auto,
                                                            boolean asc,
                                                            byte[] resumeTerm,
                                                            int resumeRow,
@@ -2766,7 +2765,7 @@ public class V10DictionaryTest
     {
         List<Integer> expectedRows = new ArrayList<>();
         List<byte[]> expectedTerms = new ArrayList<>();
-        try (CloseableIterator<RowIdWithByteComparable> it = reader.orderedPostings(lo, loInc, hi, hiInc, auto, asc, queryContext(), resumeTerm, resumeRow))
+        try (CloseableIterator<RowIdWithByteComparable> it = reader.orderedPostings(lo, loInc, hi, hiInc, null, asc, queryContext(), resumeTerm, resumeRow))
         {
             while (it.hasNext())
             {
@@ -2782,7 +2781,7 @@ public class V10DictionaryTest
 
         List<Integer> actualRows = new ArrayList<>();
         List<byte[]> actualTerms = new ArrayList<>();
-        try (CloseableIterator<RowIdWithByteComparable> it = reader.orderedPostings(lo, loInc, hi, hiInc, auto, asc, queryContext(), resumeTerm, resumeRow, matchingRows))
+        try (CloseableIterator<RowIdWithByteComparable> it = reader.orderedPostings(lo, loInc, hi, hiInc, null, asc, queryContext(), resumeTerm, resumeRow, matchingRows))
         {
             while (it.hasNext())
             {

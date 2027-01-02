@@ -24,7 +24,6 @@ import java.nio.ByteOrder;
 import java.util.Arrays;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.db.marshal.ByteArrayAccessor;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.FastByteOperations;
@@ -923,7 +922,9 @@ public final class V10StringLeafBlock
     {
         final ParsedLeaf leaf = new ParsedLeaf();
         public int[] dfaStack = new int[256];
-        byte[] secACopy = new byte[4096];
+        // made when it is needed
+        @Nullable
+        byte[] secACopy;
         byte[] termBuf = new byte[256];
 
         void ensureDfaCapacity(int needed)
@@ -940,8 +941,8 @@ public final class V10StringLeafBlock
 
         byte[] copySecAToArray(ByteBuffer secA, int off, int len)
         {
-            if (secACopy.length < len)
-                secACopy = new byte[Math.max(len, secACopy.length * 2)];
+            if (secACopy == null || secACopy.length < len)
+                secACopy = new byte[Math.max(len, secACopy == null ? 4096 : secACopy.length * 2)];
             if (secA.hasArray() || secA.isDirect())
             {
                 FastByteOperations.copy(secA, off, secACopy, 0, len);
@@ -959,8 +960,8 @@ public final class V10StringLeafBlock
         {
             if ((long) dfaStack.length * Integer.BYTES > maxScanBytes)
                 dfaStack = new int[256];
-            if (secACopy.length > maxCopyBytes)
-                secACopy = new byte[4096];
+            if (secACopy != null && secACopy.length > maxCopyBytes)
+                secACopy = null;
             if (termBuf.length > maxCopyBytes)
                 termBuf = new byte[256];
         }
@@ -2370,8 +2371,7 @@ public final class V10StringLeafBlock
     }
 
     /**
-     * Lazy term decoder stepping through {@code [fromIdx, toIdx)} in ascending or descending order,
-     * filtering LIKE automata directly on slices before copying matching terms.
+     * Lazy term decoder stepping through {@code [fromIdx, toIdx)} in ascending or descending order.
      */
     public static final class TermCursor
     {
@@ -2390,7 +2390,7 @@ public final class V10StringLeafBlock
         private int prevRemLen;
         private byte[] keyBuf = new byte[128];
 
-        // Descending 8-entry restart-bucket state (stores only accepted terms)
+        // Descending 8-entry restart-bucket state
         private int descBucket;
         private int descPosInBucket;
         private final byte[][] bucketTerms = new byte[RESTART_INTERVAL][];
@@ -2550,11 +2550,11 @@ public final class V10StringLeafBlock
             }
         }
 
-        public boolean next(@Nullable CompiledAutomaton automaton) throws CorruptIndexException
+        public boolean nextTerm() throws CorruptIndexException
         {
             if (fromIdx >= toIdx)
                 return false;
-            return ascending ? nextAsc(automaton) : nextDesc(automaton);
+            return ascending ? nextAsc() : nextDesc();
         }
 
         public byte[] currentTerm()
@@ -2597,7 +2597,7 @@ public final class V10StringLeafBlock
             return Arrays.copyOf(keyBuf, totalLen);
         }
 
-        private boolean nextAsc(@Nullable CompiledAutomaton automaton) throws CorruptIndexException
+        private boolean nextAsc() throws CorruptIndexException
         {
             while (curIdx < toIdx)
             {
@@ -2616,7 +2616,7 @@ public final class V10StringLeafBlock
                     FastByteOperations.copy(buf, leaf.entrySuffixOff, keyBuf, leaf.blockPrefixLen + shared, suffixLen);
 
                 int idx = curIdx++;
-                if (idx >= fromIdx && (automaton == null || LikePatterns.accepts(automaton, keyBuf, 0, totalLen)))
+                if (idx >= fromIdx)
                 {
                     matchedTerm = Arrays.copyOf(keyBuf, totalLen);
                     matchedEntryIdx = idx;
@@ -2626,7 +2626,7 @@ public final class V10StringLeafBlock
             return false;
         }
 
-        private boolean nextDesc(@Nullable CompiledAutomaton automaton) throws CorruptIndexException
+        private boolean nextDesc() throws CorruptIndexException
         {
             int minBucket = fromIdx / RESTART_INTERVAL;
             while (true)
@@ -2663,7 +2663,7 @@ public final class V10StringLeafBlock
                     if (suffixLen > 0)
                         FastByteOperations.copy(buf, leaf.entrySuffixOff, keyBuf, leaf.blockPrefixLen + shared, suffixLen);
 
-                    if (idx >= fromIdx && (automaton == null || LikePatterns.accepts(automaton, keyBuf, 0, totalLen)))
+                    if (idx >= fromIdx)
                     {
                         bucketTerms[count] = Arrays.copyOf(keyBuf, totalLen);
                         bucketIndices[count] = idx;

@@ -1997,7 +1997,7 @@ public final class V10DictionaryReader implements Closeable
         public boolean next() throws IOException
         {
             closePostings();
-            while (!terms.next(null))
+            while (!terms.nextTerm())
             {
                 if (nextBlock < 0L)
                     return false;
@@ -2305,7 +2305,7 @@ public final class V10DictionaryReader implements Closeable
      * Returns an ordered stream of {@link RowIdWithByteComparable} over {@code [lower, upper]} (ASC or DESC),
      * restricting emitted segment row IDs to {@code matchingRows} when non-null.
      *
-     * @param matchingRows optional bitset of accepted segment row IDs, or {@code null} for all rows
+     * @param matchingRows optional bitset of accepted segment row IDs, or {@code null} for all rows and with an automaton
      */
     public OrderedPostings orderedPostings(@Nullable byte[] lower,
                                            boolean lowerInclusive,
@@ -2341,6 +2341,7 @@ public final class V10DictionaryReader implements Closeable
     {
         Preconditions.checkArgument(matchingRows != null || maxWalkedPostings == Long.MAX_VALUE,
                                     "maxWalkedPostings requires matchingRows");
+        Preconditions.checkArgument(matchingRows == null || automaton == null, "matchingRows can't be used with an automaton");
         if (resumeTerm != null)
         {
             if (ascending && (lower == null || Arrays.compareUnsigned(resumeTerm, lower) > 0))
@@ -2919,6 +2920,55 @@ public final class V10DictionaryReader implements Closeable
         }
     }
 
+    /**
+     * The entries of a block whose strings an automaton accepts, in either direction.
+     */
+    private final class MatchingEntries implements V10StringLeafBlock.EntryIndexVisitor
+    {
+        private final CompiledAutomaton automaton;
+        private final boolean ascending;
+        @Nullable
+        private final V10UpperTrie.DfaLiveTable dfaTable;
+        private final V10StringLeafBlock.ScanState scanState = new V10StringLeafBlock.ScanState();
+        private int[] entries = new int[16];
+        private int count;
+        private int position;
+
+        private MatchingEntries(CompiledAutomaton automaton, @Nullable V10UpperTrie.DfaLiveTable dfaTable, boolean ascending)
+        {
+            this.automaton = automaton;
+            this.dfaTable = dfaTable;
+            this.ascending = ascending;
+        }
+
+        private void reset(V10BlockCodec.BlockView view, int fromIdx, int toIdx) throws IOException
+        {
+            count = 0;
+            V10StringLeafBlock.scanAutomatonTerms(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                  fromIdx, toIdx, automaton, dfaTable, scanState, this, termsPath);
+            position = ascending ? -1 : count;
+        }
+
+        @Override
+        public void visit(int entryIdx)
+        {
+            if (count == entries.length)
+                entries = Arrays.copyOf(entries, count * 2);
+            entries[count++] = entryIdx;
+        }
+
+        private boolean next()
+        {
+            position += ascending ? 1 : -1;
+            return position >= 0 && position < count;
+        }
+
+        private int current()
+        {
+            return entries[position];
+        }
+    }
+
     private final class OrderedPostingsIterator extends AbstractIterator<RowIdWithByteComparable> implements OrderedPostings
     {
         @Nullable
@@ -2940,6 +2990,9 @@ public final class V10DictionaryReader implements Closeable
         private final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
         @Nullable
         private final V10StringLeafBlock.TermCursor stringCursor;
+        // the entries of the block that the automaton accepts, null without one
+        @Nullable
+        private final MatchingEntries matchingEntries;
         @Nullable
         private final V10NumericLeafBlock.TermCursor numericCursor;
 
@@ -2973,7 +3026,6 @@ public final class V10DictionaryReader implements Closeable
 
         private boolean resumePending;
         private boolean secALoaded;
-        private boolean secBReady;
         private int inlinePos;
         private int inlineLimit;
         private int pendingRowId = -1;
@@ -3014,6 +3066,10 @@ public final class V10DictionaryReader implements Closeable
             this.ascending = ascending;
             this.context = context;
             this.stringCursor = meta.isNumeric ? null : new V10StringLeafBlock.TermCursor();
+            V10UpperTrie.DfaLiveTable dfaTable = !meta.isNumeric && effectiveAutomaton != null && meta.numBlocks > 1
+                                                 ? V10UpperTrie.DfaLiveTable.forAutomaton(effectiveAutomaton)
+                                                 : null;
+            this.matchingEntries = meta.isNumeric || effectiveAutomaton == null ? null : new MatchingEntries(effectiveAutomaton, dfaTable, ascending);
             this.numericCursor = meta.isNumeric ? new V10NumericLeafBlock.TermCursor() : null;
             this.matchingRows = matchingRows;
 
@@ -3080,12 +3136,27 @@ public final class V10DictionaryReader implements Closeable
                 }
             }
 
-            if (!meta.isNumeric && effectiveAutomaton != null && meta.numBlocks > 1)
+            if (dfaTable != null)
             {
-                V10UpperTrie.DfaLiveTable dfaTable = V10UpperTrie.DfaLiveTable.forAutomaton(effectiveAutomaton);
-                if (dfaTable != null)
+                if (!dfaTable.isStartLive())
                 {
-                    if (!dfaTable.isStartLive())
+                    this.firstBlockPos = -1L;
+                    this.lastBlockPos = -1L;
+                    this.candidateOffsets = null;
+                    this.nextBlockPos = -1L;
+                    this.exhausted = true;
+                    this.termsSource = null;
+                    this.termsCursor = null;
+                    return;
+                }
+                if (!(lower == null && upper == null && dfaTable.isAllBytesLive()))
+                {
+                    V10UpperTrie.BlockOffsetCollector collector = new V10UpperTrie.BlockOffsetCollector();
+                    V10UpperTrie.collectAutomatonBlocks(termsFile, meta.trieRoot,
+                                                        meta.lastBlockStart - meta.blocksStart,
+                                                        meta.blocksEnd - meta.blocksStart,
+                                                        lower, upper, dfaTable, context, false, collector);
+                    if (collector.count == 0)
                     {
                         this.firstBlockPos = -1L;
                         this.lastBlockPos = -1L;
@@ -3096,34 +3167,15 @@ public final class V10DictionaryReader implements Closeable
                         this.termsCursor = null;
                         return;
                     }
-                    if (!(lower == null && upper == null && dfaTable.isAllBytesLive()))
-                    {
-                        V10UpperTrie.BlockOffsetCollector collector = new V10UpperTrie.BlockOffsetCollector();
-                        V10UpperTrie.collectAutomatonBlocks(termsFile, meta.trieRoot,
-                                                            meta.lastBlockStart - meta.blocksStart,
-                                                            meta.blocksEnd - meta.blocksStart,
-                                                            lower, upper, dfaTable, context, false, collector);
-                        if (collector.count == 0)
-                        {
-                            this.firstBlockPos = -1L;
-                            this.lastBlockPos = -1L;
-                            this.candidateOffsets = null;
-                            this.nextBlockPos = -1L;
-                            this.exhausted = true;
-                            this.termsSource = null;
-                            this.termsCursor = null;
-                            return;
-                        }
-                        this.firstBlockPos = meta.blocksStart + collector.startRel;
-                        this.lastBlockPos = meta.blocksStart + collector.endRel;
-                        this.candidateOffsets = Arrays.copyOf(collector.offsets, collector.count);
-                        this.candidateIdx = ascending ? 0 : collector.count - 1;
-                        this.nextBlockPos = -1L;
-                        this.exhausted = false;
-                        this.termsSource = new V10RebuffererPageSource(termsFile);
-                        this.termsCursor = new V10PageCursor(this.termsSource);
-                        return;
-                    }
+                    this.firstBlockPos = meta.blocksStart + collector.startRel;
+                    this.lastBlockPos = meta.blocksStart + collector.endRel;
+                    this.candidateOffsets = Arrays.copyOf(collector.offsets, collector.count);
+                    this.candidateIdx = ascending ? 0 : collector.count - 1;
+                    this.nextBlockPos = -1L;
+                    this.exhausted = false;
+                    this.termsSource = new V10RebuffererPageSource(termsFile);
+                    this.termsCursor = new V10PageCursor(this.termsSource);
+                    return;
                 }
             }
 
@@ -3262,42 +3314,18 @@ public final class V10DictionaryReader implements Closeable
                 }
                 if (blockLoaded)
                 {
-                    if (!meta.isNumeric && automaton != null)
+                    while (ascending ? numCursorIdx < numEndIdx : numCursorIdx >= numEndIdx)
                     {
-                        while (stringCursor.next(automaton))
+                        int idx = numCursorIdx;
+                        numCursorIdx = ascending ? numCursorIdx + 1 : numCursorIdx - 1;
+                        if (context != null)
+                            context.checkpointPeriodically(++skipped);
+                        if (matchEntry(idx))
+                            return true;
+                        if (walkedPostings >= maxWalkedPostings)
                         {
-                            if (context != null)
-                                context.checkpointPeriodically(++skipped);
-                            if (!secBReady)
-                            {
-                                V10BlockCodec.ensureSectionBLoaded(termsCursor, currentBlockPos, view);
-                                secBCursor.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, termsPath);
-                                secBReady = true;
-                            }
-                            if (matchEntry(stringCursor.currentEntryIdx(), stringCursor.currentTerm()))
-                                return true;
-                            if (walkedPostings >= maxWalkedPostings)
-                            {
-                                budgetExceeded = true;
-                                return false;
-                            }
-                        }
-                    }
-                    else
-                    {
-                        while (ascending ? numCursorIdx < numEndIdx : numCursorIdx >= numEndIdx)
-                        {
-                            int idx = numCursorIdx;
-                            numCursorIdx = ascending ? numCursorIdx + 1 : numCursorIdx - 1;
-                            if (context != null)
-                                context.checkpointPeriodically(++skipped);
-                            if (matchEntry(idx, null))
-                                return true;
-                            if (walkedPostings >= maxWalkedPostings)
-                            {
-                                budgetExceeded = true;
-                                return false;
-                            }
+                            budgetExceeded = true;
+                            return false;
                         }
                     }
                     blockLoaded = false;
@@ -3307,7 +3335,7 @@ public final class V10DictionaryReader implements Closeable
             }
         }
 
-        private boolean matchEntry(int idx, @Nullable byte[] predecodedTerm) throws IOException
+        private boolean matchEntry(int idx) throws IOException
         {
             boolean checkResume = resumePending;
             resumePending = false;
@@ -3320,7 +3348,7 @@ public final class V10DictionaryReader implements Closeable
                 int rowId = secBEntry.singletonRowId;
                 if (rowId < minMatchingRow || rowId > maxMatchingRow || !matchingRows.get(rowId))
                     return false;
-                byte[] term = predecodedTerm != null ? predecodedTerm : decodeEntryTerm(idx);
+                byte[] term = decodeEntryTerm(idx);
                 if (checkResume && rowId < resumeRow && Arrays.equals(term, resumeTerm))
                     return false;
                 currentTermBytes = term;
@@ -3335,7 +3363,7 @@ public final class V10DictionaryReader implements Closeable
                 int count = secBEntry.collectInlineFiltered(minMatchingRow, maxMatchingRow, matchingRows, inlineMatchedRows);
                 if (count == 0)
                     return false;
-                byte[] term = predecodedTerm != null ? predecodedTerm : decodeEntryTerm(idx);
+                byte[] term = decodeEntryTerm(idx);
                 int start = 0;
                 if (checkResume && Arrays.equals(term, resumeTerm))
                 {
@@ -3355,11 +3383,10 @@ public final class V10DictionaryReader implements Closeable
             {
                 walkedPostings++;
                 int startTarget = minMatchingRow;
-                byte[] term = predecodedTerm;
+                byte[] term = null;
                 if (checkResume)
                 {
-                    if (term == null)
-                        term = decodeEntryTerm(idx);
+                    term = decodeEntryTerm(idx);
                     if (Arrays.equals(term, resumeTerm))
                     {
                         if (resumeRow > maxMatchingRow)
@@ -3486,7 +3513,15 @@ public final class V10DictionaryReader implements Closeable
                             return true;
                         }
                     }
-                    else if (stringCursor.next(automaton))
+                    else if (matchingEntries != null)
+                    {
+                        if (matchingEntries.next())
+                        {
+                            openTermPostings(stringCursor.decodeAt(matchingEntries.current()), matchingEntries.current());
+                            return true;
+                        }
+                    }
+                    else if (stringCursor.nextTerm())
                     {
                         openTermPostings(stringCursor.currentTerm(), stringCursor.currentEntryIdx());
                         return true;
@@ -3532,7 +3567,7 @@ public final class V10DictionaryReader implements Closeable
                     blkPos = nextBlockPos;
                 }
                 currentBlockPos = blkPos;
-                boolean sectionBFirst = matchingRows != null && automaton == null
+                boolean sectionBFirst = matchingRows != null
                                         && !(blkPos == firstBlockPos && lower != null)
                                         && !(blkPos == lastBlockPos && upper != null);
                 if (sectionBFirst)
@@ -3607,27 +3642,17 @@ public final class V10DictionaryReader implements Closeable
 
                 if (matchingRows != null)
                 {
-                    if (!meta.isNumeric && automaton != null)
+                    if (secALoaded)
                     {
-                        stringCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount,
-                                           view.flags, fromIdx, toIdx, ascending, termsPath);
-                        secBReady = false;
+                        if (meta.isNumeric)
+                            numericCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, meta.fixedValueLength, termsPath);
+                        else
+                            stringCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                               view.flags, fromIdx, toIdx, ascending, termsPath);
                     }
-                    else
-                    {
-                        if (secALoaded)
-                        {
-                            if (meta.isNumeric)
-                                numericCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, meta.fixedValueLength, termsPath);
-                            else
-                                stringCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount,
-                                                   view.flags, fromIdx, toIdx, ascending, termsPath);
-                        }
-                        secBCursor.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, termsPath);
-                        secBReady = true;
-                        numCursorIdx = ascending ? fromIdx : toIdx - 1;
-                        numEndIdx = ascending ? toIdx : fromIdx;
-                    }
+                    secBCursor.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, termsPath);
+                    numCursorIdx = ascending ? fromIdx : toIdx - 1;
+                    numEndIdx = ascending ? toIdx : fromIdx;
                 }
                 else if (meta.isNumeric)
                 {
@@ -3639,6 +3664,8 @@ public final class V10DictionaryReader implements Closeable
                 {
                     stringCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount,
                                        view.flags, fromIdx, toIdx, ascending, termsPath);
+                    if (matchingEntries != null)
+                        matchingEntries.reset(view, fromIdx, toIdx);
                 }
                 blockLoaded = true;
                 return true;
