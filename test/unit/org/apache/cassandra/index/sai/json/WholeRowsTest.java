@@ -44,6 +44,7 @@ import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
+import org.apache.cassandra.index.json.search.JsonSearchMetrics;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -327,6 +328,43 @@ public class WholeRowsTest extends JsonIndexTester
         UpdatedRowsCache.maxBytes = 0;
         ReplacedJsonDocumentsTest.openAgain(table, index);
         assertAnswers(0);
+    }
+
+    /**
+     * However much room there is, no search makes again what one before it has made or found no room for.
+     */
+    @Test
+    public void testNothingMadeAgain() throws Throwable
+    {
+        for (int id = 0; id < 900; id++)
+            execute("UPDATE %s USING TIMESTAMP 20 SET a = ? WHERE id = ?", 5000 + id, id);
+        flush();
+        update(50, 950, 30, "b = 3");
+        flush();
+        update(100, 1000, 40, "a = 6000");
+        flush();
+        String count = "SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": {\"$gte\": 5000}, \"b\": {\"$lt\": 9}}}')";
+        long expected = executeLocalSearch(count).one().getLong("count");
+        for (long bytes : new long[]{ 0, 300, 1000, 2000, 4000, 8000, 1 << 20 })
+        {
+            UpdatedRowsCache.instance().setCapacity(0);
+            assertThat(UpdatedRowsCache.bytes()).isZero();
+            UpdatedRowsCache.instance().setCapacity(bytes);
+            long refused = JsonSearchMetrics.refusedUpdatedRows.getCount();
+            for (int i = 0; i < 2; i++)
+                assertThat(executeLocalSearch(count).one().getLong("count")).as("%s bytes", bytes).isEqualTo(expected);
+            long made = UpdatedRowsCache.metrics().misses();
+            long found = UpdatedRowsCache.metrics().hits();
+            assertThat(UpdatedRowsCache.bytes()).isLessThanOrEqualTo(bytes);
+            if (bytes == 0)
+                assertThat(JsonSearchMetrics.refusedUpdatedRows.getCount()).isGreaterThan(refused);
+            refused = JsonSearchMetrics.refusedUpdatedRows.getCount();
+            assertThat(executeLocalSearch(count).one().getLong("count")).as("%s bytes", bytes).isEqualTo(expected);
+            assertThat(UpdatedRowsCache.metrics().misses()).as("made with %s bytes", bytes).isEqualTo(made);
+            assertThat(JsonSearchMetrics.refusedUpdatedRows.getCount()).as("refused with %s bytes", bytes).isEqualTo(refused);
+            if (bytes == 1 << 20)
+                assertThat(UpdatedRowsCache.metrics().hits()).isGreaterThan(found);
+        }
     }
 
     /**

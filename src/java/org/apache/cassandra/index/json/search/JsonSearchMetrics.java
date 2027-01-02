@@ -50,6 +50,9 @@ public final class JsonSearchMetrics
 
     /** Entries that the cache of filters has thrown out for others. */
     public static final Counter evictedFilters = Metrics.counter(factory.createMetricName("EvictedFilters"));
+    /** How often a search found no room for what it would have kept of updated rows, and how often something went for others. */
+    public static final Counter refusedUpdatedRows = Metrics.counter(factory.createMetricName("RefusedUpdatedRows"));
+    public static final Counter evictedUpdatedRows = Metrics.counter(factory.createMetricName("EvictedUpdatedRows"));
     /** What searches of updated rows keep for the next ones. */
     public static final Gauge<Long> updatedRowsCacheBytes = Metrics.register(factory.createMetricName("UpdatedRowsCacheBytes"), UpdatedRowsCache::bytes);
 
