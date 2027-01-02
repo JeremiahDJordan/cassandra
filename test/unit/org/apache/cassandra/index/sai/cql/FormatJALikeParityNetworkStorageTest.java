@@ -194,6 +194,34 @@ public class FormatJALikeParityNetworkStorageTest
             }
         }
 
+        @Test
+        public void testPagesOfTrieAreLoadedTogether() throws Throwable
+        {
+            SAIUtil.setCurrentVersion(Version.JA);
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, v text)");
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+            // the trie over the starts of the blocks is large, as it has all of the long starts
+            List<Object[]> endWith99 = new ArrayList<>();
+            for (int i = 0; i < 20000; i++)
+            {
+                if (i / 200 == 50)
+                    continue;
+                execute("INSERT INTO %s (pk, v) VALUES (?, ?)", i, String.format("a%03d%s%03d", i / 200, "e".repeat(200), i % 200));
+                if (i % 100 == 99)
+                    endWith99.add(row(i));
+            }
+            // in the last block of the strings with 049, whose starts don't match the pattern below
+            execute("INSERT INTO %s (pk, v) VALUES (-1, 'a050x')");
+            flush();
+
+            // has to walk through the whole trie
+            assertTermsWaits("v LIKE 'a%%_zz'", 25, 8);
+            ChunkCache.instance.clear();
+            assertRowsIgnoringOrder(execute("SELECT pk FROM %s WHERE v LIKE 'a%%_99'"), endWith99.toArray(new Object[0][]));
+            ChunkCache.instance.clear();
+            assertRows(execute("SELECT pk FROM %s WHERE v LIKE 'a_50x'"), row(-1));
+        }
+
         private void assertTermsWaits(String filter, int minPages, int maxWaits) throws Throwable
         {
             ChunkCache.instance.clear();

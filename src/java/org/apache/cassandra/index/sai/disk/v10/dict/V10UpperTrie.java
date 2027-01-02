@@ -22,6 +22,7 @@ import java.lang.ref.SoftReference;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.function.IntPredicate;
@@ -36,7 +37,10 @@ import org.apache.cassandra.io.tries.TrieSerializer;
 import org.apache.cassandra.io.tries.Walker;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.LoadedPages;
+import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.PageChecksums;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.SizedInts;
@@ -58,6 +62,8 @@ import org.apache.lucene.util.automaton.CompiledAutomaton;
 public final class V10UpperTrie
 {
     private static final int MAX_WALK_DEPTH = 1024 + 64;
+    /** How often a walk is done again after the load of missing pages. After that it waits for each page. */
+    private static final int MAX_ROUNDS = 10;
 
     private V10UpperTrie()
     {
@@ -1052,11 +1058,45 @@ public final class V10UpperTrie
         out.reset();
         if (!table.isStartLive())
             return;
-        try (AutomatonWalker walker = new AutomatonWalker(termsFile.instantiateRebufferer(null, ReadPattern.RANDOM),
-                                                          trieRoot, lastBlockRel, blocksSpan,
-                                                          lower, upper, table, context, isBounded, out, termsFile.path()))
+        // the walk leaves out what is below a missing page, and is done again after the load of these pages
+        boolean loadsAhead = context != null && termsFile.rebuffererFactory().usesChunkCache();
+        for (int round = 0; ; round++)
         {
-            walker.collect();
+            List<LoadedPages.NotLoadedException> missing = new ArrayList<>(0);
+            Rebufferer source = loadsAhead && round < MAX_ROUNDS ? new LoadedPages(termsFile)
+                                                                 : termsFile.instantiateRebufferer(null, ReadPattern.RANDOM);
+            try (AutomatonWalker walker = new AutomatonWalker(source, trieRoot, lastBlockRel, blocksSpan,
+                                                              lower, upper, table, context, isBounded, out, termsFile.path(), missing))
+            {
+                walker.collect();
+            }
+            catch (LoadedPages.NotLoadedException e)
+            {
+                missing.add(e);
+            }
+            if (missing.isEmpty())
+                return;
+            loadPages(missing, context);
+            out.reset();
+        }
+    }
+
+    /**
+     * Loads as many of the pages as the query may load at once, and at least one.
+     */
+    private static void loadPages(List<LoadedPages.NotLoadedException> missing, QueryContext context)
+    {
+        try (Prefetches prefetches = context.prefetches().part())
+        {
+            int asked = 0;
+            while (asked < missing.size() && missing.get(asked).ask(prefetches))
+                asked++;
+            prefetches.start();
+            for (int i = 0; i < Math.max(1, asked); i++)
+            {
+                context.checkpoint();
+                missing.get(i).load();
+            }
         }
     }
 
@@ -1074,6 +1114,8 @@ public final class V10UpperTrie
         private final boolean isBounded;
         private final BlockOffsetCollector out;
         private final String filePath;
+        // the results are incomplete if there are any
+        private final List<LoadedPages.NotLoadedException> missing;
 
         private long minRel;
         private long maxRel;
@@ -1093,7 +1135,8 @@ public final class V10UpperTrie
                         @Nullable QueryContext context,
                         boolean isBounded,
                         BlockOffsetCollector out,
-                        String filePath)
+                        String filePath,
+                        List<LoadedPages.NotLoadedException> missing)
         {
             super(source, root, ByteComparable.Version.OSS50);
             this.lastBlockRel = lastBlockRel;
@@ -1105,12 +1148,22 @@ public final class V10UpperTrie
             this.isBounded = isBounded;
             this.out = out;
             this.filePath = filePath;
+            this.missing = missing;
         }
 
         void collect() throws CorruptIndexException
         {
-            this.minRel = lower == null ? 0L : floorRel(lower);
+            try
+            {
+                this.minRel = lower == null ? 0L : floorRel(lower);
+            }
+            catch (LoadedPages.NotLoadedException e)
+            {
+                addMissing(e);
+            }
             this.maxRel = upper == null ? lastBlockRel : floorRel(upper);
+            if (!missing.isEmpty())
+                return;
             out.startRel = minRel;
             out.endRel = maxRel;
             if (minRel > maxRel)
@@ -1217,9 +1270,17 @@ public final class V10UpperTrie
                         int ns = table.stepLive(state, c);
                         if (ns >= 0)
                         {
-                            top = pushNode(out.frameChildren[frameBase + i], ns, depth + 1,
-                                           onLower && c == lb, onUpper && c == ub,
-                                           frameBase + k, top);
+                            try
+                            {
+                                top = pushNode(out.frameChildren[frameBase + i], ns, depth + 1,
+                                               onLower && c == lb, onUpper && c == ub,
+                                               frameBase + k, top);
+                            }
+                            catch (LoadedPages.NotLoadedException e)
+                            {
+                                addMissing(e);
+                                lastChildMaxEmitted = true;
+                            }
                         }
                     }
                 }
@@ -1236,14 +1297,22 @@ public final class V10UpperTrie
                         int gapLo = Math.max(c + 1, lb);
                         int strictHi = hasNext ? Math.min(nextC - 1, ub) : Math.min(255, ub);
                         boolean needSpill = gapLo <= strictHi && table.hasLiveByte(state, gapLo, strictHi);
-                        if (!needSpill && hasNext && nextC >= lb && nextC <= ub)
-                            needSpill = canSpillIntoChild(state, nextC, out.frameChildren[frameBase + i + 1]);
-                        if (needSpill)
+                        try
                         {
-                            emitMaxLeaf(childPos);
-                            lastChildMaxEmitted = true;
-                            if (stopped)
-                                return;
+                            if (!needSpill && hasNext && nextC >= lb && nextC <= ub)
+                                needSpill = canSpillIntoChild(state, nextC, out.frameChildren[frameBase + i + 1]);
+                            if (needSpill)
+                            {
+                                // also if a page is missing, so that the nodes above don't go down to it again
+                                lastChildMaxEmitted = true;
+                                emitMaxLeaf(childPos);
+                                if (stopped)
+                                    return;
+                            }
+                        }
+                        catch (LoadedPages.NotLoadedException e)
+                        {
+                            addMissing(e);
                         }
                     }
 
@@ -1358,6 +1427,12 @@ public final class V10UpperTrie
                     throw new CorruptIndexException("Invalid upper trie child pointer " + firstChild + " from " + position, filePath);
                 visit(firstChild);
             }
+        }
+
+        private void addMissing(LoadedPages.NotLoadedException page)
+        {
+            if (missing.isEmpty() || PageAware.pageStart(missing.get(missing.size() - 1).position) != PageAware.pageStart(page.position))
+                missing.add(page);
         }
 
         private void visit(long nodePos)
