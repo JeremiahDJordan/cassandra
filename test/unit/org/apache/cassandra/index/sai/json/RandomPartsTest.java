@@ -147,6 +147,7 @@ public class RandomPartsTest extends JsonIndexTester
     public void restore()
     {
         SharedRows.rowsOfAPart = 1 << 18;
+        VersionPairs.InMemory.minAddedBeforeCleanUp = 4096;
         UpdatedRowsCache.maxBytes = 16 << 20;
         ConditionChoice.readsWithoutIndex = -1;
         RandomRowIndexTest.setBatches(false);
@@ -222,6 +223,7 @@ public class RandomPartsTest extends JsonIndexTester
             columnsUsed = new TreeSet<>(all.subList(0, maxColumns / 2 + random.nextInt(1 + maxColumns / 2)));
         }
         SharedRows.rowsOfAPart = random.nextBoolean() ? 2 : 1 << 18;
+        VersionPairs.InMemory.minAddedBeforeCleanUp = random.nextBoolean() ? 2 : 4096;
         // whether what a flush adds is looked up, or found with a walk through all rows
         RandomRowIndexTest.setBatches(random.nextBoolean());
         // what searches keep for others can go at any time

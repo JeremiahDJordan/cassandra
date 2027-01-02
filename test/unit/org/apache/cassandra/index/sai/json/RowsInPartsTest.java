@@ -130,6 +130,7 @@ public class RowsInPartsTest extends JsonIndexTester
     public void restore()
     {
         SharedRows.rowsOfAPart = 1 << 18;
+        VersionPairs.InMemory.minAddedBeforeCleanUp = 4096;
         UpdatedRowsCache.maxBytes = maxBytes;
         addsColumn = false;
     }
@@ -449,6 +450,7 @@ public class RowsInPartsTest extends JsonIndexTester
         String ofVectors = createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
         // the comparison of two SSTables in several pieces, and nothing kept between searches
         SharedRows.rowsOfAPart = List.of(64, 1000, 1 << 18).get(random.nextInt(3));
+        VersionPairs.InMemory.minAddedBeforeCleanUp = random.nextBoolean() ? 1 + random.nextInt(100) : 4096;
         UpdatedRowsCache.maxBytes = random.nextInt(4) == 0 ? random.nextInt(3000) : maxBytes;
         setup = "seed " + seed + ", " + rows + " rows, times of mode " + mode + ", " + ttlShare + "% with a TTL" + (purges ? ", purges" : "") + ", comparisons in pieces of " + SharedRows.rowsOfAPart + ", cache of " + UpdatedRowsCache.maxBytes;
 
