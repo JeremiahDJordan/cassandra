@@ -28,10 +28,14 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 import com.google.common.base.Suppliers;
+import com.google.common.hash.HashCode;
+import com.google.common.hash.Hasher;
+import com.google.common.hash.Hashing;
 
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -89,6 +93,9 @@ final class DividedRows
     /** The keys of the segments among them. */
     @Nullable
     private final Set<String> others;
+    /** See {@link #leftOut}. */
+    @Nullable
+    private HashCode keysOfOthers;
     /** For some segments all divided rows. */
     private final FixedBitSet[] marked;
 
@@ -450,6 +457,39 @@ final class DividedRows
                 tests.put(view.searchedShard(source - view.segments().size()), decided().listed(rows, which, count));
         }
         return SegmentCondition.notRowsOf(lists, tests);
+    }
+
+    /**
+     * @return whether {@link #isWhole} holds for all rows of a segment
+     */
+    boolean leavesOutNone(JsonIndexView.Segment segment)
+    {
+        return !hasRows(sources.indexOf(segment));
+    }
+
+    /**
+     * @return what stands for the rows of a segment that {@link #isWhole} leaves out, {@code null} if a memtable has a part of some, as their number changes with each write
+     */
+    @Nullable
+    HashCode leftOut(JsonIndexView.Segment segment)
+    {
+        int source = sources.indexOf(segment);
+        if (inMemory.get(source) != null)
+            return null;
+        if (keysOfOthers == null)
+            keysOfOthers = nameOf(others == null ? keysOf(view.segments()) : others);
+        return keysOfOthers;
+    }
+
+    /**
+     * @return the same for the same strings
+     */
+    static HashCode nameOf(Collection<String> strings)
+    {
+        Hasher hasher = Hashing.sha256().newHasher();
+        for (String string : new TreeSet<>(strings))
+            hasher.putInt(string.length()).putUnencodedChars(string);
+        return hasher.hash();
     }
 
     /**

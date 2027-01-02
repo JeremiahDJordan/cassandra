@@ -743,7 +743,7 @@ public class PatternSearchTest
                 SegmentCondition condition = SegmentCondition.matching("s", StringPattern.like("%" + part + "%", null), true, limit);
                 // of a string that is longer than its key only a read tells, unless it lacks a piece
                 List<Integer> toRead = new ArrayList<>();
-                long count = RowSearch.count(segment, List.of(condition), new int[]{ 0, rows }, new int[0], toRead::add, null, steps -> {});
+                long count = RowSearch.count(segment, List.of(condition), null, new int[]{ 0, rows }, new int[0], toRead::add, null, steps -> {});
                 assertThat(toRead).as(part).allMatch(row -> strings.get(row).contains(part));
                 assertThat(count + toRead.size()).as(part).isEqualTo(strings.stream().filter(string -> string.contains(part)).count());
             }
@@ -762,7 +762,7 @@ public class PatternSearchTest
         {
             SegmentCondition condition = SegmentCondition.matching("s", StringPattern.like("%needle%", null), true, NO_LIMIT);
             List<Integer> toRead = new ArrayList<>();
-            assertThat(RowSearch.count(segment, List.of(condition), new int[]{ 0, rows }, new int[0], toRead::add, null, NO_LIMIT)).isZero();
+            assertThat(RowSearch.count(segment, List.of(condition), null, new int[]{ 0, rows }, new int[0], toRead::add, null, NO_LIMIT)).isZero();
             assertThat(toRead).hasSize(rows / 1000).allMatch(row -> row % 1000 == 7);
         }
     }
@@ -793,7 +793,7 @@ public class PatternSearchTest
                     PatternMatches.findInAll(segments, List.of(runs, runs), conditions, NO_LIMIT);
                     long count = 0;
                     for (SegmentReader segment : segments)
-                        count += end == 0 ? 0 : RowSearch.count(segment, conditions, runs, new int[0], row -> {}, null, NO_LIMIT);
+                        count += end == 0 ? 0 : RowSearch.count(segment, conditions, null, runs, new int[0], row -> {}, null, NO_LIMIT);
                     assertThat(count).isEqualTo(2L * end);
                     assertThat(walks.get()).as("rows %d, pieces %s", end, hasPieces).isEqualTo(end == rows ? 2 : 0);
                 }

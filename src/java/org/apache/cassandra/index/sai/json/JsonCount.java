@@ -31,7 +31,10 @@ import java.util.TreeSet;
 import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
+import com.google.common.hash.HashCode;
+
 import org.agrona.collections.IntArrayList;
+
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
@@ -459,6 +462,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         List<SegmentCondition> conditions = expression.query().filter().kind() == Filter.Kind.EVERY_DOCUMENT ? Collections.emptyList() : filter;
         boolean canChangeInMemory = view.canHaveExpiredInMemory(command.nowInSec());
         boolean canHaveExpired = canChangeInMemory || view.canHaveExpiredOnDisk(command.nowInSec());
+        DividedRows leavingOut = null;
         if (view.dividedRows() != null)
         {
             DividedRows divided = new DividedRows(view, canHaveExpired ? orExpired(conditions, work) : conditions, Collections.emptyList(), null, canHaveExpired ? command.nowInSec() : DividedRows.NOTHING_EXPIRES, work);
@@ -468,6 +472,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                 if (found < 0)
                     return -1;
                 wanted.add(divided.isWhole());
+                leavingOut = divided;
             }
         }
         // what the index has of these can match or not
@@ -521,7 +526,11 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             // they are read
             int[] notWhole = segment.segment.notWhole;
             boolean canChange = JsonIndexView.canHaveExpired(segment, command.nowInSec());
-            found += RowSearch.count(segment.reader, canChange ? lasting : wanted, runs, notWhole, row -> add(view, segment, row, keys, work, limit), marked, work);
+            // the last condition leaves rows out
+            boolean isNoneLeftOut = !canChange && leavingOut != null && leavingOut.leavesOutNone(segment);
+            List<SegmentCondition> ofSegment = canChange ? lasting : isNoneLeftOut ? wanted.subList(0, wanted.size() - 1) : wanted;
+            HashCode leftOut = canChange || isNoneLeftOut || leavingOut == null ? null : leavingOut.leftOut(segment);
+            found += RowSearch.count(segment.reader, ofSegment, leftOut, runs, notWhole, row -> add(view, segment, row, keys, work, limit), marked, work);
             if (!canBeCounted(wanted))
                 return -1;
             if (canChange)

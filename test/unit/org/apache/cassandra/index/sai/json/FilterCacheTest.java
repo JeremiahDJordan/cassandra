@@ -463,14 +463,13 @@ public class FilterCacheTest extends JsonIndexTester
         long withoutTitle = FilterCache.instance.metrics().misses();
         assertThat(withoutTitle - before).isLessThanOrEqualTo(1);
 
-        // rows with another title have to be left out of the number, so the rows of both SSTables with titles are found, but only once
+        // rows with another title have to be left out of the number, so the rows are looked for, but only by the first search
         for (int pk = 0; pk < 20; pk++)
             execute("UPDATE %s SET title = ? WHERE pk = ?", pk % 2 == 0 ? "blue" : "shoe", pk);
         flush();
         for (int time = 0; time < 3; time++)
             assertRows(execute(countOf(filter(typed))), row(2572L));
         long found = FilterCache.instance.metrics().misses();
-        assertThat(found - withoutTitle).isGreaterThanOrEqualTo(2);
         for (int time = 0; time < 5; time++)
             assertRows(execute(countOf(filter(typed))), row(2572L));
         assertThat(FilterCache.instance.metrics().misses()).isEqualTo(found);
@@ -481,6 +480,89 @@ public class FilterCacheTest extends JsonIndexTester
             for (int time = 0; time < 5; time++)
                 count(search);
             assertThat(FilterCache.instance.metrics().hits()).as(search).isGreaterThan(taken);
+        }
+    }
+
+    /**
+     * If the rows are too many to be kept, too, only the first count looks for those with another title among them.
+     */
+    @Test
+    public void testNumberOfRowsLeftOut() throws Throwable
+    {
+        createRows();
+        int rows = 30_000;
+        long found = 0;
+        for (int pk = 0; pk < rows; pk++)
+        {
+            String word = pk < 20 ? pk % 2 == 0 ? "blue" : "shoe" : WORDS[pk % WORDS.length];
+            found += word.startsWith("sh") ? 1 : 0;
+            execute("INSERT INTO %s (pk, price, title) VALUES (?, ?, ?)", pk, pk % 7, WORDS[pk % WORDS.length] + pk % 50);
+        }
+        flush();
+        for (int pk = 0; pk < 20; pk++)
+            execute("UPDATE %s SET title = ? WHERE pk = ?", pk % 2 == 0 ? "blue" : "shoe", pk);
+        flush();
+        // an entry can have a sixteenth of it, and a bit for each row is more
+        FilterCache.instance.setCapacity(55_000);
+        String count = countOf(filter("{\"match_bool_prefix\": {\"title\": \"sh\"}}"));
+        long first = leastSteps(count, found);
+        assertThat(leastSteps(count, found)).isLessThan(first);
+        // a replica can be asked for some of its tokens
+        long low = execute(count + " AND token(pk) <= 0").one().getLong("count");
+        assertThat(low).isBetween(1L, found - 1);
+        assertRows(execute(count + " AND token(pk) > 0"), row(found - low));
+        assertRows(execute(count + " AND token(pk) <= 0"), row(low));
+        assertRows(execute(count), row(found));
+        // others are left out, and then none
+        for (int pk = 100; pk < 107; pk++)
+            execute("UPDATE %s SET title = 'blue' WHERE pk = ?", pk);
+        long left = found - 3;
+        assertRows(execute(count), row(left));
+        flush();
+        for (int time = 0; time < 3; time++)
+            assertRows(execute(count), row(left));
+        compact();
+        for (int time = 0; time < 3; time++)
+            assertRows(execute(count), row(left));
+    }
+
+    /**
+     * Rows that only other SSTables share don't change what the index has stored for an SSTable.
+     */
+    @Test
+    public void testNumberOfRowsWithoutLeftOutOnes() throws Throwable
+    {
+        createRows();
+        // the lists of so many words take longer than a look at the number
+        int rows = 20_000;
+        for (int pk = 0; pk < rows; pk++)
+            execute("INSERT INTO %s (pk, price, title) VALUES (?, ?, ?)", pk, pk % 7, "shoe" + pk % 5000);
+        flush();
+        String count = countOf(filter("{\"match_bool_prefix\": {\"title\": \"sh\"}}"));
+        long before = leastSteps(count, rows);
+        execute("INSERT INTO %s (pk, title) VALUES (?, 'blue')", rows);
+        flush();
+        execute("INSERT INTO %s (pk, title) VALUES (?, 'shirt')", rows);
+        flush();
+        assertThat(leastSteps(count, rows + 1)).isLessThan(before + 50_000);
+    }
+
+    /**
+     * @return about the least limit with which the count isn't refused
+     */
+    private long leastSteps(String count, long expected)
+    {
+        for (long steps = 1000; ; steps += steps / 8)
+        {
+            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, steps))
+            {
+                assertRows(execute(count), row(expected));
+                return steps;
+            }
+            catch (RuntimeException e)
+            {
+                assertThat(steps).isLessThan(1L << 32);
+            }
         }
     }
 

@@ -201,6 +201,7 @@ public final class FilterCache implements CacheSize
         this.capacity = capacity;
         entries.policy().eviction().get().setMaximum(capacity);
         entries.cleanUp();
+        SegmentCounts.setLimit(capacity);
     }
 
     @Override

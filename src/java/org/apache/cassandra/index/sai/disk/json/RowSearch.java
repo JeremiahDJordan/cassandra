@@ -24,12 +24,16 @@ import java.util.List;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.hash.HashCode;
+import com.google.common.hash.Hasher;
+import com.google.common.hash.Hashing;
 
 import org.agrona.collections.IntArrayList;
 import org.apache.lucene.util.BitSet;
 
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
+import org.apache.cassandra.index.json.text.SegmentCounts;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.lucene.util.FixedBitSet;
@@ -158,11 +162,58 @@ public final class RowSearch implements Closeable
      * Counts the rows that match, from the lengths of the lists if one condition is left and all rows are wanted.
      *
      * @param conditions as for {@link #open}
+     * @param leftOut stands for the rows that the last condition leaves out, if these are always the same, or {@code null}
      * @param without rows that aren't counted, ascending
      * @param doubtful gets the rows that aren't counted because only a read tells whether they match, or whether they are there as they have no value
      * @param marked gets the rows that match, also those that aren't counted, {@code null} if nobody needs them
      */
-    public static long count(SegmentReader segment, List<SegmentCondition> conditions, int[] runs, int[] without, Rows doubtful, @Nullable RowMarks marked, SearchLimit work)
+    public static long count(SegmentReader segment, List<SegmentCondition> conditions, @Nullable HashCode leftOut, int[] runs, int[] without, Rows doubtful, @Nullable RowMarks marked,
+                             SearchLimit work) throws IOException
+    {
+        HashCode id = leftOut == null || without.length > 0 ? null : idOfCount(conditions, leftOut, runs);
+        if (id == null)
+            return count(segment, conditions, runs, without, doubtful, marked, work);
+        long known = marked != null && marked.areNeeded() ? -1 : SegmentCounts.get(segment.id(), id);
+        if (known >= 0)
+        {
+            if (marked != null)
+                marked.leaveOut();
+            return known;
+        }
+        boolean[] hasDoubts = new boolean[1];
+        long count = count(segment, conditions, runs, without, row -> {
+            hasDoubts[0] = true;
+            doubtful.add(row);
+        }, marked, work);
+        boolean isExact = !hasDoubts[0];
+        for (SegmentCondition condition : conditions)
+            isExact &= condition.canBeCounted();
+        if (isExact)
+            SegmentCounts.put(segment.id(), id, count);
+        return count;
+    }
+
+    /**
+     * @return {@code null} if one of the conditions has no {@link SegmentCondition#id}
+     */
+    @Nullable
+    private static HashCode idOfCount(List<SegmentCondition> conditions, HashCode leftOut, int[] runs)
+    {
+        Hasher hasher = Hashing.sha256().newHasher().putInt(conditions.size());
+        for (int i = 0; i < conditions.size() - 1; i++)
+        {
+            HashCode id = conditions.get(i).id();
+            if (id == null)
+                return null;
+            hasher.putBytes(id.asBytes());
+        }
+        hasher.putBytes(leftOut.asBytes());
+        for (int row : runs)
+            hasher.putInt(row);
+        return hasher.hash();
+    }
+
+    private static long count(SegmentReader segment, List<SegmentCondition> conditions, int[] runs, int[] without, Rows doubtful, @Nullable RowMarks marked, SearchLimit work)
     throws IOException
     {
         List<SegmentMatches> matches = Collections.emptyList();
