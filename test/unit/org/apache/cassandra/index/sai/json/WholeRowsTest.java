@@ -735,6 +735,51 @@ public class WholeRowsTest extends JsonIndexTester
     }
 
     /**
+     * The walk of a sort can have too little memory for its marks, and the search then goes on in another way. A column that few rows have is searched by its rows.
+     */
+    @Test
+    public void testSortsWithLittleMemory() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        int rows = 4 * ROWS;
+        for (int id = 0; id < rows; id++)
+            execute("INSERT INTO %s (id, a, b, c) VALUES (?, ?, ?, ?) USING TIMESTAMP 10", id, id, id % 10, id % 5 < 2 ? id * 7919 % rows : null);
+        flush();
+        for (int id = 0; id < rows; id += 2)
+            execute("UPDATE %s USING TIMESTAMP 20 SET b = ? WHERE id = ?", id % 7, id);
+        for (int id = 0; id < rows; id += 30)
+            execute("UPDATE %s USING TIMESTAMP 20 SET c = ? WHERE id = ?", id % 3000, id);
+        flush();
+        String search = "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 500";
+        int found = 0;
+        int refused = 0;
+        for (String filter : new String[]{ "\"c\": {\"$lt\": 3500}", "\"c\": {\"$lt\": 3500}, \"b\": {\"$lt\": 6}" })
+        {
+            for (String sort : new String[]{ "\"a\": 1", "\"a\": -1", "\"b\": 1, \"a\": -1" })
+            {
+                String expression = "{\"filter\": {" + filter + "}, \"sort\": {" + sort + "}}";
+                List<Integer> expected = ids(executeLocalSearch(search, expression));
+                for (long bytes = 100; bytes < 60_000; bytes += Math.max(20, bytes / 16))
+                {
+                    try (WithProperties properties = JsonIndexFilterMemoryTest.withMemory(bytes))
+                    {
+                        assertThat(ids(executeLocalSearch(search, expression))).as("%s, %s", expression, bytes).isEqualTo(expected);
+                        found++;
+                    }
+                    catch (ExpensiveSearch e)
+                    {
+                        refused++;
+                    }
+                }
+            }
+        }
+        assertThat(found).isPositive();
+        assertThat(refused).isPositive();
+    }
+
+    /**
      * So that nobody has asked for the lists of the new SSTable yet.
      */
     private void compactTheSmaller()
