@@ -306,19 +306,26 @@ final class WholeRows implements Closeable
                 end = rowCount(source);
                 return;
             }
-            if (reader == null)
+            if (marks == null)
             {
-                reader = new RowMarks(segmentOf(source).reader, condition.copy(), work);
-                opened.add(reader);
                 int words = Math.min(ROWS_OF_MARKS, rowCount(source) + Long.SIZE - 1) >> 6;
                 hold((long) words * Long.BYTES);
                 marks = new long[words];
             }
+            if (reader == null)
+            {
+                reader = new RowMarks(segmentOf(source).reader, condition.copy(), work);
+                opened.add(reader);
+            }
             Arrays.fill(marks, 0);
             asked = 0;
-            first = row / ROWS_OF_MARKS * ROWS_OF_MARKS;
-            end = Math.min(first + ROWS_OF_MARKS, rowCount(source));
-            reader.mark(marks, first, end);
+            // the search can go on in another way if there isn't enough memory to read them
+            first = end = 0;
+            int firstOfPiece = row / ROWS_OF_MARKS * ROWS_OF_MARKS;
+            int endOfPiece = Math.min(firstOfPiece + ROWS_OF_MARKS, rowCount(source));
+            reader.mark(marks, firstOfPiece, endOfPiece);
+            first = firstOfPiece;
+            end = endOfPiece;
         }
 
         private boolean test(int row) throws IOException

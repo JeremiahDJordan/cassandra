@@ -82,6 +82,7 @@ public final class RowMarks implements Closeable
         FileUtils.closeQuietly(matches);
         matches = List.of();
         matching = null;
+        next = -1;
         segment.release(work);
     }
 }
