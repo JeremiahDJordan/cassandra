@@ -1245,9 +1245,9 @@ A search whose filter would take too much memory or too many steps is refused, b
 
 After updates a row has parts in several SSTables. Searches on an index of whole rows keep a few bits for each of these rows, which tell whether a value is replaced by another part.
 `json_index_updated_rows_cache_size` in `cassandra.yaml` is the heap that these can take for all tables of the node, by default 1/64 of it.
-If it is full, what wasn't used for the longest time goes. What has no room is made again by each search. That takes longer the more updated rows there are.
+If it is full, what wasn't used for the longest time goes. Without room for them, searches look at the other parts of each row that they come to. That takes longer the more updated rows there are.
 With `0` nothing is kept.
-The metric `UpdatedRowsCacheBytes` of the type `JsonSearch` has the size.
+The metrics of the cache `JsonIndexUpdatedRowsCache` have its size and how often searches found what they needed. `RefusedUpdatedRows` and `EvictedUpdatedRows` of the type `JsonSearch` count what had no room and what went for others. If these grow all the time, the cache is too small.
 
 === System properties
 
@@ -1334,7 +1334,7 @@ The table counts all rows that a search reads in its scanned rows and tombstones
   `RowsFetched`, `RowsReturned`, `SearchSteps`, and `SSTableIndexesHit` are histograms, which are only kept while the system property `cassandra.sai.metrics.histograms.enabled` is `true`, the default. The timer `QueryLatency` is kept while this property or `cassandra.sai.metrics.histograms.all_queries.enabled` is `true`, also the default.
 
 | `JsonSearch` (node-wide)
-| `EndedByLimit`, `EndedLate`, `TurnedAway`, `NotCompared`, `UnusedRows`, `BestWordsOfPrefix`, `BestWordsOfFuzzy`, `UpdatedRowsCacheBytes`
+| `EndedByLimit`, `EndedLate`, `TurnedAway`, `NotCompared`, `UnusedRows`, `BestWordsOfPrefix`, `BestWordsOfFuzzy`, `UpdatedRowsCacheBytes`, `RefusedUpdatedRows`, `EvictedUpdatedRows`
 | Tracks search limits, slot rejections, divided-row refusals, prefetched rows, and capped prefix or fuzzy expansions.
 |===
 

@@ -2151,17 +2151,19 @@ final class WholeRows implements Closeable
     {
         List<Object> key = value.key();
         SharedRows<SSTableSegment>.View shared = view.sharedRows();
+        long rows = 0;
+        for (int other : partners(source))
+            rows += isSegment(other) ? pairsOf(source, other).count() : 0;
+        if (!shared.hasRoomForReplaced(segment(source), keysOfSegments, key, ReplacedRows.mostBytes(rows, rowCount(source))))
+            return null;
         List<ReplacedRows> all = new ArrayList<>();
-        for (int other = 0; other < sources.size(); other++)
+        for (int other : partners(source))
         {
-            PairedRows pairs = other == source || !isSegment(other) ? null : pairsOf(source, other);
-            if (pairs == null)
+            if (!isSegment(other))
                 continue;
             ReplacedRows[] made = shared.replaced(segment(source), segment(other), key);
             if (made == null)
             {
-                if (!UpdatedRowsCache.makesRoomFor(ReplacedRows.mostBytes(pairs.count(), rowCount(source)) + ReplacedRows.mostBytes(pairs.count(), rowCount(other))))
-                    return null;
                 ReplacedRows.Parts first = parts(value, source);
                 ReplacedRows.Parts second = parts(value, other);
                 // closes what was opened

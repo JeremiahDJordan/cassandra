@@ -266,6 +266,15 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
             return lastUsedAt;
         }
 
+        /**
+         * A search needs what all other segments have replaced together, and the next one is made from these when there is another segment.
+         */
+        @Override
+        public boolean isSpare()
+        {
+            return true;
+        }
+
         private void keep(Object key, ReplacedRows rows)
         {
             replaced.put(key, rows);
@@ -313,6 +322,8 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         /** The rows that searches with other columns share are others. */
         private static final int MAX_MARKS = 16;
         private static final int MAX_BYTES_OF_A_MARK = 24;
+        /** Room that wasn't there isn't asked for again in this time. */
+        private static final long NANOS_BETWEEN_TRIES = 10_000_000_000L;
 
         /** Those with rows, by the key of the segment that shares them. */
         private final Map<S, Map<String, Run>> runs = new IdentityHashMap<>();
@@ -320,6 +331,8 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         private final Map<Set<String>, Map<S, BitSet>> marks = new ConcurrentHashMap<>();
         /** By a segment, others and what is asked, the rows whose value one of the others has replaced. */
         private final Map<Object, ReplacedRows> replaced = new ConcurrentHashMap<>();
+        /** When there was no room for one of them. */
+        private final Map<Object, Long> refused = new ConcurrentHashMap<>();
         private volatile long lastUsedAt = nanoTime();
 
         /**
@@ -381,11 +394,15 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
             lastUsedAt = nanoTime();
             BitSet known = ofOthers.get(segment);
             if (known != null)
+            {
+                UpdatedRowsCache.metrics().recordHits(1);
                 return known;
+            }
             // a word and its array for each of them at most, or all words, and the places of both
             long bytes = Math.min(segment.rowCount() / Byte.SIZE, count(segment, others) * MAX_BYTES_OF_A_MARK) + segment.rowCount() / Long.SIZE + MAX_BYTES_OF_A_MARK;
-            if (!UpdatedRowsCache.makesRoomFor(bytes))
+            if (!hasRoom(List.of(segment.key(), key), bytes))
                 return null;
+            UpdatedRowsCache.metrics().recordMisses(1);
             FixedBitSet rows = new FixedBitSet(Math.max(1, segment.rowCount()));
             try (Reader reader = open(segment, others))
             {
@@ -460,11 +477,39 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         ReplacedRows replaced(S segment, Set<String> others, Object key)
         {
             lastUsedAt = nanoTime();
-            return replaced.get(List.of(segment.key(), others, key));
+            ReplacedRows known = replaced.get(List.of(segment.key(), others, key));
+            if (known != null)
+                UpdatedRowsCache.metrics().recordHits(1);
+            return known;
+        }
+
+        /**
+         * To be asked before they are found, so that no search finds them for itself alone.
+         *
+         * @param bytes that they can take at most
+         */
+        boolean hasRoomForReplaced(S segment, Set<String> others, Object key, long bytes)
+        {
+            return hasRoom(List.of(segment.key(), Set.copyOf(others), key), bytes);
+        }
+
+        private boolean hasRoom(Object key, long bytes)
+        {
+            Long refusedAt = refused.get(key);
+            if (refusedAt != null && nanoTime() - refusedAt < NANOS_BETWEEN_TRIES && refusedAt - UpdatedRowsCache.changedAt() > 0)
+                return false;
+            if (UpdatedRowsCache.makesRoomFor(bytes))
+            {
+                refused.remove(key);
+                return true;
+            }
+            refused.put(key, nanoTime());
+            return false;
         }
 
         void keepReplaced(S segment, Set<String> others, Object key, ReplacedRows rows)
         {
+            UpdatedRowsCache.metrics().recordMisses(1);
             if (!UpdatedRowsCache.makesRoomFor(rows.bytes()))
                 return;
             replaced.put(List.of(segment.key(), Set.copyOf(others), key), rows);
@@ -488,15 +533,14 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         }
 
         /**
-         * @return whether there is room for them
+         * Does nothing if there isn't much room.
          */
-        boolean keepReplaced(S first, S second, Object key, ReplacedRows[] rows)
+        void keepReplaced(S first, S second, Object key, ReplacedRows[] rows)
         {
-            if (!UpdatedRowsCache.makesRoomFor(rows[0].bytes() + rows[1].bytes()))
-                return false;
+            if (!UpdatedRowsCache.hasSpareRoomFor(rows[0].bytes() + rows[1].bytes()))
+                return;
             with(first, second).keep(key, rows[0]);
             with(second, first).keep(key, rows[1]);
-            return true;
         }
 
         @Nullable
